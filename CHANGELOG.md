@@ -1,3 +1,14 @@
+# 1.2.1
+
+Quality and packaging release for Apple Silicon Macs.
+
+- Includes the v1.2.0 compact interface, integrated hardware controls, Unicode clipboard and native HEVC over USB.
+- Expanded regression coverage to 111 Python cases and 182 Swift protocol cases; added AppKit layout smoke tests for macOS CI.
+- Publication requires successful regression tests, portable arm64 app build, extracted-runtime compatibility check and code-signature verification.
+- Download the packaged `iPhoneMirror-macos-arm64.zip` release asset (not the source archive). Python and the USB bridge are bundled; no Terminal is required for normal use.
+
+The app is ad-hoc signed, not Apple-notarized. Physical-device stability and latency still require testing. This release retains the v1.2.0 interface; the later reference-image redesign is not included.
+
 # 1.2.0
 
 - Redesigned native window: centered portrait video, compact grouped icon dock, connection status chip and clean light/dark chrome.
