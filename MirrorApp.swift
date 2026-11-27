@@ -15,7 +15,15 @@ private final class MirrorSurface: NSView {
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
 }
 
-private final class MirrorToolButton: NSButton {
+// AppKit's button alignment rect may be smaller than its actual frame.
+// Use the real frame for chrome layout so controls cannot extend into video.
+private class MirrorFrameButton: NSButton {
+    override var alignmentRectInsets: NSEdgeInsets {
+        NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+    }
+}
+
+private final class MirrorToolButton: MirrorFrameButton {
     private var tracking: NSTrackingArea?
     private var hovering = false
     override func updateTrackingAreas() {
@@ -46,6 +54,7 @@ private final class MirrorToolButton: NSButton {
     private var updater:ReleaseUpdater?
     private var restartCount=0, restartWork:DispatchWorkItem?, bridgeStarted=0.0
     private var controlButtons=[NSButton]()
+    private var chromeButtons=[NSButton]()
     private var api:NativeAPI!, stream:NativeStream!, pump:InputPump!, clipboard:ClipboardSync!
     private var bridge:Process?, bridgeGeneration=0, closing=false, connected=false
     private var logURL:URL?, logHandle:FileHandle?
@@ -153,7 +162,7 @@ private final class MirrorToolButton: NSButton {
         NSLayoutConstraint.activate([chip.widthAnchor.constraint(equalToConstant:136)])
         let retry=iconButton("Reconnect","arrow.clockwise",#selector(reconnect(_:)),size:28)
         pinButton=iconButton("Keep window on top","pin",#selector(togglePin(_:)),size:28)
-        updateButton=NSButton(title:"Update",target:self,action:#selector(checkUpdate(_:)))
+        updateButton=MirrorFrameButton(title:"Update",target:self,action:#selector(checkUpdate(_:)))
         updateButton.bezelStyle = .rounded;updateButton.controlSize = .small;updateButton.refusesFirstResponder=true
         updateButton.font = .systemFont(ofSize:11,weight:.medium)
         updateButton.image=NSImage(systemSymbolName:"arrow.down.circle",accessibilityDescription:"Check for updates")
@@ -164,7 +173,7 @@ private final class MirrorToolButton: NSButton {
         let header=NSStackView(views:[chip,spacer,retry,pinButton,updateButton])
         header.orientation = .horizontal;header.alignment = .centerY;header.spacing=4
         header.translatesAutoresizingMaskIntoConstraints=false
-        header.heightAnchor.constraint(equalToConstant:28).isActive=true
+        header.heightAnchor.constraint(equalToConstant:34).isActive=true
 
         // A proper empty state, visible only before the first live frame.
         let deviceIcon=NSImageView();deviceIcon.image=NSImage(systemSymbolName:"iphone",accessibilityDescription:"iPhone")?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:38,weight:.light))
@@ -185,6 +194,7 @@ private final class MirrorToolButton: NSButton {
             control("Volume down","volume-down","speaker.wave.1"),control("Volume up","volume-up","speaker.wave.3"),
             control("Mute","mute","speaker.slash"),control("Siri","siri","waveform"),dockSeparator(),clipboardButton,more
         ])
+        chromeButtons=controlButtons+[retry,pinButton!,updateButton!,more]
         dock.orientation = .horizontal;dock.alignment = .centerY;dock.spacing=3
         dock.translatesAutoresizingMaskIntoConstraints=false
         let dockPanel=MirrorSurface();dockPanel.radius=12;dockPanel.translatesAutoresizingMaskIntoConstraints=false
@@ -200,9 +210,9 @@ private final class MirrorToolButton: NSButton {
         root.addSubview(header);root.addSubview(phone);root.addSubview(emptyState);root.addSubview(dockPanel);root.addSubview(clipLabel)
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo:root.topAnchor,constant:7),header.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:12),header.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-12),
-            phone.topAnchor.constraint(equalTo:header.bottomAnchor,constant:2),phone.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:4),phone.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-4),
+            phone.topAnchor.constraint(equalTo:header.bottomAnchor,constant:10),phone.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:4),phone.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-4),
             emptyState.centerXAnchor.constraint(equalTo:phone.centerXAnchor),emptyState.centerYAnchor.constraint(equalTo:phone.centerYAnchor),emptyState.widthAnchor.constraint(lessThanOrEqualTo:phone.widthAnchor,constant:-36),emptyHint.widthAnchor.constraint(lessThanOrEqualTo:emptyState.widthAnchor),emptyDetail.widthAnchor.constraint(lessThanOrEqualTo:emptyState.widthAnchor),
-            dockPanel.topAnchor.constraint(equalTo:phone.bottomAnchor,constant:0),dockPanel.centerXAnchor.constraint(equalTo:root.centerXAnchor),dockPanel.leadingAnchor.constraint(greaterThanOrEqualTo:root.leadingAnchor,constant:10),dockPanel.trailingAnchor.constraint(lessThanOrEqualTo:root.trailingAnchor,constant:-10),
+            dockPanel.topAnchor.constraint(equalTo:phone.bottomAnchor,constant:8),dockPanel.centerXAnchor.constraint(equalTo:root.centerXAnchor),dockPanel.leadingAnchor.constraint(greaterThanOrEqualTo:root.leadingAnchor,constant:10),dockPanel.trailingAnchor.constraint(lessThanOrEqualTo:root.trailingAnchor,constant:-10),
             clipLabel.topAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:5),clipLabel.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:12),clipLabel.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-12),clipLabel.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-9),
             phone.heightAnchor.constraint(greaterThanOrEqualToConstant:150)
         ])
@@ -392,6 +402,7 @@ private final class MirrorToolButton: NSButton {
         test("hardware-commands",actual == Set(["home","lock","volume-up","volume-down","mute","siri"]))
         test("accessible-device-controls",controlButtons.allSatisfy{!($0.toolTip ?? "").isEmpty})
         test("phone-accepts-keyboard",phone.acceptsFirstResponder)
+        test("all-chrome-controls-attached",chromeButtons.count == 11 && chromeButtons.allSatisfy{$0.window === window})
         setStatus("Waiting for USB stream: offline",ready:false)
         test("waiting-state",statusLabel.stringValue == "Waiting for iPhone")
         setStatus("Connected · native HEVC",ready:true);setControls(true)
@@ -409,9 +420,14 @@ private final class MirrorToolButton: NSButton {
                 let label="\(appearance.rawValue)-\(Int(size.width))x\(Int(size.height))"
                 let allowed=root.bounds.insetBy(dx:-1,dy:-1)
                 test("\(label)-video-fits",phone.bounds.width>0 && phone.bounds.height>=149 && allowed.contains(phone.convert(phone.bounds,to:root)))
-                let buttons=controlButtons+[pinButton!,updateButton!]
-                test("\(label)-buttons-fit",buttons.allSatisfy{ $0.bounds.width>0 && $0.bounds.height>0 && allowed.contains($0.convert($0.bounds,to:root)) })
-                test("\(label)-no-video-overlap",buttons.allSatisfy{ !$0.convert($0.bounds,to:root).intersects(phone.convert(phone.bounds,to:root)) })
+                let buttons=chromeButtons
+                let videoRect=phone.convert(phone.bounds,to:root)
+                test("\(label)-buttons-fit",buttons.allSatisfy{ $0.window === window && $0.bounds.width>0 && $0.bounds.height>0 && allowed.contains($0.convert($0.bounds,to:root)) })
+                let overlaps=buttons.filter{ $0.convert($0.bounds,to:root).intersects(videoRect) }
+                for button in overlaps {
+                    print("DETAIL ui/\(label) control=\(button.toolTip ?? button.title) frame=\(NSStringFromRect(button.convert(button.bounds,to:root))) video=\(NSStringFromRect(videoRect))")
+                }
+                test("\(label)-no-video-overlap",overlaps.isEmpty)
             }
         }
         for r in [0,90,180,270] {
