@@ -1,9 +1,46 @@
 import AppKit
 import Foundation
 
+// Lightweight, appearance-aware AppKit chrome. No per-frame drawing or blur.
+private final class MirrorSurface: NSView {
+    var radius: CGFloat = 12
+    var outlined = true
+    var fill: NSColor = .controlBackgroundColor
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
+        fill.setFill(); path.fill()
+        if outlined { NSColor.separatorColor.setStroke(); path.lineWidth = 1; path.stroke() }
+    }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
+}
+
+private final class MirrorToolButton: NSButton {
+    private var tracking: NSTrackingArea?
+    private var hovering = false
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let area = tracking { removeTrackingArea(area) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area); tracking = area
+    }
+    override func mouseEntered(with event: NSEvent) { hovering = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovering = false; needsDisplay = true }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
+    override func draw(_ dirtyRect: NSRect) {
+        if isEnabled && hovering {
+            NSColor.labelColor.withAlphaComponent(0.075).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 8, yRadius: 8).fill()
+        }
+        super.draw(dirtyRect)
+    }
+}
+
 final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
     private var window:NSWindow!, phone:PhoneView!
     private var statusDot:NSView!
+    private var emptyState:NSStackView!, emptyDetail:NSTextField!
+    private var hasLiveImage=false
     private var statusLabel:NSTextField!, statsLabel:NSTextField!, clipLabel:NSTextField!
     private var pinButton:NSButton!, clipboardButton:NSButton!, updateButton:NSButton!
     private var updater:ReleaseUpdater?
@@ -33,6 +70,8 @@ final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
         let viewItem=NSMenuItem();main.addItem(viewItem);let viewMenu=NSMenu(title:"View")
         let full=NSMenuItem(title:"Toggle Full Screen",action:#selector(NSWindow.toggleFullScreen(_:)),keyEquivalent:"f");full.keyEquivalentModifierMask=[.command,.control];viewMenu.addItem(full);viewItem.submenu=viewMenu
         let fit=NSMenuItem(title:"Fit Window to iPhone",action:#selector(fitWindow(_:)),keyEquivalent:"");fit.target=self;viewMenu.addItem(fit)
+        viewMenu.addItem(actionItem("Keep Window on Top",#selector(togglePin(_:))))
+        viewMenu.addItem(actionItem("Reconnect",#selector(reconnect(_:))))
         viewMenu.addItem(.separator())
         let diagnostics=NSMenuItem(title:"Stream Diagnostics…",action:#selector(showDiagnostics(_:)),keyEquivalent:"");diagnostics.target=self;viewMenu.addItem(diagnostics)
         let logs=NSMenuItem(title:"Open Bridge Log",action:#selector(showLog(_:)),keyEquivalent:"");logs.target=self;viewMenu.addItem(logs)
@@ -42,16 +81,15 @@ final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
         let l=NSTextField(labelWithString:text);l.font=mono ? .monospacedSystemFont(ofSize:size,weight:.regular):.systemFont(ofSize:size)
         l.textColor = .secondaryLabelColor;l.lineBreakMode = .byTruncatingTail;l.maximumNumberOfLines=1;return l
     }
-    // Keep the native renderer and all input handlers untouched. This chrome
-    // is laid out in AppKit points, independently of the HEVC coded resolution.
-    private func iconButton(_ title:String,_ symbol:String,_ action:Selector,_ id:String="",size:CGFloat=30)->NSButton {
-        let b=NSButton(title:"",target:self,action:action)
-        b.bezelStyle = .texturedRounded;b.controlSize = .small
-        b.showsBorderOnlyWhileMouseInside=true;b.refusesFirstResponder=true
+    // The dock uses the system symbols, not text-heavy push buttons.
+    private func iconButton(_ title:String,_ symbol:String,_ action:Selector,_ id:String="",size:CGFloat=32)->NSButton {
+        let b=MirrorToolButton(title:"",target:self,action:action)
+        b.isBordered=false;b.bezelStyle = .regularSquare;b.controlSize = .regular
+        b.refusesFirstResponder=true;b.setButtonType(.momentaryChange)
         b.identifier=NSUserInterfaceItemIdentifier(id);b.toolTip=title
         b.setAccessibilityLabel(title)
         if let image=NSImage(systemSymbolName:symbol,accessibilityDescription:title) {
-            b.image=image.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:15,weight:.medium)) ?? image
+            b.image=image.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:16,weight:.medium)) ?? image
             b.imagePosition = .imageOnly
         } else {b.title=String(title.prefix(1))}
         b.contentTintColor = .labelColor
@@ -62,95 +100,110 @@ final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
     private func control(_ title:String,_ id:String,_ symbol:String)->NSButton {
         let b=iconButton(title,symbol,#selector(hardware(_:)),id);controlButtons.append(b);return b
     }
-    private func railSeparator()->NSView {
+    private func dockSeparator()->NSView {
         let line=NSBox();line.boxType = .separator;line.translatesAutoresizingMaskIntoConstraints=false
-        NSLayoutConstraint.activate([line.widthAnchor.constraint(equalToConstant:20),line.heightAnchor.constraint(equalToConstant:1)])
+        NSLayoutConstraint.activate([line.widthAnchor.constraint(equalToConstant:1),line.heightAnchor.constraint(equalToConstant:18)])
         return line
     }
     private func setStatus(_ text:String,ready:Bool=false) {
-        statusLabel.stringValue=ready ? "USB connected" : text
-        statusLabel.toolTip=text
-        statusDot.layer?.backgroundColor=(ready ? NSColor.systemGreen : NSColor.tertiaryLabelColor).cgColor
+        if ready { hasLiveImage=true }
+        let lower=text.lowercased()
+        if ready {statusLabel.stringValue="Connected"}
+        else if lower.contains("reconnect") || lower.contains("restart") {statusLabel.stringValue="Reconnecting"}
+        else if lower.contains("keyframe") || lower.contains("retrying") {statusLabel.stringValue="Recovering"}
+        else if lower.contains("waiting") {statusLabel.stringValue="Waiting for iPhone"}
+        else if lower.contains("paused") {statusLabel.stringValue="Paused"}
+        else if lower.contains("connect") || lower.contains("starting") {statusLabel.stringValue="Connecting"}
+        else {statusLabel.stringValue="Connection issue"}
+        statusLabel.toolTip=text;statusDot.toolTip=text
+        statusDot.layer?.backgroundColor=(ready ? NSColor.systemGreen : NSColor.systemOrange).cgColor
+        emptyState.isHidden=hasLiveImage || ready
+        emptyDetail.stringValue=ready ? "" : text
     }
     private func setClipStatus(_ text:String) {
         clipLabel.stringValue=text;clipLabel.toolTip=text
     }
     private func makeWindow() {
-        // A portrait-first default, adapted to the available desktop height.
-        // Preserve a little extra room for the rail and the compact status area.
+        // Portrait-first window; keep a single point-based layout across Retina displays.
         let visible=NSScreen.main?.visibleFrame.size ?? NSSize(width:900,height:900)
-        let h=min(820,max(490,visible.height-64))
-        let w=min(max(288,(h-94)*CGFloat(1248.0/2704.0)+71),max(288,visible.width-32))
+        let h=min(820,max(440,visible.height-74))
+        let w=min(max(344,(h-110)*CGFloat(1248.0/2704.0)+24),max(344,visible.width-24))
         window=NSWindow(contentRect:NSRect(x:0,y:0,width:w,height:h),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
-        window.title="iPhoneMirror";window.contentMinSize=NSSize(width:300,height:440)
+        window.title="iPhoneMirror";window.contentMinSize=NSSize(width:344,height:440)
         window.collectionBehavior=[.fullScreenPrimary];window.isReleasedWhenClosed=false;window.delegate=self
-        window.backgroundColor = .windowBackgroundColor
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.tabbingMode = .disallowed
+        window.backgroundColor = .windowBackgroundColor;window.titleVisibility = .visible
+        window.titlebarAppearsTransparent=false;window.tabbingMode = .disallowed
         let root=NSView();window.contentView=root
         phone=PhoneView(frame:.zero);phone.translatesAutoresizingMaskIntoConstraints=false
-        // Remove the large black letterbox around the phone. The actual video
-        // clip layer stays opaque, and its scale/touch coordinates are unchanged.
+        // The video and hit-test geometry remain unchanged. Only the outer matte is clear.
         phone.layer?.backgroundColor=NSColor.clear.cgColor
 
-        statusDot=NSView();statusDot.wantsLayer=true;statusDot.layer?.cornerRadius=3
+        statusDot=NSView();statusDot.wantsLayer=true;statusDot.layer?.cornerRadius=3.5
         statusDot.translatesAutoresizingMaskIntoConstraints=false
-        NSLayoutConstraint.activate([statusDot.widthAnchor.constraint(equalToConstant:6),statusDot.heightAnchor.constraint(equalToConstant:6)])
-        statusLabel=label("Starting USB bridge…",size:11)
+        NSLayoutConstraint.activate([statusDot.widthAnchor.constraint(equalToConstant:7),statusDot.heightAnchor.constraint(equalToConstant:7)])
+        statusLabel=label("Connecting",size:11);statusLabel.font = .systemFont(ofSize:11,weight:.medium)
+        statusLabel.textColor = .labelColor
         statusLabel.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
-        statusLabel.setContentHuggingPriority(.defaultLow,for:.horizontal)
-        let retry=iconButton("Reconnect","arrow.clockwise",#selector(reconnect(_:)),size:26)
-        pinButton=iconButton("Keep window on top","pin",#selector(togglePin(_:)),size:26)
-        let logs=iconButton("Open bridge log","doc.text",#selector(showLog(_:)),size:26)
+        let statusStack=NSStackView(views:[statusDot,statusLabel]);statusStack.orientation = .horizontal;statusStack.alignment = .centerY;statusStack.spacing=6
+        statusStack.translatesAutoresizingMaskIntoConstraints=false
+        let chip=MirrorSurface();chip.radius=11;chip.outlined=false;chip.fill = .quaternaryLabelColor
+        chip.translatesAutoresizingMaskIntoConstraints=false;chip.addSubview(statusStack)
+        NSLayoutConstraint.activate([statusStack.leadingAnchor.constraint(equalTo:chip.leadingAnchor,constant:9),statusStack.trailingAnchor.constraint(equalTo:chip.trailingAnchor,constant:-9),statusStack.centerYAnchor.constraint(equalTo:chip.centerYAnchor),chip.heightAnchor.constraint(equalToConstant:24)])
+        chip.setContentHuggingPriority(.defaultHigh,for:.horizontal)
+        let retry=iconButton("Reconnect","arrow.clockwise",#selector(reconnect(_:)),size:28)
+        pinButton=iconButton("Keep window on top","pin",#selector(togglePin(_:)),size:28)
         updateButton=NSButton(title:"Update",target:self,action:#selector(checkUpdate(_:)))
         updateButton.bezelStyle = .rounded;updateButton.controlSize = .small;updateButton.refusesFirstResponder=true
+        updateButton.font = .systemFont(ofSize:11,weight:.medium)
         updateButton.image=NSImage(systemSymbolName:"arrow.down.circle",accessibilityDescription:"Check for updates")
         updateButton.imagePosition = .imageLeading;updateButton.toolTip="Check GitHub for a new version"
         updateButton.translatesAutoresizingMaskIntoConstraints=false
-        NSLayoutConstraint.activate([updateButton.widthAnchor.constraint(equalToConstant:76),updateButton.heightAnchor.constraint(equalToConstant:26)])
-        let header=NSStackView(views:[statusDot,statusLabel,retry,pinButton,logs,updateButton])
-        header.orientation = .horizontal;header.alignment = .centerY;header.spacing=5
+        NSLayoutConstraint.activate([updateButton.widthAnchor.constraint(equalToConstant:96),updateButton.heightAnchor.constraint(equalToConstant:26)])
+        let spacer=NSView();spacer.setContentHuggingPriority(.defaultLow,for:.horizontal)
+        let header=NSStackView(views:[chip,spacer,retry,pinButton,updateButton])
+        header.orientation = .horizontal;header.alignment = .centerY;header.spacing=4
         header.translatesAutoresizingMaskIntoConstraints=false
 
-        let swipeButton=iconButton("Swipe in four directions","arrow.up.and.down.and.arrow.left.and.right",#selector(showSwipeMenu(_:)))
-        let rotateButton=iconButton("Rotate screen","rotate.right",#selector(showRotateMenu(_:)))
+        // A proper empty state, visible only before the first live frame.
+        let deviceIcon=NSImageView();deviceIcon.image=NSImage(systemSymbolName:"iphone",accessibilityDescription:"iPhone")?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:38,weight:.light))
+        deviceIcon.contentTintColor = .secondaryLabelColor;deviceIcon.imageScaling = .scaleProportionallyDown
+        deviceIcon.translatesAutoresizingMaskIntoConstraints=false
+        NSLayoutConstraint.activate([deviceIcon.widthAnchor.constraint(equalToConstant:48),deviceIcon.heightAnchor.constraint(equalToConstant:48)])
+        let emptyTitle=label("Your iPhone, on Mac",size:16);emptyTitle.font = .systemFont(ofSize:16,weight:.semibold);emptyTitle.textColor = .labelColor
+        let emptyHint=label("Connect an unlocked iPhone using USB.",size:11);emptyHint.alignment = .center;emptyHint.maximumNumberOfLines=2;emptyHint.lineBreakMode = .byWordWrapping
+        emptyDetail=label("Starting USB bridge…",size:10);emptyDetail.alignment = .center;emptyDetail.maximumNumberOfLines=3;emptyDetail.lineBreakMode = .byWordWrapping
+        emptyState=NSStackView(views:[deviceIcon,emptyTitle,emptyHint,emptyDetail]);emptyState.orientation = .vertical;emptyState.alignment = .centerX;emptyState.spacing=8
+        emptyState.translatesAutoresizingMaskIntoConstraints=false
+
         clipboardButton=iconButton("Clipboard and Unicode text","clipboard",#selector(showClipboardMenu(_:)))
-        controlButtons += [swipeButton,rotateButton,clipboardButton]
-        let rail=NSStackView(views:[
-            control("Home","home","house"),control("Lock","lock","lock"),railSeparator(),
-            control("Volume up","volume-up","speaker.wave.3"),control("Volume down","volume-down","speaker.wave.1"),
-            control("Mute","mute","speaker.slash"),control("Siri","siri","waveform"),railSeparator(),
-            swipeButton,rotateButton,railSeparator(),clipboardButton
+        controlButtons.append(clipboardButton)
+        let more=iconButton("More controls and settings","ellipsis.circle",#selector(showMoreMenu(_:)))
+        let dock=NSStackView(views:[
+            control("Home","home","house"),control("Lock","lock","lock"),dockSeparator(),
+            control("Volume down","volume-down","speaker.wave.1"),control("Volume up","volume-up","speaker.wave.3"),
+            control("Mute","mute","speaker.slash"),control("Siri","siri","waveform"),dockSeparator(),clipboardButton,more
         ])
-        rail.orientation = .vertical;rail.alignment = .centerX;rail.spacing=3
-        rail.translatesAutoresizingMaskIntoConstraints=false
-        // The rail stays compact and attached to the video, never a second app.
-        let railPanel=NSVisualEffectView();railPanel.material = .sidebar;railPanel.blendingMode = .withinWindow;railPanel.state = .active
-        railPanel.wantsLayer=true;railPanel.layer?.cornerRadius=12;railPanel.layer?.masksToBounds=true;railPanel.translatesAutoresizingMaskIntoConstraints=false
-        let divider=NSBox();divider.boxType = .separator;divider.translatesAutoresizingMaskIntoConstraints=false
-        // A horizontal hairline visually separates the utility bar from the video.
-        clipLabel=label("⌘C / ⌘V · Text sync off",size:10)
+        dock.orientation = .horizontal;dock.alignment = .centerY;dock.spacing=3
+        dock.translatesAutoresizingMaskIntoConstraints=false
+        let dockPanel=MirrorSurface();dockPanel.radius=12;dockPanel.translatesAutoresizingMaskIntoConstraints=false
+        dockPanel.addSubview(dock)
+        NSLayoutConstraint.activate([dock.leadingAnchor.constraint(equalTo:dockPanel.leadingAnchor,constant:7),dock.trailingAnchor.constraint(equalTo:dockPanel.trailingAnchor,constant:-7),dock.topAnchor.constraint(equalTo:dockPanel.topAnchor,constant:5),dock.bottomAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:-5)])
+        clipLabel=label("⌘C / ⌘V · Text sync off",size:10);clipLabel.alignment = .center
+        clipLabel.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
+        clipLabel.translatesAutoresizingMaskIntoConstraints=false
+        // Keep full telemetry in Diagnostics instead of constantly displaying debug numbers.
         statsLabel=label("Waiting for stream…",size:10,mono:true)
-        statsLabel.toolTip="Detailed stream diagnostics are available in the View menu."
-        for l in [clipLabel!,statsLabel!] {
-            l.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
-            l.setContentHuggingPriority(.defaultLow,for:.horizontal)
-        }
-        let footer=NSStackView(views:[clipLabel,statsLabel]);footer.orientation = .vertical;footer.alignment = .leading;footer.spacing=2
-        footer.translatesAutoresizingMaskIntoConstraints=false
-        root.addSubview(header);root.addSubview(divider);root.addSubview(phone);root.addSubview(railPanel);root.addSubview(rail);root.addSubview(footer)
+        root.addSubview(header);root.addSubview(phone);root.addSubview(emptyState);root.addSubview(dockPanel);root.addSubview(clipLabel)
         NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo:root.topAnchor,constant:4),header.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:11),header.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-8),
-            divider.topAnchor.constraint(equalTo:header.bottomAnchor,constant:3),divider.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:8),divider.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-8),divider.heightAnchor.constraint(equalToConstant:1),
-            phone.topAnchor.constraint(equalTo:divider.bottomAnchor,constant:2),phone.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:6),phone.trailingAnchor.constraint(equalTo:rail.leadingAnchor,constant:-4),
-            rail.widthAnchor.constraint(equalToConstant:38),rail.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-7),rail.topAnchor.constraint(equalTo:phone.topAnchor,constant:9),rail.bottomAnchor.constraint(lessThanOrEqualTo:phone.bottomAnchor,constant:-6),
-            railPanel.leadingAnchor.constraint(equalTo:rail.leadingAnchor,constant:-1),railPanel.trailingAnchor.constraint(equalTo:rail.trailingAnchor,constant:1),railPanel.topAnchor.constraint(equalTo:rail.topAnchor,constant:-4),railPanel.bottomAnchor.constraint(equalTo:rail.bottomAnchor,constant:4),
-            footer.topAnchor.constraint(equalTo:phone.bottomAnchor,constant:3),footer.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:11),footer.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-11),footer.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-7),
-            phone.heightAnchor.constraint(greaterThanOrEqualToConstant:150),clipLabel.widthAnchor.constraint(lessThanOrEqualTo:footer.widthAnchor),statsLabel.widthAnchor.constraint(lessThanOrEqualTo:footer.widthAnchor)
+            header.topAnchor.constraint(equalTo:root.topAnchor,constant:7),header.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:12),header.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-12),
+            phone.topAnchor.constraint(equalTo:header.bottomAnchor,constant:2),phone.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:4),phone.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-4),
+            emptyState.centerXAnchor.constraint(equalTo:phone.centerXAnchor),emptyState.centerYAnchor.constraint(equalTo:phone.centerYAnchor),emptyState.widthAnchor.constraint(lessThanOrEqualTo:phone.widthAnchor,constant:-36),emptyHint.widthAnchor.constraint(lessThanOrEqualTo:emptyState.widthAnchor),emptyDetail.widthAnchor.constraint(lessThanOrEqualTo:emptyState.widthAnchor),
+            dockPanel.topAnchor.constraint(equalTo:phone.bottomAnchor,constant:0),dockPanel.centerXAnchor.constraint(equalTo:root.centerXAnchor),dockPanel.leadingAnchor.constraint(greaterThanOrEqualTo:root.leadingAnchor,constant:10),dockPanel.trailingAnchor.constraint(lessThanOrEqualTo:root.trailingAnchor,constant:-10),
+            clipLabel.topAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:5),clipLabel.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:12),clipLabel.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-12),clipLabel.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-9),
+            phone.heightAnchor.constraint(greaterThanOrEqualToConstant:150)
         ])
         setControls(false);setStatus("Starting USB bridge…");window.center()
-        window.setFrameAutosaveName("iPhoneMirrorUnified.main")
+        window.setFrameAutosaveName("iPhoneMirrorUnified.main.v2")
         window.makeKeyAndOrderFront(nil);window.makeFirstResponder(phone)
     }
     private func setControls(_ on:Bool) {controlButtons.forEach{$0.isEnabled=on}}
@@ -162,13 +215,11 @@ final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
         for item in items {menu.addItem(item)}
         menu.popUp(positioning:nil,at:NSPoint(x:0,y:sender.bounds.midY),in:sender)
     }
-    @objc private func showSwipeMenu(_ sender:NSButton) {
-        guard connected else{return}
-        showMenu([actionItem("Swipe up",#selector(swipeMenu(_:)),tag:"up"),actionItem("Swipe down",#selector(swipeMenu(_:)),tag:"down"),actionItem("Swipe left",#selector(swipeMenu(_:)),tag:"left"),actionItem("Swipe right",#selector(swipeMenu(_:)),tag:"right")],from:sender)
-    }
-    @objc private func showRotateMenu(_ sender:NSButton) {
-        guard connected else{return}
-        showMenu([actionItem("Rotate left",#selector(rotateMenu(_:)),tag:"left"),actionItem("Rotate right",#selector(rotateMenu(_:)),tag:"right")],from:sender)
+    @objc private func showMoreMenu(_ sender:NSButton) {
+        let items=[actionItem("Swipe up",#selector(swipeMenu(_:)),tag:"up"),actionItem("Swipe down",#selector(swipeMenu(_:)),tag:"down"),actionItem("Swipe left",#selector(swipeMenu(_:)),tag:"left"),actionItem("Swipe right",#selector(swipeMenu(_:)),tag:"right"),actionItem("Rotate left",#selector(rotateMenu(_:)),tag:"left"),actionItem("Rotate right",#selector(rotateMenu(_:)),tag:"right")]
+        items.forEach{$0.isEnabled=connected}
+        let pin=actionItem("Keep window on top",#selector(togglePin(_:)));pin.state=window.level == .floating ? .on : .off
+        showMenu(Array(items.prefix(4))+[.separator()]+Array(items.suffix(2))+[.separator(),actionItem("Fit Window to iPhone",#selector(fitWindow(_:))),pin,.separator(),actionItem("Stream Diagnostics…",#selector(showDiagnostics(_:))),actionItem("Open Bridge Log",#selector(showLog(_:)))],from:sender)
     }
     @objc private func showClipboardMenu(_ sender:NSButton) {
         guard connected else{return}
@@ -183,7 +234,7 @@ final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
         let available=(window.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x:0,y:0,width:900,height:900)
         let chrome=max(0,window.frame.height-phone.bounds.height)
         let h=min(phone.bounds.height,max(150,available.height-chrome-20))
-        let w=min(available.width-20,max(280,(h-16)*CGFloat(ratio)+71))
+        let w=min(available.width-20,max(window.contentMinSize.width,(h-16)*CGFloat(ratio)+24))
         guard let root=window.contentView else{return}
         window.setContentSize(NSSize(width:w,height:root.bounds.height))
         var frame=window.frame
@@ -247,7 +298,7 @@ final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
         if embedded {environment["PYTHONPATH"]=runtime.appendingPathComponent("site-packages").path;environment["PATH"]=runtime.appendingPathComponent("bin").path+":/usr/bin:/bin:/usr/sbin:/sbin"}
         p.environment=environment;p.standardOutput=logHandle;p.standardError=logHandle
         p.terminationHandler={[weak self] proc in DispatchQueue.main.async {
-            guard let self=self,self.bridgeGeneration==g,!self.closing else{return};self.connected=false;self.pump?.reset();self.phone.stopInputLocally();self.clipboard?.setConnected(false);self.setControls(false);self.stream?.stop();self.api?.stop();self.bridge=nil;try? self.logHandle?.close();self.logHandle=nil;self.setStatus("USB bridge exited (\(proc.terminationStatus))");self.scheduleBridgeRestart()
+            guard let self=self,self.bridgeGeneration==g,!self.closing else{return};self.connected=false;self.pump?.reset();self.phone.stopInputLocally();self.clipboard?.setConnected(false);self.setControls(false);self.stream?.stop();self.hasLiveImage=false;self.api?.stop();self.bridge=nil;try? self.logHandle?.close();self.logHandle=nil;self.setStatus("USB bridge exited (\(proc.terminationStatus))");self.scheduleBridgeRestart()
         }}
         do {try p.run()}catch{setStatus("Cannot start USB bridge: \(error.localizedDescription)");try? logHandle?.close();logHandle=nil;return}
         bridge=p;setStatus("Starting USB bridge…")
@@ -283,7 +334,7 @@ final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
         if let p=bridge,p.isRunning {stream?.reconnect()}else{launchBridge()}
     }
     @objc private func hardware(_ sender:NSButton){if let id=sender.identifier?.rawValue{phone.button(id)};window.makeFirstResponder(phone)}
-    @objc private func swipeMenu(_ sender:NSMenuItem){if let id=sender.representedObject as? String{window.makeFirstResponder(phone);phone.swipe(id)}}
+    @objc private func swipeMenu(_ sender:NSMenuItem){if connected,let id=sender.representedObject as? String{window.makeFirstResponder(phone);phone.swipe(id)}}
     @objc private func rotateMenu(_ sender:NSMenuItem) {
         guard connected,let id=sender.representedObject as? String,let data=try? JSONSerialization.data(withJSONObject:["direction":id])else{return}
         phone.cancelInput();api.send("/rotate",method:"POST",body:data){[weak self] result in DispatchQueue.main.async {if case .failure = result{self?.setClipStatus("Rotation request failed")}}};window.makeFirstResponder(phone)

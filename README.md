@@ -16,15 +16,17 @@ The packaged app includes its Python runtime and USB bridge. It does not require
 
 ## Controls
 
+The main window has a compact bottom dock, native light/dark appearance, a USB status chip and a dedicated Update button. Advanced controls and stream diagnostics are available from the More (···) menu, keeping the phone screen clear. A connection screen appears until the first live image; reconnects retain the last picture when available. The new layout uses its own saved window frame to avoid inheriting oversized windows from older versions.
+
 | Action | Input |
 | --- | --- |
 | Tap / drag / scroll | Mouse or trackpad in the phone view |
-| Home, Lock, Volume ±, Mute, Siri | Side toolbar |
-| Rotate or swipe | Side toolbar menus |
+| Home, Lock, Volume ±, Mute, Siri | Bottom control dock |
+| Rotate or swipe | More (···) menu |
 | Copy / paste text | ⌘C / ⌘V in the phone view |
 | Push / Pull / Type Unicode | Clipboard menu |
-| Keep above other windows | Pin |
-| Retry a connection | Reconnect |
+| Keep above other windows | Pin or More (···) |
+| Retry a connection | Reconnect (header) |
 | Fit window | View → Fit Window to iPhone |
 | Stream metrics | View → Stream Diagnostics |
 | Update | Header button or application menu |
@@ -73,7 +75,7 @@ The GitHub Actions workflow builds an arm64 ZIP, checks its extracted runtime an
 
 - **No device:** unlock and trust the phone, use a USB data cable, connect only one device, enable any required developer services, and close competing mirroring applications.
 - **Brief freezes:** open Stream Diagnostics and note RX, Enqueue, Video Q, Skipped and HID wait/ACK. A static screen may legitimately stop producing frames. Reconnect if a session fails to recover.
-- **Repeated crashes:** use Reconnect or open the bridge log from the header. The local log is `~/Library/Logs/iPhoneMirrorUnified.log`. Review and redact device identifiers before sharing logs.
+- **Repeated crashes:** use Reconnect or open the bridge log from More (···). The local log is `~/Library/Logs/iPhoneMirrorUnified.log`. Review and redact device identifiers before sharing logs.
 - **No update:** wait for a successful release build; source-only commits do not install automatically.
 
 ## License
