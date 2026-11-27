@@ -1,0 +1,259 @@
+import Foundation
+import AppKit
+import AVFoundation
+import CoreMedia
+import CoreFoundation
+import QuartzCore
+
+struct APIError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+final class NativeAPI {
+    let port: Int, token: String
+    private let session: URLSession
+    init(port: Int, token: String) {
+        self.port=port; self.token=token
+        let config=URLSessionConfiguration.ephemeral
+        config.httpMaximumConnectionsPerHost=4
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.connectionProxyDictionary = [:]
+        config.timeoutIntervalForRequest=15
+        session=URLSession(configuration:config)
+    }
+    func request(_ path:String, method:String="GET", body:Data?=nil, timeout:TimeInterval=15) -> URLRequest {
+        var r=URLRequest(url:URL(string:"http://127.0.0.1:\(port)\(path)")!,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:timeout)
+        r.httpMethod=method; r.httpBody=body
+        r.setValue(token,forHTTPHeaderField:"X-Mirror-Token")
+        if body != nil { r.setValue("application/json",forHTTPHeaderField:"Content-Type") }
+        return r
+    }
+    @discardableResult func send(_ path:String, method:String="GET", body:Data?=nil, timeout:TimeInterval=15,
+                                 completion:@escaping (Result<Data,Error>)->Void) -> URLSessionDataTask {
+        let task=session.dataTask(with:request(path,method:method,body:body,timeout:timeout)) { data,response,error in
+            if let error=error { completion(.failure(error)); return }
+            guard let r=response as? HTTPURLResponse, (200...299).contains(r.statusCode) else {
+                completion(.failure(APIError(message:"HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)"))); return
+            }
+            completion(.success(data ?? Data()))
+        }; task.resume(); return task
+    }
+    func stop() { session.invalidateAndCancel() }
+}
+struct VideoGeometry: Equatable {
+    let fullW: Double, fullH: Double, contentW: Double, contentH: Double, rotation: Int
+}
+struct StreamStats {
+    let rx: Double, enqueued: Double, mbps: Double, skipped: Int, wait: Int, width: Int, height: Int
+}
+
+// AVFoundation receives original compressed HEVC access units. No WebGL,
+// browser, CPU BGRA framebuffer, or software re-encode is involved.
+final class NativeStream: NSObject, URLSessionDataDelegate {
+    private let api: NativeAPI
+    private let layer: AVSampleBufferDisplayLayer
+    private let queue=DispatchQueue(label:"mirror.native.video",qos:.userInteractive)
+    private var session: URLSession!
+    private var task: URLSessionDataTask?
+    private var configTask: URLSessionDataTask?
+    private var parser=RecordParser(), format: CMVideoFormatDescription?
+    private var display: DisplayInfo?, rotation=0
+    private var waitingKey=true, running=false, hasSample=false
+    private var generation=0, attempts=0
+    private var sequence:Int64=0
+    private struct Pending { let record:StreamRecord; let time:TimeInterval }
+    private var pending=[Pending](), drainScheduled=false
+    private var lastPLI:TimeInterval = -100, firstDeadline:DispatchWorkItem?
+    private var recoverySince:TimeInterval?
+    private var lastGeometry:VideoGeometry?
+    private var rx=0, sent=0, bytes=0, skipped=0, lastStats=ProcessInfo.processInfo.systemUptime
+    private var statsTimer:DispatchSourceTimer?
+    var onGeometry:((VideoGeometry)->Void)?
+    var onStatus:((String,Bool)->Void)?
+    var onStats:((StreamStats)->Void)?
+    init(api:NativeAPI, layer:AVSampleBufferDisplayLayer) {
+        self.api=api;self.layer=layer
+        super.init()
+        let config=URLSessionConfiguration.ephemeral
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.connectionProxyDictionary = [:]
+        config.timeoutIntervalForRequest=90
+        config.timeoutIntervalForResource=7*24*3600
+        let operation=OperationQueue(); operation.maxConcurrentOperationCount=1;operation.underlyingQueue=queue
+        session=URLSession(configuration:config,delegate:self,delegateQueue:operation)
+    }
+    private func status(_ text:String,_ ready:Bool) {
+        DispatchQueue.main.async { [weak self] in self?.onStatus?(text,ready) }
+    }
+    func start() { queue.async { [weak self] in
+        guard let self=self,!self.running else {return};self.running=true;self.attempts=0;self.connect();self.startStats()
+    } }
+    func reconnect() { queue.async { [weak self] in
+        guard let self=self,self.running else {return};self.attempts=0;self.connect()
+    } }
+    func stop() { queue.sync { [self] in
+        running=false;generation+=1;firstDeadline?.cancel();firstDeadline=nil;configTask?.cancel();task?.cancel();task=nil
+        statsTimer?.cancel();statsTimer=nil;pending.removeAll();session.invalidateAndCancel();layer.flushAndRemoveImage()
+    } }
+    private func startStats() {
+        let timer=DispatchSource.makeTimerSource(queue:queue)
+        timer.schedule(deadline:.now()+1,repeating:1,leeway:.milliseconds(100))
+        timer.setEventHandler { [weak self] in self?.report() };statsTimer=timer;timer.resume()
+    }
+    private func report() {
+        let now=ProcessInfo.processInfo.systemUptime,dt=max(0.001,now-lastStats)
+        if let since=recoverySince,running,task != nil {
+            if now-since>12 {retry("Recovering video stream")}
+            else {requestKey()}
+        }
+        let dims=format.map { CMVideoFormatDescriptionGetDimensions($0) }
+        let stats=StreamStats(rx:Double(rx)/dt,enqueued:Double(sent)/dt,mbps:Double(bytes)*8/1_000_000/dt,skipped:skipped,wait:pending.count,width:Int(dims?.width ?? 0),height:Int(dims?.height ?? 0))
+        rx=0;sent=0;bytes=0;skipped=0;lastStats=now
+        DispatchQueue.main.async { [weak self] in self?.onStats?(stats) }
+    }
+    private func connect() {
+        guard running else {return}
+        generation+=1;let g=generation
+        firstDeadline?.cancel();configTask?.cancel();task?.cancel();task=nil
+        parser.reset();pending.removeAll();format=nil;display=nil;rotation=0;waitingKey=true;hasSample=false;recoverySince=nil;lastGeometry=nil
+        layer.flush();status("Connecting to USB iPhone…",false)
+        configTask=api.send("/codec",timeout:12) { [weak self] result in
+            guard let self=self else {return};self.queue.async {
+                guard self.running,self.generation==g else {return}
+                do {
+                    let data=try result.get();try self.configure(data)
+                    let r=self.api.request("/stream.bin",timeout:90)
+                    let task=self.session.dataTask(with:r);self.task=task;task.resume()
+                    let deadline=DispatchWorkItem { [weak self] in
+                        guard let self=self,self.running,self.generation==g,!self.hasSample else {return};self.retry("Waiting for a keyframe")
+                    };self.firstDeadline=deadline;self.queue.asyncAfter(deadline:.now()+18,execute:deadline)
+                } catch {self.retry("Waiting for USB stream: \(error.localizedDescription)")}
+            }
+        }
+    }
+    private func retry(_ reason:String) {
+        guard running else {return}
+        generation+=1;let g=generation;firstDeadline?.cancel();configTask?.cancel();task?.cancel();task=nil
+        pending.removeAll();waitingKey=true;hasSample=false;recoverySince=nil
+        attempts=min(attempts+1,6);status(reason+" · retrying",false)
+        let delay=min(8.0,0.6*pow(1.6,Double(attempts-1)))
+        queue.asyncAfter(deadline:.now()+delay) { [weak self] in guard let self=self,self.running,self.generation==g else{return};self.connect() }
+    }
+    private func configure(_ data:Data) throws {
+        let config=try JSONDecoder().decode(DecoderConfig.self,from:data)
+        guard let hvcc=Data(base64Encoded:config.description) else {throw WireError.malformedConfig}
+        let sets=try HEVCConfig(hvcc).sets.map{$0 as NSData}
+        let pointers=sets.map{$0.bytes.assumingMemoryBound(to:UInt8.self)}, sizes=sets.map{$0.length}
+        var desc:CMFormatDescription?
+        let code=withExtendedLifetime(sets) {
+            pointers.withUnsafeBufferPointer { ptr in sizes.withUnsafeBufferPointer { lens in
+                CMVideoFormatDescriptionCreateFromHEVCParameterSets(allocator:kCFAllocatorDefault,parameterSetCount:sets.count,parameterSetPointers:ptr.baseAddress!,parameterSetSizes:lens.baseAddress!,nalUnitHeaderLength:4,extensions:nil,formatDescriptionOut:&desc)
+            } }
+        }
+        guard code==0,let desc=desc else {throw APIError(message:"HEVC format error \(code)")}
+        format=desc;display=config.display;rotation=config.display?.rotation ?? 0
+        pending.removeAll();waitingKey=true;layer.flush();publishGeometry()
+    }
+    private func publishGeometry() {
+        guard let format=format else {return}
+        let dims=CMVideoFormatDescriptionGetPresentationDimensions(format,usePixelAspectRatio:true,useCleanAperture:true)
+        let w=Double(dims.width),h=Double(dims.height)
+        guard w>0,h>0 else{return}
+        var cw=w,ch=h,r=0
+        if let d=display,d.width>0,d.height>0 {
+            let same=(w>h)==(d.width>d.height)
+            r=same ? normalizedRotation(rotation) : 0
+            let dw=Double(same ? d.width : d.height),dh=Double(same ? d.height : d.width)
+            let s=min(1,w/dw)
+            // Crop only metadata-known padding; never guess the live gray crop.
+            cw=min(w,dw*s);ch=min(h,dh*s)
+        }
+        let geometry=VideoGeometry(fullW:w,fullH:h,contentW:cw,contentH:ch,rotation:r)
+        guard lastGeometry != geometry else{return};lastGeometry=geometry
+        DispatchQueue.main.async { [weak self] in self?.onGeometry?(geometry) }
+    }
+    func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive response:URLResponse,completionHandler:@escaping (URLSession.ResponseDisposition)->Void) {
+        guard running,dataTask===task,let http=response as? HTTPURLResponse,http.statusCode==200 else {completionHandler(.cancel);return}
+        completionHandler(.allow)
+    }
+    func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive data:Data) {
+        guard running,dataTask===task else{return}
+        do { let g=generation; for rec in try parser.append(data) { guard generation==g else{break};try process(rec) } }
+        catch {retry("Video format: \(error.localizedDescription)")}
+    }
+    func urlSession(_ session:URLSession,task ended:URLSessionTask,didCompleteWithError error:Error?) {
+        guard running,ended===task else{return};retry("USB stream ended")
+    }
+    private func process(_ rec:StreamRecord) throws {
+        switch rec.type {
+        case 3: try configure(rec.data)
+        case 4:
+            if let j=try JSONSerialization.jsonObject(with:rec.data) as? [String:Any],let r=j["rotation"] as? Int {rotation=r;publishGeometry()}
+        case 5:
+            if let j=try JSONSerialization.jsonObject(with:rec.data) as? [String:Any] {
+                if j["disconnected"] as? Bool == true {retry("iPhone disconnected")}
+                else if j["online"] as? Bool == false {status("iPhone video paused",false)}
+                else if hasSample {status("Connected · native HEVC",true)}
+            }
+        case 0,1,2:
+            rx+=1;bytes+=rec.data.count
+            if rec.type==2 {pending.removeAll();waitingKey=true;layer.flush()}
+            if waitingKey && rec.type==1 && pending.isEmpty {skipped+=1;requestKey();return}
+            if pending.count>=5 {
+                skipped+=pending.count;pending.removeAll();waitingKey=true
+                if rec.type==1 {skipped+=1;requestKey();return}
+            }
+            pending.append(Pending(record:rec,time:ProcessInfo.processInfo.systemUptime));drain()
+        default: break
+        }
+    }
+    private func requestKey() {
+        let now=ProcessInfo.processInfo.systemUptime
+        if recoverySince == nil {recoverySince=now}
+        guard now-lastPLI>=2.0 else{return};lastPLI=now
+        api.send("/pli",method:"POST",timeout:3){_ in}
+    }
+    private func drain() {
+        guard running,!pending.isEmpty else{return}
+        let now=ProcessInfo.processInfo.systemUptime
+        if now-pending[0].time>0.12 || layer.status == .failed {
+            if let key=pending.lastIndex(where:{$0.record.type != 1}),now-pending[key].time<0.12 {
+                skipped+=key;pending.removeFirst(key);waitingKey=true;layer.flush()
+            } else {skipped+=pending.count;pending.removeAll();waitingKey=true;requestKey();return}
+        }
+        while !pending.isEmpty && layer.isReadyForMoreMediaData {
+            let rec=pending.removeFirst().record
+            if waitingKey {
+                if rec.type==1 {skipped+=1;continue}
+                layer.flush();waitingKey=false;recoverySince=nil
+            }
+            do {try enqueue(rec)} catch {waitingKey=true;skipped+=pending.count+1;pending.removeAll();requestKey();return}
+            if !hasSample {hasSample=true;attempts=0;firstDeadline?.cancel();status("Connected · native HEVC",true)}
+        }
+        if !pending.isEmpty && !drainScheduled {
+            drainScheduled=true;queue.asyncAfter(deadline:.now() + .milliseconds(4)) { [weak self] in
+                guard let self=self else{return};self.drainScheduled=false;self.drain()
+            }
+        }
+    }
+    private func enqueue(_ rec:StreamRecord) throws {
+        guard let format=format,!rec.data.isEmpty else{throw WireError.malformedConfig}
+        var block:CMBlockBuffer?
+        let count=rec.data.count
+        var code=CMBlockBufferCreateWithMemoryBlock(allocator:kCFAllocatorDefault,memoryBlock:nil,blockLength:count,blockAllocator:kCFAllocatorDefault,customBlockSource:nil,offsetToData:0,dataLength:count,flags:kCMBlockBufferAssureMemoryNowFlag,blockBufferOut:&block)
+        guard code==0,let block=block else{throw APIError(message:"Block buffer \(code)")}
+        code=rec.data.withUnsafeBytes { raw in CMBlockBufferReplaceDataBytes(with:raw.baseAddress!,blockBuffer:block,offsetIntoDestination:0,dataLength:count) }
+        guard code==0 else{throw APIError(message:"Sample copy \(code)")}
+        sequence+=1
+        var timing=CMSampleTimingInfo(duration:.invalid,presentationTimeStamp:CMTime(value:sequence,timescale:60),decodeTimeStamp:.invalid)
+        var size=count,sample:CMSampleBuffer?
+        code=CMSampleBufferCreateReady(allocator:kCFAllocatorDefault,dataBuffer:block,formatDescription:format,sampleCount:1,sampleTimingEntryCount:1,sampleTimingArray:&timing,sampleSizeEntryCount:1,sampleSizeArray:&size,sampleBufferOut:&sample)
+        guard code==0,let sample=sample else{throw APIError(message:"Sample buffer \(code)")}
+        if let array=CMSampleBufferGetSampleAttachmentsArray(sample,createIfNecessary:true),CFArrayGetCount(array)>0 {
+            let dict=unsafeBitCast(CFArrayGetValueAtIndex(array,0),to:CFMutableDictionary.self)
+            CFDictionarySetValue(dict,Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+            if rec.type==1 {CFDictionarySetValue(dict,Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())}
+        }
+        layer.enqueue(sample);sent+=1
+    }
+}

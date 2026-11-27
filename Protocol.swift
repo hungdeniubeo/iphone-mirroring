@@ -1,0 +1,81 @@
+import Foundation
+
+// The pinned server transports [BE32 length including type][type][payload].
+// Buffer only incomplete records, compact once per input chunk, never append
+// decoded pixels to this path. Foundation-only so it is testable on Linux.
+enum WireError: Error { case invalidLength, malformedConfig }
+struct StreamRecord { let type: UInt8; let data: Data }
+struct RecordParser {
+    private var buffer = Data()
+    private var cursor = 0
+    mutating func reset() { buffer.removeAll(keepingCapacity: false); cursor = 0 }
+    mutating func append(_ data: Data) throws -> [StreamRecord] {
+        buffer.append(data)
+        var records: [StreamRecord] = []
+        while buffer.count - cursor >= 4 {
+            let i = buffer.startIndex + cursor
+            let n = (Int(buffer[i]) << 24) | (Int(buffer[i+1]) << 16) | (Int(buffer[i+2]) << 8) | Int(buffer[i+3])
+            guard n >= 1 && n <= 32 * 1024 * 1024 else { throw WireError.invalidLength }
+            guard buffer.count - cursor >= 4 + n else { break }
+            records.append(StreamRecord(type: buffer[i+4], data: buffer.subdata(in: i+5 ..< i+4+n)))
+            cursor += n+4
+        }
+        if cursor == buffer.count { buffer.removeAll(keepingCapacity: true); cursor = 0 }
+        else if cursor >= 65536 { buffer.removeFirst(cursor); cursor = 0 }
+        return records
+    }
+}
+struct DisplayInfo: Decodable { let width: Int; let height: Int; let rotation: Int? }
+struct DecoderConfig: Decodable { let codec: String; let description: String; let display: DisplayInfo? }
+struct HEVCConfig {
+    let sets: [Data]
+    init(_ data: Data) throws {
+        let b = [UInt8](data)
+        guard b.count >= 23, b[0] == 1, b[21]&3 == 3 else { throw WireError.malformedConfig }
+        var p = 23, vps: [Data] = [], sps: [Data] = [], pps: [Data] = []
+        func u16(_ i: Int) -> Int { Int(b[i]) << 8 | Int(b[i+1]) }
+        for _ in 0..<Int(b[22]) {
+            guard p+3 <= b.count else { throw WireError.malformedConfig }
+            let kind = b[p]&63, count = u16(p+1); p += 3
+            for _ in 0..<count {
+                guard p+2 <= b.count else { throw WireError.malformedConfig }
+                let n = u16(p); p += 2
+                guard n >= 2, p+n <= b.count else { throw WireError.malformedConfig }
+                let nal = Data(b[p..<p+n]); p += n
+                if kind == 32 { vps.append(nal) }; if kind == 33 { sps.append(nal) }; if kind == 34 { pps.append(nal) }
+            }
+        }
+        guard !vps.isEmpty, !sps.isEmpty, !pps.isEmpty else { throw WireError.malformedConfig }
+        sets = vps+sps+pps
+    }
+}
+func normalizedRotation(_ degrees: Int) -> Int { let d = (degrees%360+360)%360; return [0,90,180,270].contains(d) ? d : 0 }
+func inverseTouch(_ u: Double, _ v: Double, rotation: Int) -> (Int,Int) {
+    let x: Double, y: Double
+    switch normalizedRotation(rotation) {
+    case 90: x=v; y=1-u
+    case 180: x=1-u; y=1-v
+    case 270: x=1-v; y=u
+    default: x=u; y=v
+    }
+    return (Int((min(1,max(0,x))*65535).rounded()),Int((min(1,max(0,y))*65535).rounded()))
+}
+
+// Explicit menu swipes describe finger motion in top-left source coordinates.
+func swipeDirectionSign(_ direction: String) -> Double {
+    direction == "up" || direction == "left" ? -1 : 1
+}
+
+// Strict three-part versions: no pre-release, paths or shell fragments.
+func stableVersion(_ raw: String) -> [Int]? {
+    let s = raw.hasPrefix("v") ? String(raw.dropFirst()) : raw
+    let parts = s.split(separator: ".", omittingEmptySubsequences: false)
+    guard parts.count == 3 else { return nil }
+    var numbers = [Int]()
+    for part in parts {
+        guard !part.isEmpty, part.count <= 8, part.utf8.allSatisfy({ (48...57).contains($0) }),
+              let n = Int(part), String(n) == String(part) else { return nil }
+        numbers.append(n)
+    }
+    return numbers
+}

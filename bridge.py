@@ -1,0 +1,398 @@
+# /// script
+# requires-python = ">=3.13,<3.14"
+# dependencies = ["pymobiledevice3==11.64.0"]
+# ///
+"""Local USB/HEVC bridge for the native macOS viewer.
+Runtime extension of pymobiledevice3 v11.64.0 (GPL-3.0); no package files changed.
+No VNC, decode, framebuffer conversion or browser in this process.
+"""
+from __future__ import annotations
+import argparse
+import asyncio
+import contextlib
+from collections import deque
+import hmac
+import importlib.metadata
+import inspect
+import json
+import logging
+import os
+import signal
+import socket
+import sys
+import textwrap
+import time
+
+VERSION = '11.64.0'
+BUTTONS = {'home', 'lock', 'volume-up', 'volume-down', 'mute', 'siri'}
+LOG = logging.getLogger('native-bridge')
+
+
+def replace_once(src, old, new):
+    if src.count(old) != 1:
+        raise RuntimeError('Pinned upstream HTTP anchor changed: ' + old[:65])
+    return src.replace(old, new, 1)
+
+
+def encode(obj):
+    return json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+
+
+def parse_job(body):
+    if len(body) > 48000:
+        raise ValueError('request too large')
+    data = json.loads(body)
+    if not isinstance(data, dict):
+        raise ValueError('invalid request')
+    op = data.get('op')
+    if op == 'touch':
+        if data.get('type') not in ('contact', 'release') or any(type(data.get(k)) is not int or not 0 <= data[k] <= 65535 for k in ('x','y')):
+            raise ValueError('invalid touch')
+    elif op == 'key':
+        u = data.get('usages')
+        if not isinstance(u, list) or len(u) > 16 or any(type(v) is not int or not 0 <= v <= 255 for v in u):
+            raise ValueError('invalid keyboard report')
+    elif op == 'button':
+        if data.get('name') not in BUTTONS or data.get('state','press') not in ('press','down','up'):
+            raise ValueError('invalid button')
+    elif op in ('paste','clipboard-set'):
+        if not isinstance(data.get('text'), str) or not data['text']:
+            raise ValueError('no text')
+    elif op not in ('warm','release-all','copy'):
+        raise ValueError('unknown command')
+    return data
+
+
+async def dispatch_job(server, body):
+    """One acknowledged input path; no fire-and-forget ACK before HID dispatch.
+    The lock is independent of the media writer and clipboard event polling.
+    """
+    try:
+        data = parse_job(body)
+    except (ValueError, TypeError, UnicodeError):
+        return 400, b'invalid request'
+    t = time.monotonic()
+    # Background clipboard pushes must not hold the touch/keyboard lock.
+    # The dedicated clipboard lock also fences explicit paste against them.
+    if data['op'] == 'clipboard-set':
+        session = getattr(server, '_active_session_id', None)
+        try:
+            async with server._native_clip_lock:
+                if (server._device_disconnected.is_set() or server._active_service is None
+                        or getattr(server, '_active_session_id', None) != session):
+                    return 503, b'device not ready'
+                await asyncio.wait_for(server._clipboard_set(text=data['text']), timeout=8)
+                if server._device_disconnected.is_set() or getattr(server, '_active_session_id', None) != session:
+                    return 503, b'session changed'
+            return 200, b'ok'
+        except Exception as exc:
+            LOG.warning('Clipboard write failed (%s)', type(exc).__name__)
+            return 503, b'clipboard write failed'
+    async with server._native_lock:
+        if server._device_disconnected.is_set() or server._active_service is None:
+            return 503, b'device not ready'
+        session = getattr(server, '_active_session_id', None)
+        if getattr(server, '_native_session', None) != session:
+            server._native_session = session
+            server._native_touch = None
+        def alive():
+            return (not server._device_disconnected.is_set() and server._active_service is not None
+                    and getattr(server, '_active_session_id', None) == session)
+        async def checked(handler, payload):
+            if not alive():
+                raise ConnectionError('session changed')
+            code, _ = await handler(encode(payload))
+            if code != 200:
+                raise RuntimeError('device rejected input')
+        async def key(usages):
+            await checked(server._handle_key, {'usages': usages})
+        async def chord(usage):
+            try:
+                await key([227])
+                await key([227,usage])
+                await asyncio.sleep(.025)
+            finally:
+                if alive():
+                    with contextlib.suppress(Exception):
+                        await key([])
+        async def release_touch():
+            if server._native_touch is not None:
+                x,y = server._native_touch
+                await checked(server._handle_touch, {'type':'release','x':x,'y':y})
+                server._native_touch = None
+        async def run():
+            op = data['op']
+            if op == 'warm':
+                await server._ensure_keyboard()
+            elif op == 'touch':
+                point = (data['x'],data['y'])
+                # Keep an uncertain contact tracked until an acknowledged release.
+                if data['type'] == 'contact':
+                    server._native_touch = point
+                await checked(server._handle_touch, {k:data[k] for k in ('type','x','y')})
+                if data['type'] == 'release':
+                    server._native_touch = None
+            elif op == 'key':
+                await key(data['usages'])
+            elif op == 'button':
+                await checked(server._handle_button, {'name':data['name'],'state':data.get('state','press')})
+            elif op == 'release-all':
+                await release_touch()
+                await key([])
+            elif op == 'copy':
+                await chord(6)
+            elif op == 'paste':
+                # Use the service's actual UTF-8 pasteboard setter. Do NOT send
+                # Cmd+V on failure; doing so could paste an older clipboard.
+                async with server._native_clip_lock:
+                    await asyncio.wait_for(server._clipboard_set(text=data['text']), timeout=8)
+                    if not alive():
+                        raise ConnectionError('session changed during clipboard write')
+                    await chord(25)
+                    await asyncio.sleep(.05)
+        try:
+            await asyncio.wait_for(run(), timeout=12)
+            return 200, b'ok'
+        except (Exception, asyncio.CancelledError) as exc:
+            # No clipboard/key content in log. Never retry an ambiguous input.
+            LOG.warning('Input %s failed (%s)', data['op'], type(exc).__name__)
+            if alive() and data['op'] in ('touch', 'key', 'release-all'):
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(release_touch(), timeout=.5)
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(key([]), timeout=.5)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            return 503, b'input failed; check device'
+        finally:
+            server._native_hid_ms = (time.monotonic()-t)*1000
+
+
+class NativeMediaQueue:
+    """Soft bound in frames AND age; preserve upstream recovery semantics.
+
+    ScreenStreamServer drains via get_nowait() before marking needs_key. Carry
+    control records (format, rotation, online state) across that drain; the
+    native consumer uses get(), never drops independent HEVC delta frames.
+    """
+    def __init__(self):
+        self.items = deque()
+        self.controls = {}
+        self.ready = asyncio.Event()
+
+    def qsize(self):
+        return len(self.items)
+
+    def empty(self):
+        return not self.items
+
+    def full(self):
+        return len(self.items) >= 16 or bool(self.items and time.monotonic()-self.items[0][0] > .22)
+
+    def put_nowait(self, msg):
+        if len(msg) > 4 and msg[4] in (3, 4, 5):
+            self.controls.pop(msg[4], None)
+        self.items.append((time.monotonic(), msg))
+        self.ready.set()
+
+    def get_nowait(self):
+        if not self.items:
+            raise asyncio.QueueEmpty
+        _, msg = self.items.popleft()
+        if len(msg) > 4 and msg[4] in (3, 4, 5):
+            self.controls[msg[4]] = msg
+        if not self.items and not self.controls:
+            self.ready.clear()
+        return msg
+
+    async def get(self):
+        while not self.items and not self.controls:
+            self.ready.clear()
+            await self.ready.wait()
+        if self.controls:
+            kind = min(self.controls)
+            return self.controls.pop(kind)
+        _, msg = self.items.popleft()
+        return msg
+
+
+async def media_next(queue, reader, writer):
+    # A static screen is not a dead connection. An idle heartbeat keeps the
+    # viewer's HTTP request alive; the upstream RTCP watchdog judges device health.
+    deadline = time.monotonic() + 5.0
+    while not reader.at_eof() and not writer.is_closing():
+        try:
+            return await asyncio.wait_for(queue.get(), 1.0)
+        except TimeoutError:
+            if time.monotonic() >= deadline:
+                return b"\x00\x00\x00\x01\x06"
+    return None
+
+
+def install_patch(module, token, port, parent=0):
+    cls = module.ScreenStreamServer
+    orig_init, orig_serve, orig_refuse = cls.__init__, cls.serve, cls._refuse_request
+    orig_fresh = getattr(cls, "_ensure_fresh_stream", None)
+    source = textwrap.dedent(inspect.getsource(cls._serve_connection))
+    anchor = '        if method == "POST" and path in ("/touch", "/button", "/key"):'
+    # inspect.getsource dedent removes the class indentation: the HTTP loop
+    # contains 8 spaces here. Native control routes only; reject web HID.
+    insert = '''        if method == "POST" and path == "/native-input":
+            body = await self._read_body(reader, headers, limit=65536)
+            code, result = await _native_dispatch_job(self, body)
+            status = {200: b"200 OK", 400: b"400 Bad Request", 503: b"503 Device Not Ready"}[code]
+            keep_alive = headers.get("connection", "").lower() != "close"
+            conn = b"keep-alive" if keep_alive else b"close"
+            writer.write(b"HTTP/1.1 " + status + b"\\r\\nContent-Type: text/plain\\r\\nContent-Length: " + str(len(result)).encode() + b"\\r\\nConnection: " + conn + b"\\r\\n\\r\\n" + result)
+            await writer.drain()
+            if not keep_alive:
+                writer.close()
+                return
+            continue
+        if method == "POST" and path in ("/touch", "/button", "/key"):
+            _respond(writer, b"403 Native Control Only")
+            await writer.drain()
+            writer.close()
+            return
+'''
+    source = replace_once(source, anchor, insert + anchor)
+    # Delete the now-unreachable old HID branch entirely (including old raw
+    # body debug logging). Keep all other upstream endpoints unchanged.
+    start = source.index(anchor, source.index('return\n', source.index('403 Native Control Only')))
+    end = source.index('        # Anything else falls through', start)
+    source = source[:start] + source[end:]
+    # Retain upstream queue loss/keyframe recovery. Bound only the native
+    # subscriber's unsent queue; never discard a delta and then decode its dependents.
+    source = replace_once(source, 'queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)\n    queue.put_nowait(self._init_sequence)', 'queue = _native_media_queue()\n    queue.put_nowait(self._init_sequence)')
+    old = '''        while True:
+            msg = await queue.get()
+            writer.write(f"{len(msg):x}\\r\\n".encode() + msg + b"\\r\\n")
+            await writer.drain()
+    except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):'''
+    new = '''        writer.transport.set_write_buffer_limits(high=131072, low=32768)
+        while True:
+            msg = await _native_media_next(queue, reader, writer)
+            if msg is None:
+                break
+            writer.write(f"{len(msg):x}\\r\\n".encode() + msg + b"\\r\\n")
+            try:
+                await asyncio.wait_for(writer.drain(), timeout=1.5)
+            except asyncio.TimeoutError:
+                break
+    except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):'''
+    source = replace_once(source, old, new)
+    namespace = {}
+    module._native_dispatch_job = dispatch_job
+    module._native_media_next = media_next
+    module._native_media_queue = NativeMediaQueue
+    exec(compile(source, '<native-http>', 'exec'), vars(module), namespace)
+
+    def init(self, *args, **kwargs):
+        orig_init(self,*args,**kwargs)
+        self._native_lock = asyncio.Lock()
+        self._native_clip_lock = asyncio.Lock()
+        self._native_touch = None
+        self._native_hid_ms = 0.0
+
+    def refuse(self, headers):
+        supplied = headers.get('x-mirror-token','')
+        if (headers.get('host','').lower() != f'127.0.0.1:{port}' or 'origin' in headers
+                or not hmac.compare_digest(supplied.encode('utf-8'), token.encode('utf-8'))):
+            return b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+        return orig_refuse(self, headers)
+
+    async def serve(self, *args, **kwargs):
+        async def monitor():
+            while True:
+                await asyncio.sleep(1)
+                try:
+                    os.kill(parent,0)
+                except ProcessLookupError:
+                    os.kill(os.getpid(),signal.SIGINT)
+                    return
+        task = asyncio.create_task(monitor()) if parent > 1 else None
+        try:
+            return await orig_serve(self,*args,**kwargs)
+        finally:
+            if task:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+    cls.__init__, cls._refuse_request, cls.serve = init, refuse, serve
+    cls._serve_connection = namespace['_serve_connection']
+    if orig_fresh is not None:
+        async def fresh(self, force=False):
+            # New session can carry new parameter sets even on the same display.
+            if self._active_service is not None and (force or self._stream_dirty):
+                self._reconfigure_pending = True
+            return await orig_fresh(self, force=force)
+        cls._ensure_fresh_stream = fresh
+
+
+async def select_usb():
+    from pymobiledevice3.usbmux import list_devices
+    last = None
+    while True:
+        try:
+            devices = await asyncio.wait_for(list_devices(), 5)
+            serials = sorted({d.serial for d in devices if d.is_usb})
+            if len(serials) == 1:
+                return serials[0]
+            message = 'Connect and trust exactly one USB iPhone; found %d.' % len(serials)
+        except Exception as exc:
+            message = 'Waiting for USB service (%s)' % type(exc).__name__
+        if message != last:
+            print(message, flush=True)
+            last = message
+        await asyncio.sleep(2.0)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--check', action='store_true')
+    ap.add_argument('--port',type=int,default=8766)
+    ap.add_argument('--parent',type=int,default=0)
+    ap.add_argument('--kernel',action='store_true',help='existing USB tunnel helper on port 49151')
+    ap.add_argument('--rctl',action='store_true',help='compare receiver feedback')
+    args=ap.parse_args()
+    if importlib.metadata.version('pymobiledevice3') != VERSION:
+        raise SystemExit('Wrong pymobiledevice3 version')
+    if not 1024 <= args.port <= 65535:
+        raise SystemExit('Invalid port')
+    from pymobiledevice3.remote.core_device import screen_stream
+    token = os.environ.pop('MIRROR_TOKEN','')
+    if not args.check and len(token)<32:
+        raise SystemExit('Start through the native app.')
+    install_patch(screen_stream, token or 'preflight-only', args.port, args.parent)
+    if args.check:
+        print('Native bridge source compatibility PASS'); return 0
+    for k in ('PYMOBILEDEVICE3_UDID','PYMOBILEDEVICE3_NATIVE','PYMOBILEDEVICE3_REMOTEPAIRING','PYMOBILEDEVICE3_RECONNECT_ANY'):
+        os.environ.pop(k,None)
+    with socket.socket() as sock:
+        try: sock.bind(('127.0.0.1',args.port))
+        except OSError: raise SystemExit('Port already in use; quit the old viewer.')
+    async def wait_usb():
+        task = asyncio.create_task(select_usb())
+        try:
+            while not task.done():
+                if args.parent > 1:
+                    try: os.kill(args.parent, 0)
+                    except ProcessLookupError:
+                        task.cancel()
+                        raise SystemExit('Viewer closed')
+                await asyncio.wait({task}, timeout=1)
+            return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError): await task
+    udid=asyncio.run(wait_usb())
+    connection=['--tunnel',f'{udid}:49151'] if args.kernel else ['--userspace','--udid',udid]
+    sys.argv[:]=['pymobiledevice3','--reconnect','developer','core-device','display','serve-web',*connection,
+                 '--bind','127.0.0.1','--http-port',str(args.port),'--no-audio','--no-motion-idr',
+                 '--rctl' if args.rctl else '--no-rctl']
+    from pymobiledevice3.__main__ import main as pmd_main
+    return pmd_main()
+
+if __name__=='__main__':
+    raise SystemExit(main())

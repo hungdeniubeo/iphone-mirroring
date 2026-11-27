@@ -1,0 +1,10 @@
+.DS_Store
+*.app/
+.unified-build.*/
+.iPhoneMirror-update-*/
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+*.zip
+*.log

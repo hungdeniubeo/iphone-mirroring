@@ -1,0 +1,68 @@
+name: Build and publish macOS app
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Test protocol, bridge and version parser
+        run: bash test.sh
+      - name: Build portable Apple Silicon app
+        run: bash build.sh --build-only
+      - name: Package and test extracted release
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == arm64 ]]
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent 'iPhoneMirror Unified.app' dist/iPhoneMirror-macos-arm64.zip
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          ditto -x -k dist/iPhoneMirror-macos-arm64.zip "$tmp"
+          app="$tmp/iPhoneMirror Unified.app"
+          codesign --verify --strict --deep "$app"
+          env -u PYTHONHOME -u PYTHONPATH PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 "$app/Contents/Resources/runtime/bin/python3.13" -B "$app/Contents/Resources/bridge.py" --check
+          cd dist
+          shasum -a 256 iPhoneMirror-macos-arm64.zip > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iPhoneMirror-macos-arm64
+          path: dist/*
+          if-no-files-found: error
+  release:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: iPhoneMirror-macos-arm64
+          path: dist
+      - name: Publish versioned release if new
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import plistlib; print(plistlib.load(open("Info.plist", "rb"))["CFBundleShortVersionString"])')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag is already published. Bump Info.plist for a new update."
+          else
+            gh release create "$tag" dist/iPhoneMirror-macos-arm64.zip dist/SHA256SUMS.txt --target "$GITHUB_SHA" --title "iPhoneMirror $tag" --notes-file CHANGELOG.md
+          fi

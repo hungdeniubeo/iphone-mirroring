@@ -1,1 +1,81 @@
-# iphone-mirroring
+# iPhoneMirror Unified
+
+A compact macOS app for viewing and controlling a connected iPhone over USB. Native HEVC playback, keyboard and mouse input, hardware shortcuts, and text clipboard sharing in one window. No browser or VNC viewer.
+
+[Download for Apple Silicon](https://github.com/hungdeniubeo/iphone-mirroring/releases/latest) · [Build status](https://github.com/hungdeniubeo/iphone-mirroring/actions)
+
+## Install
+
+1. Download `iPhoneMirror-macos-arm64.zip` from a successful GitHub Release and extract it.
+2. Move `iPhoneMirror Unified.app` to Applications (or a writable `~/Applications` folder), then open it.
+3. Connect one unlocked iPhone using a USB data cable. Accept **Trust This Computer** and any developer-service setup prompts on your own device. The app waits for a USB device and attempts to connect automatically.
+
+The packaged app includes its Python runtime and USB bridge. It does not require `uv`, Homebrew, Xcode or a Terminal at runtime. Source builds are a separate developer workflow.
+
+**Requirements:** Apple Silicon Mac; macOS 13 or newer is the viewer's deployment target, with packaged builds tested by CI on macOS 15. Supported iOS devices need the CoreDevice display/HID services exposed by the pinned upstream version. Developer Mode and a compatible mounted developer disk image may be required. Not every iOS version or device supports this protocol. Close other iPhone mirroring or capture sessions if they conflict. Releases use ad-hoc signing; they are not Apple-notarized. macOS may require you to review and approve the app in Privacy & Security before its first launch. Do not disable Gatekeeper.
+
+## Controls
+
+| Action | Input |
+| --- | --- |
+| Tap / drag / scroll | Mouse or trackpad in the phone view |
+| Home, Lock, Volume ±, Mute, Siri | Side toolbar |
+| Rotate or swipe | Side toolbar menus |
+| Copy / paste text | ⌘C / ⌘V in the phone view |
+| Push / Pull / Type Unicode | Clipboard menu |
+| Keep above other windows | Pin |
+| Retry a connection | Reconnect |
+| Fit window | View → Fit Window to iPhone |
+| Stream metrics | View → Stream Diagnostics |
+| Update | Header button or application menu |
+
+Clipboard sync is opt-in and currently text only. Device-side paste may require confirmation or a focused text field. Video and controls remain local; no cloud relay or VNC server is used. Audio playback on the Mac is not implemented.
+
+## Updates
+
+Click **Update** to check this repository's latest stable Release. If a newer matching build exists, approve **Download & Install**. The updater checks the release asset's SHA-256 digest, bundle identifier, version, architecture metadata and macOS code signature before replacing the app and relaunching it. The previous bundle and installer log are retained in a hidden `.iPhoneMirror-update-*` folder beside the app for manual rollback. Remove old backups only after verifying the new version. Install the app in a writable location; app translocation or a read-only disk image will prevent self-updates.
+
+The updater trusts GitHub HTTPS and this repository's release metadata. SHA-256 is an integrity check, not proof of publisher identity; ad-hoc signatures are not a substitute for Developer ID signing, notarization or a dedicated signed update feed. No automatic installation from arbitrary Git commits or dependency upgrades. New versions must be published as releases.
+
+## Design
+
+```text
+iPhone HEVC / USB
+        │
+CoreDevice bridge ── bounded, authenticated loopback HTTP
+        │
+AVSampleBufferDisplayLayer (compressed HEVC)
+        │
+Native AppKit window
+
+Mouse / keyboard → independent HID channel → iPhone
+Clipboard        → separate pasteboard channel → iPhone
+```
+
+The display path does not transcode video to JPEG or send BGRA framebuffers through VNC. The app aims to avoid accumulated latency by limiting pending frames, recovering at valid HEVC keyframes, requesting keyframes at a bounded rate, and retaining the previous image during reconnect. An idle heartbeat is separate from video frames; upstream RTCP liveness determines whether the device is actually silent. USB bridge restarts are capped and backed off. No zero-latency or 60 FPS guarantee is made: iOS capture resolution, bitrate, frame cadence and USB performance are device-controlled. The status bar reports received and submitted frames, not measured glass-to-glass latency.
+
+## Build from source
+
+On a Mac with Xcode/Command Line Tools and [uv](https://docs.astral.sh/uv/getting-started/installation/):
+
+```sh
+git clone https://github.com/hungdeniubeo/iphone-mirroring.git
+cd iphone-mirroring
+bash test.sh
+bash build.sh
+```
+
+`bash build.sh --build-only` builds without launching. Portable builds copy a relocatable Python 3.13 distribution and install `pymobiledevice3==11.64.0` into the app. The bridge verifies the pinned upstream source at build time and after relocation. `bash build.sh --dev` uses the local uv environment instead, for development only. `--kernel` launches against an existing supported kernel tunnel (advanced, not required by the default userspace path).
+
+The GitHub Actions workflow builds an arm64 ZIP, checks its extracted runtime and code signature, and publishes a new Release when the version in `Info.plist` changes on `main`. A failed build does not publish a release. Bump the three-part version, update the changelog, and commit to publish an update. No physical iPhone is available to CI; real-device tests remain necessary.
+
+## Troubleshooting
+
+- **No device:** unlock and trust the phone, use a USB data cable, connect only one device, enable any required developer services, and close competing mirroring applications.
+- **Brief freezes:** open Stream Diagnostics and note RX, Enqueue, Video Q, Skipped and HID wait/ACK. A static screen may legitimately stop producing frames. Reconnect if a session fails to recover.
+- **Repeated crashes:** use Reconnect or open the bridge log from the header. The local log is `~/Library/Logs/iPhoneMirrorUnified.log`. Review and redact device identifiers before sharing logs.
+- **No update:** wait for a successful release build; source-only commits do not install automatically.
+
+## License
+
+GPL-3.0. See [LICENSE](LICENSE) and [THIRD_PARTY.md](THIRD_PARTY.md). Independent software, not an Apple product.
