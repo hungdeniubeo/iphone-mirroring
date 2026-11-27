@@ -251,7 +251,7 @@ final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
         alert.addButton(withTitle:"Done");alert.addButton(withTitle:"Open Log")
         alert.beginSheetModal(for:window){[weak self] result in if result == .alertSecondButtonReturn{self?.showLog(nil)}}
     }
-    @objc private func checkUpdate(_ sender:Any?) {
+    @MainActor @objc private func checkUpdate(_ sender:Any?) {
         if updater == nil {
             updater=ReleaseUpdater(window:window)
             updater?.onState={[weak self] text,enabled in self?.updateButton.title=text;self?.updateButton.isEnabled=enabled}
