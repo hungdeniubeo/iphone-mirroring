@@ -1,5 +1,7 @@
 # 1.2.1
 
+- Build audit: one native compiler entrypoint for production and AppKit smoke tests, both targeting macOS 13. CI reports portable tests, native compilation, UI checks, packaging and publication independently. Added an artifact checksum gate, explicit layout dimensions, isolated bundled Python execution and a CLI import preflight.
+
 Quality and packaging release for Apple Silicon Macs.
 
 - Includes the v1.2.0 compact interface, integrated hardware controls, Unicode clipboard and native HEVC over USB.

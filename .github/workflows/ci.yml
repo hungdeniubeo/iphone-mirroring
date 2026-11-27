@@ -16,10 +16,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - name: Regression suite (Python 3.13, Swift protocol, AppKit layout)
+        with:
+          enable-cache: false
+      - name: Runner and compiler details
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          swiftc --version
+          /bin/bash --version | head -n 1
+      - name: Python and Swift protocol regression tests
         run: |
           uv python install 3.13
-          PYTHON_BIN="$(uv python find --managed-python 3.13)" bash test.sh
+          PYTHON_BIN="$(uv python find --managed-python 3.13)" bash test.sh --portable
+      - name: Compile production AppKit target (macOS 13)
+        run: bash test.sh --native
+      - name: AppKit layout smoke tests
+        run: bash test.sh --ui
       - name: Build portable Apple Silicon app
         run: bash build.sh --build-only
       - name: Package and test extracted release
@@ -34,7 +48,7 @@ jobs:
           ditto -x -k dist/iPhoneMirror-macos-arm64.zip "$tmp"
           app="$tmp/iPhoneMirror Unified.app"
           codesign --verify --strict --deep "$app"
-          env -u PYTHONHOME -u PYTHONPATH PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 "$app/Contents/Resources/runtime/bin/python3.13" -B "$app/Contents/Resources/bridge.py" --check
+          env -u PYTHONHOME -u PYTHONPATH PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 "$app/Contents/Resources/runtime/bin/python3.13" -I -B "$app/Contents/Resources/bridge.py" --check
           cd dist
           shasum -a 256 iPhoneMirror-macos-arm64.zip > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
@@ -54,6 +68,8 @@ jobs:
         with:
           name: iPhoneMirror-macos-arm64
           path: dist
+      - name: Verify artifact checksum before publication
+        run: cd dist && sha256sum -c SHA256SUMS.txt
       - name: Publish versioned release if new
         env:
           GH_TOKEN: ${{ github.token }}

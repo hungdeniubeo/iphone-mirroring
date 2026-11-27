@@ -36,7 +36,7 @@ private final class MirrorToolButton: NSButton {
     }
 }
 
-final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
+@MainActor final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
     private var window:NSWindow!, phone:PhoneView!
     private var statusDot:NSView!
     private var emptyState:NSStackView!, emptyDetail:NSTextField!
@@ -150,6 +150,7 @@ final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
         chip.translatesAutoresizingMaskIntoConstraints=false;chip.addSubview(statusStack)
         NSLayoutConstraint.activate([statusStack.leadingAnchor.constraint(equalTo:chip.leadingAnchor,constant:9),statusStack.trailingAnchor.constraint(equalTo:chip.trailingAnchor,constant:-9),statusStack.centerYAnchor.constraint(equalTo:chip.centerYAnchor),chip.heightAnchor.constraint(equalToConstant:24)])
         chip.setContentHuggingPriority(.defaultHigh,for:.horizontal)
+        NSLayoutConstraint.activate([chip.widthAnchor.constraint(equalToConstant:136)])
         let retry=iconButton("Reconnect","arrow.clockwise",#selector(reconnect(_:)),size:28)
         pinButton=iconButton("Keep window on top","pin",#selector(togglePin(_:)),size:28)
         updateButton=NSButton(title:"Update",target:self,action:#selector(checkUpdate(_:)))
@@ -163,6 +164,7 @@ final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
         let header=NSStackView(views:[chip,spacer,retry,pinButton,updateButton])
         header.orientation = .horizontal;header.alignment = .centerY;header.spacing=4
         header.translatesAutoresizingMaskIntoConstraints=false
+        header.heightAnchor.constraint(equalToConstant:28).isActive=true
 
         // A proper empty state, visible only before the first live frame.
         let deviceIcon=NSImageView();deviceIcon.image=NSImage(systemSymbolName:"iphone",accessibilityDescription:"iPhone")?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:38,weight:.light))
@@ -187,6 +189,8 @@ final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
         dock.translatesAutoresizingMaskIntoConstraints=false
         let dockPanel=MirrorSurface();dockPanel.radius=12;dockPanel.translatesAutoresizingMaskIntoConstraints=false
         dockPanel.addSubview(dock)
+        // Eight 32-point buttons, two 1-point dividers, nine 3-point gaps and 14-point insets.
+        NSLayoutConstraint.activate([dockPanel.widthAnchor.constraint(equalToConstant:299),dockPanel.heightAnchor.constraint(equalToConstant:42)])
         NSLayoutConstraint.activate([dock.leadingAnchor.constraint(equalTo:dockPanel.leadingAnchor,constant:7),dock.trailingAnchor.constraint(equalTo:dockPanel.trailingAnchor,constant:-7),dock.topAnchor.constraint(equalTo:dockPanel.topAnchor,constant:5),dock.bottomAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:-5)])
         clipLabel=label("⌘C / ⌘V · Text sync off",size:10);clipLabel.alignment = .center
         clipLabel.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
@@ -251,7 +255,7 @@ final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
         alert.addButton(withTitle:"Done");alert.addButton(withTitle:"Open Log")
         alert.beginSheetModal(for:window){[weak self] result in if result == .alertSecondButtonReturn{self?.showLog(nil)}}
     }
-    @MainActor @objc private func checkUpdate(_ sender:Any?) {
+    @objc private func checkUpdate(_ sender:Any?) {
         if updater == nil {
             updater=ReleaseUpdater(window:window)
             updater?.onState={[weak self] text,enabled in self?.updateButton.title=text;self?.updateButton.isEnabled=enabled}
@@ -291,13 +295,13 @@ final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
         let log=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/iPhoneMirrorUnified.log")
         do {try FileManager.default.createDirectory(at:log.deletingLastPathComponent(),withIntermediateDirectories:true);if !FileManager.default.fileExists(atPath:log.path) || ((try? log.resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? 0)>2_000_000 {try Data().write(to:log,options:.atomic)};try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:log.path);logHandle=try FileHandle(forWritingTo:log);try logHandle?.seekToEnd();logURL=log} catch {setStatus("Cannot open private bridge log");return}
         let p=Process();p.executableURL=executable
-        var arguments=(embedded ? ["-B",script.path] : ["run","--managed-python","--script",script.path])+["--port",String(port),"--parent",String(ProcessInfo.processInfo.processIdentifier)]
+        var arguments=(embedded ? ["-I","-B","-u",script.path] : ["run","--managed-python","--script",script.path])+["--port",String(port),"--parent",String(ProcessInfo.processInfo.processIdentifier)]
         if ProcessInfo.processInfo.arguments.contains("--kernel"){arguments.append("--kernel")}
         if ProcessInfo.processInfo.arguments.contains("--rctl"){arguments.append("--rctl")}
         p.arguments=arguments;var environment=ProcessInfo.processInfo.environment;environment["MIRROR_TOKEN"]=token
         environment["PYTHONUNBUFFERED"]="1";environment["PYTHONDONTWRITEBYTECODE"]="1";environment["PYTHONNOUSERSITE"]="1"
         environment.removeValue(forKey:"PYTHONHOME");environment.removeValue(forKey:"PYTHONPATH")
-        if embedded {environment["PYTHONPATH"]=runtime.appendingPathComponent("site-packages").path;environment["PATH"]=runtime.appendingPathComponent("bin").path+":/usr/bin:/bin:/usr/sbin:/sbin"}
+        if embedded {environment["PATH"]=runtime.appendingPathComponent("bin").path+":/usr/bin:/bin:/usr/sbin:/sbin"}
         p.environment=environment;p.standardOutput=logHandle;p.standardError=logHandle
         p.terminationHandler={[weak self] proc in DispatchQueue.main.async {
             guard let self=self,self.bridgeGeneration==g,!self.closing else{return};self.connected=false;self.pump?.reset();self.phone.stopInputLocally();self.clipboard?.setConnected(false);self.setControls(false);self.stream?.stop();self.hasLiveImage=false;self.api?.stop();self.bridge=nil;try? self.logHandle?.close();self.logHandle=nil;self.setStatus("USB bridge exited (\(proc.terminationStatus))");self.scheduleBridgeRestart()
@@ -374,6 +378,7 @@ final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
         makeMenu();makeWindow(present: false)
         defer { window.delegate=nil;window.orderOut(nil) }
         guard let root=window.contentView else { print("FAIL ui/content view");return false }
+        root.layoutSubtreeIfNeeded()
         var passed=0,failed=0
         func test(_ name:String,_ condition: @autoclosure () -> Bool) {
             if condition(){passed+=1;print("PASS ui/\(name)")}
@@ -411,6 +416,7 @@ final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
         }
         for r in [0,90,180,270] {
             phone.geometry=VideoGeometry(fullW:1248,fullH:2704,contentW:1248,contentH:2704,rotation:r)
+            root.layoutSubtreeIfNeeded()
             phone.layoutSubtreeIfNeeded()
             let frame=phone.displayLayer.frame
             test("rotation-\(r)-renderer-bounds",frame.width>0 && frame.height>0 && frame.width.isFinite && frame.height.isFinite)

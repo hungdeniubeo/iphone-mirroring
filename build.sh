@@ -29,6 +29,8 @@ cp scripts/install-update.sh "$res/"
 arch="$(uname -m)"
 /usr/libexec/PlistBuddy -c "Add :MirrorBuildArchitecture string $arch" "$bundle/Contents/Info.plist"
 /usr/bin/plutil -lint "$bundle/Contents/Info.plist"
+echo "Building optimized native viewer for $arch..."
+bash scripts/compile-native.sh app "$bundle/Contents/MacOS/iPhoneMirrorUnified"
 if [[ "$dev" == 1 ]]; then
   "$uv_path" run --managed-python --script "$PWD/bridge.py" --check
   printf '%s\n' "$uv_path" > "$res/uv-path.txt"
@@ -45,8 +47,8 @@ else
   "$uv_path" pip install --python "$py" --target "$site" 'pymobiledevice3==11.64.0'
   bundled="$runtime/bin/python3.13"
   export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
-  env -u PYTHONHOME -u PYTHONPATH "$bundled" -B "$res/bridge.py" --check
-  "$bundled" -B -c 'import importlib.metadata as m; print("\n".join(sorted("{}=={}".format(d.metadata["Name"], d.version) for d in m.distributions() if d.metadata["Name"])))' > "$res/requirements-resolved.txt"
+  env -u PYTHONHOME -u PYTHONPATH "$bundled" -I -B "$res/bridge.py" --check
+  "$bundled" -I -B -c 'import importlib.metadata as m; print("\n".join(sorted("{}=={}".format(d.metadata["Name"], d.version) for d in m.distributions() if d.metadata["Name"])))' > "$res/requirements-resolved.txt"
   # Sign native extensions/executables first, then the outer app. No administrator permission.
   "$py" scripts/sign_runtime.py "$runtime" "${CODESIGN_IDENTITY:--}"
 fi
@@ -58,11 +60,6 @@ for n in 16 32 128 256 512; do
   d=$((n*2)); /usr/bin/sips -z "$d" "$d" "$stage/icon.png" --out "$stage/AppIcon.iconset/icon_${n}x${n}@2x.png" >/dev/null
 done
 /usr/bin/iconutil -c icns "$stage/AppIcon.iconset" -o "$res/AppIcon.icns"
-echo "Building optimized native viewer for $arch..."
-xcrun --sdk macosx swiftc -swift-version 5 -O -parse-as-library \
-  -target "$arch-apple-macos13.0" \
-  -framework AppKit -framework AVFoundation -framework CoreMedia -framework QuartzCore -framework CryptoKit \
-  Protocol.swift NativeStream.swift Controls.swift ReleaseUpdater.swift MirrorApp.swift -o "$bundle/Contents/MacOS/iPhoneMirrorUnified"
 /usr/bin/codesign --force --sign "${CODESIGN_IDENTITY:--}" "$bundle"
 /usr/bin/codesign --verify --deep --strict "$bundle"
 if [[ -e "$app" ]]; then mv "$app" "$stage/previous.app"; fi
@@ -73,7 +70,7 @@ fi
 # Verify after relocation. Never ship a bundle tied to the runner's Python path.
 if [[ "$dev" == 0 ]]; then
   moved="$app/Contents/Resources"
-  if ! env -u PYTHONHOME -u PYTHONPATH "$moved/runtime/bin/python3.13" -B "$moved/bridge.py" --check; then
+  if ! env -u PYTHONHOME -u PYTHONPATH "$moved/runtime/bin/python3.13" -I -B "$moved/bridge.py" --check; then
     mv "$app" "$stage/broken.app"
     if [[ -e "$stage/previous.app" ]]; then mv "$stage/previous.app" "$app"; fi
     echo 'Relocated runtime check failed; no new app installed.' >&2; exit 1

@@ -365,7 +365,13 @@ def main():
         raise SystemExit('Start through the native app.')
     install_patch(screen_stream, token or 'preflight-only', args.port, args.parent)
     if args.check:
-        print('Native bridge source compatibility PASS'); return 0
+        # Import the same CLI and USB discovery entrypoints used at runtime.
+        # No device is accessed and no service is started by this preflight.
+        from pymobiledevice3.__main__ import main as pmd_main
+        from pymobiledevice3.usbmux import list_devices
+        if not callable(pmd_main) or not callable(list_devices):
+            raise SystemExit('Missing USB/CLI entrypoints')
+        print('Native bridge source and CLI compatibility PASS'); return 0
     for k in ('PYMOBILEDEVICE3_UDID','PYMOBILEDEVICE3_NATIVE','PYMOBILEDEVICE3_REMOTEPAIRING','PYMOBILEDEVICE3_RECONNECT_ANY'):
         os.environ.pop(k,None)
     with socket.socket() as sock:
