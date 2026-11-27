@@ -16,8 +16,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - name: Test protocol, bridge and version parser
-        run: bash test.sh
+      - name: Regression suite (Python 3.13, Swift protocol, AppKit layout)
+        run: |
+          uv python install 3.13
+          PYTHON_BIN="$(uv python find --managed-python 3.13)" bash test.sh
       - name: Build portable Apple Silicon app
         run: bash build.sh --build-only
       - name: Package and test extracted release

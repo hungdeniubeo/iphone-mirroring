@@ -71,6 +71,12 @@ bash build.sh
 
 The GitHub Actions workflow builds an arm64 ZIP, checks its extracted runtime and code signature, and publishes a new Release when the version in `Info.plist` changes on `main`. A failed build does not publish a release. Bump the three-part version, update the changelog, and commit to publish an update. No physical iPhone is available to CI; real-device tests remain necessary.
 
+## Quality gates
+
+Run `bash test.sh` before publishing a build. It discovers all Python regression tests and runs independently reported Swift protocol cases. Set `PYTHON_BIN` to a Python 3.13 executable if needed. The automated suite includes invalid and unauthenticated requests, Unicode clipboard failures, touch and keyboard ordering, media queue overflow, idle heartbeats, fragmented and malformed HEVC records, rotated coordinates, and version ordering. On macOS it additionally compiles and exercises the real AppKit view tree in light and dark appearance at multiple window sizes, without starting the USB bridge. GitHub Actions must pass these checks and the portable build verification before publishing.
+
+These tests do not establish device compatibility, actual visual fidelity, hardware decoding, or measured glass-to-glass latency. Use the [real-device checklist](tests/DEVICE_QA.md) for those checks.
+
 ## Troubleshooting
 
 - **No device:** unlock and trust the phone, use a USB data cable, connect only one device, enable any required developer services, and close competing mirroring applications.

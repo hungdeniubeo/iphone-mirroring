@@ -123,7 +123,7 @@ final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
     private func setClipStatus(_ text:String) {
         clipLabel.stringValue=text;clipLabel.toolTip=text
     }
-    private func makeWindow() {
+    private func makeWindow(present: Bool = true) {
         // Portrait-first window; keep a single point-based layout across Retina displays.
         let visible=NSScreen.main?.visibleFrame.size ?? NSSize(width:900,height:900)
         let h=min(820,max(440,visible.height-74))
@@ -203,8 +203,10 @@ final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
             phone.heightAnchor.constraint(greaterThanOrEqualToConstant:150)
         ])
         setControls(false);setStatus("Starting USB bridge…");window.center()
-        window.setFrameAutosaveName("iPhoneMirrorUnified.main.v2")
-        window.makeKeyAndOrderFront(nil);window.makeFirstResponder(phone)
+        if present {
+            window.setFrameAutosaveName("iPhoneMirrorUnified.main.v2")
+            window.makeKeyAndOrderFront(nil);window.makeFirstResponder(phone)
+        }
     }
     private func setControls(_ on:Bool) {controlButtons.forEach{$0.isEnabled=on}}
     private func actionItem(_ title:String,_ action:Selector,tag:String?=nil)->NSMenuItem {
@@ -365,6 +367,58 @@ final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
         pinButton.toolTip=title;pinButton.setAccessibilityLabel(title);window.makeFirstResponder(phone)
     }
     @objc private func showLog(_ sender:Any?){if let logURL=logURL{NSWorkspace.shared.open(logURL)}}
+    #if MIRROR_UI_TESTS
+    // Exercise the real AppKit view tree without opening a USB session or touching
+    // the user's clipboard/preferences. Compiled only for the macOS test target.
+    func runUISmokeTests() -> Bool {
+        makeMenu();makeWindow(present: false)
+        defer { window.delegate=nil;window.orderOut(nil) }
+        guard let root=window.contentView else { print("FAIL ui/content view");return false }
+        var passed=0,failed=0
+        func test(_ name:String,_ condition: @autoclosure () -> Bool) {
+            if condition(){passed+=1;print("PASS ui/\(name)")}
+            else{failed+=1;print("FAIL ui/\(name)")}
+        }
+        test("one-window",phone.window === window)
+        test("first-connection-placeholder",!emptyState.isHidden)
+        test("offline-device-controls",controlButtons.allSatisfy{!$0.isEnabled})
+        test("offline-update-available",updateButton.isEnabled)
+        let actual=Set(controlButtons.compactMap{$0.identifier?.rawValue}.filter{!$0.isEmpty})
+        test("hardware-commands",actual == Set(["home","lock","volume-up","volume-down","mute","siri"]))
+        test("accessible-device-controls",controlButtons.allSatisfy{!($0.toolTip ?? "").isEmpty})
+        test("phone-accepts-keyboard",phone.acceptsFirstResponder)
+        setStatus("Waiting for USB stream: offline",ready:false)
+        test("waiting-state",statusLabel.stringValue == "Waiting for iPhone")
+        setStatus("Connected · native HEVC",ready:true);setControls(true)
+        test("connected-state",statusLabel.stringValue == "Connected")
+        test("connected-placeholder-hidden",emptyState.isHidden)
+        test("connected-device-controls",controlButtons.allSatisfy{$0.isEnabled})
+        setStatus("Reconnecting…",ready:false);setControls(false)
+        test("recovering-keeps-previous-image",emptyState.isHidden)
+        test("recovering-disables-device-controls",controlButtons.allSatisfy{!$0.isEnabled})
+        let sizes=[NSSize(width:344,height:440),NSSize(width:420,height:740),NSSize(width:800,height:600)]
+        for appearance in [NSAppearance.Name.aqua,.darkAqua] {
+            root.appearance=NSAppearance(named:appearance)
+            for size in sizes {
+                window.setContentSize(size);root.layoutSubtreeIfNeeded()
+                let label="\(appearance.rawValue)-\(Int(size.width))x\(Int(size.height))"
+                let allowed=root.bounds.insetBy(dx:-1,dy:-1)
+                test("\(label)-video-fits",phone.bounds.width>0 && phone.bounds.height>=149 && allowed.contains(phone.convert(phone.bounds,to:root)))
+                let buttons=controlButtons+[pinButton!,updateButton!]
+                test("\(label)-buttons-fit",buttons.allSatisfy{ $0.bounds.width>0 && $0.bounds.height>0 && allowed.contains($0.convert($0.bounds,to:root)) })
+                test("\(label)-no-video-overlap",buttons.allSatisfy{ !$0.convert($0.bounds,to:root).intersects(phone.convert(phone.bounds,to:root)) })
+            }
+        }
+        for r in [0,90,180,270] {
+            phone.geometry=VideoGeometry(fullW:1248,fullH:2704,contentW:1248,contentH:2704,rotation:r)
+            phone.layoutSubtreeIfNeeded()
+            let frame=phone.displayLayer.frame
+            test("rotation-\(r)-renderer-bounds",frame.width>0 && frame.height>0 && frame.width.isFinite && frame.height.isFinite)
+        }
+        print("AppKit smoke: \(passed) passed, \(failed) failed")
+        return failed == 0
+    }
+    #endif
     func windowDidResignKey(_ notification:Notification){phone.cancelInput()}
     func windowWillClose(_ notification:Notification){NSApp.terminate(nil)}
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool {true}
@@ -374,5 +428,13 @@ final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
     }
 }
 @main struct Main {
-    static func main(){let app=NSApplication.shared;let controller=MirrorController();app.delegate=controller;withExtendedLifetime(controller){app.run()}}
+    @MainActor static func main() {
+        let app=NSApplication.shared;let controller=MirrorController()
+        #if MIRROR_UI_TESTS
+        app.setActivationPolicy(.accessory)
+        exit(controller.runUISmokeTests() ? 0 : 1)
+        #else
+        app.delegate=controller;withExtendedLifetime(controller){app.run()}
+        #endif
+    }
 }

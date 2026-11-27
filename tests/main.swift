@@ -1,35 +1,135 @@
 import Foundation
-func check(_ ok: @autoclosure ()->Bool,_ message:String) {if !ok(){fatalError(message)}}
-func record(_ t:UInt8,_ payload:[UInt8])->Data {
-    let n=payload.count+1;return Data([UInt8((n>>24)&255),UInt8((n>>16)&255),UInt8((n>>8)&255),UInt8(n&255),t]+payload)
+
+// Each case is independently counted, with its own failure context.
+// No device, decoder or AppKit is required for these protocol tests.
+struct TestFailure: Error, CustomStringConvertible { let description: String }
+var passed = 0
+var failed = 0
+func expect(_ condition: @autoclosure () -> Bool, _ message: String) throws {
+    if !condition() { throw TestFailure(description: message) }
 }
-let wire=record(0,[0,1,2,3])+record(1,[4,5,6])+record(4,Array("{\"rotation\":90}".utf8))
+func test(_ name: String, _ body: () throws -> Void) {
+    do { try body(); passed += 1; print("PASS \(name)") }
+    catch { failed += 1; print("FAIL \(name): \(error)") }
+}
+func record(_ t: UInt8, _ payload: [UInt8]) -> Data {
+    let n = payload.count + 1
+    return Data([UInt8((n >> 24) & 255), UInt8((n >> 16) & 255), UInt8((n >> 8) & 255), UInt8(n & 255), t] + payload)
+}
+func verifyRecords(_ records: [StreamRecord], _ types: [UInt8], _ payloads: [Data]) throws {
+    try expect(records.map(\.type) == types, "record types/order")
+    try expect(records.map(\.data) == payloads, "payload corruption")
+}
+func rejectsLength(_ data: Data) throws {
+    var p = RecordParser()
+    do { _ = try p.append(data); throw TestFailure(description: "accepted invalid length") }
+    catch WireError.invalidLength { }
+}
+func rejectsConfig(_ data: Data) throws {
+    do { _ = try HEVCConfig(data); throw TestFailure(description: "accepted malformed hvcC") }
+    catch WireError.malformedConfig { }
+}
+
+let payloads = [Data([0,1,2,3]), Data([4,5,6]), Data("{\"rotation\":90}".utf8), Data(), Data([255,0,128])]
+let types: [UInt8] = [0,1,4,6,2]
+let wire = zip(types,payloads).reduce(into:Data()) { $0.append(record($1.0,Array($1.1))) }
 for size in 1...wire.count {
-    var parser=RecordParser(),out=[StreamRecord]()
-    for offset in stride(from:0,to:wire.count,by:size){out += try parser.append(wire.subdata(in:offset..<min(offset+size,wire.count)))}
-    check(out.map{$0.type} == [0,1,4],"record types")
-    check(out[0].data == Data([0,1,2,3]),"payload")
+    test("wire/fragment-size-\(size)") {
+        var p = RecordParser(), out = [StreamRecord]()
+        for i in stride(from:0,to:wire.count,by:size) {
+            out += try p.append(wire.subdata(in:i..<min(i+size,wire.count)))
+        }
+        try verifyRecords(out, types, payloads)
+    }
 }
-var parser=RecordParser();do{_ = try parser.append(Data([0,0,0,0]));fatalError("accepted zero length")}catch WireError.invalidLength{}
-// Large split frame after a complete record tests cursor compaction.
-let large=record(0,Array(repeating:7,count:100_000))+record(1,Array(repeating:9,count:90_000))
-parser.reset();let a=try parser.append(large.prefix(100_020));let b=try parser.append(large.dropFirst(100_020));check(a.count==1 && b.count==1 && b[0].data.count==90000,"large fragmented frame")
-var hvcc=Array(repeating:UInt8(0),count:23);hvcc[0]=1;hvcc[21]=3;hvcc[22]=3
-for kind:UInt8 in [32,33,34]{hvcc += [kind,0,1,0,3,kind<<1,1,7]}
-let conf=try HEVCConfig(Data(hvcc));check(conf.sets.count==3,"parameter sets")
-for n in 0..<hvcc.count {do{_ = try HEVCConfig(Data(hvcc.prefix(n)));fatalError("accepted truncated hvcc")}catch WireError.malformedConfig{}}
-check(inverseTouch(0,0,rotation:0)==(0,0),"portrait")
-check(inverseTouch(0,0,rotation:90)==(0,65535),"rotation 90")
-check(inverseTouch(0,0,rotation:180)==(65535,65535),"rotation 180")
-check(inverseTouch(0,0,rotation:270)==(65535,0),"rotation 270")
-check(inverseTouch(2,-1,rotation:0)==(65535,0),"clamp")
-print("PASS: fragmentation, compaction, malformed length, hvcC truncation, rotation")
+for (name, bytes): (String, [UInt8]) in [("zero",[0,0,0,0]),("over-max",[2,0,0,1]),("uint32-max",[255,255,255,255])] {
+    test("wire/reject-\(name)") { try rejectsLength(Data(bytes)) }
+}
+test("wire/empty-input") {
+    var p = RecordParser(); let out = try p.append(Data()); try expect(out.isEmpty,"unexpected record")
+}
+test("wire/reset-incomplete") {
+    var p = RecordParser(); let partial = try p.append(wire.prefix(6)); try expect(partial.isEmpty,"premature output")
+    p.reset(); let output = try p.append(wire); try verifyRecords(output,types,payloads)
+}
+test("wire/reset-after-invalid") {
+    var p = RecordParser()
+    do { _ = try p.append(Data([0,0,0,0])); throw TestFailure(description:"invalid accepted") } catch WireError.invalidLength {}
+    p.reset(); let output = try p.append(wire); try verifyRecords(output,types,payloads)
+}
+test("wire/large-compaction") {
+    let large = record(0,Array(repeating:7,count:100_000)) + record(1,Array(repeating:9,count:90_000))
+    var p = RecordParser(); let a = try p.append(large.prefix(100_020)); let b = try p.append(large.dropFirst(100_020))
+    try verifyRecords(a+b,[0,1],[Data(repeating:7,count:100_000),Data(repeating:9,count:90_000)])
+}
+test("wire/exact-size-cap-header") {
+    // The max allowed length is 32 MiB, including the type byte. Header alone is incomplete.
+    var p = RecordParser(); let out = try p.append(Data([2,0,0,0])); try expect(out.isEmpty,"incomplete record accepted")
+}
+for seed in 1...8 {
+    test("wire/stress-1000-records-seed-\(seed)") {
+        var rng = UInt64(seed)
+        func random(_ n: Int) -> Int { rng = rng &* 6364136223846793005 &+ 1; return Int((rng >> 32) % UInt64(n)) }
+        var w = Data(), expectedTypes = [UInt8](), expectedPayloads = [Data]()
+        for i in 0..<1000 {
+            let type = UInt8(i%7), payload = Data((0..<random(768)).map{_ in UInt8(random(256))})
+            expectedTypes.append(type); expectedPayloads.append(payload); w.append(record(type,Array(payload)))
+        }
+        var p = RecordParser(), result = [StreamRecord](), i = 0
+        while i < w.count { let j = min(w.count,i+1+random(4096)); result += try p.append(w.subdata(in:i..<j)); i = j }
+        try verifyRecords(result,expectedTypes,expectedPayloads)
+    }
+}
 
-check(swipeDirectionSign("up") == -1 && swipeDirectionSign("left") == -1,"up/left finger motion")
-check(swipeDirectionSign("down") == 1 && swipeDirectionSign("right") == 1,"down/right finger motion")
-print("PASS: explicit swipe directions")
+func hvcc(_ kinds: [UInt8] = [32,33,34]) -> [UInt8] {
+    var bytes = Array(repeating:UInt8(0),count:23); bytes[0]=1; bytes[21]=3; bytes[22]=UInt8(kinds.count)
+    for kind in kinds { bytes += [kind,0,1,0,3,kind<<1,1,7] }
+    return bytes
+}
+let valid = hvcc()
+test("hvcc/parameter-sets-and-order") {
+    let c = try HEVCConfig(Data(hvcc([34,33,32]))); try expect(c.sets.map{ $0.first! >> 1 } == [32,33,34],"incorrect parameter set order")
+}
+for n in 0..<valid.count {
+    test("hvcc/reject-truncation-\(n)") { try rejectsConfig(Data(valid.prefix(n))) }
+}
+for kind: UInt8 in [32,33,34] {
+    test("hvcc/reject-missing-\(kind)") { try rejectsConfig(Data(hvcc([32,33,34].filter{$0 != kind}))) }
+}
+for lengthSize: UInt8 in [0,1,2] {
+    test("hvcc/reject-length-size-\(lengthSize)") { var b=valid; b[21]=lengthSize; try rejectsConfig(Data(b)) }
+}
+test("hvcc/reject-version") { var b=valid; b[0]=2; try rejectsConfig(Data(b)) }
+test("hvcc/reject-empty-nal") { var b=valid; b[27]=0; try rejectsConfig(Data(b)) }
+test("hvcc/reject-oversized-array") { var b=valid; b[22]=255; try rejectsConfig(Data(b)) }
+test("hvcc/reject-oversized-nal") { var b=valid; b[26]=255; try rejectsConfig(Data(b)) }
+test("hvcc/ignore-non-parameter-array") {
+    let c=try HEVCConfig(Data(hvcc([39,32,33,34]))); try expect(c.sets.count==3,"unexpected extra parameter set")
+}
 
-precondition(stableVersion("v1.10.0") == [1,10,0])
-precondition(stableVersion("1.2.0")!.lexicographicallyPrecedes(stableVersion("v1.10.0")!))
-for bad in ["1.0", "v1.0.0-beta", "1.0.00", "1..0", "../1.0.0", "1.2.3/", "-1.0.0"] { precondition(stableVersion(bad) == nil) }
-print("Release version tests passed")
+let corners:[(Double,Double)] = [(0,0),(1,0),(1,1),(0,1)]
+let expected:[[(Int,Int)]] = [[(0,0),(65535,0),(65535,65535),(0,65535)],[(0,65535),(0,0),(65535,0),(65535,65535)],[(65535,65535),(0,65535),(0,0),(65535,0)],[(65535,0),(65535,65535),(0,65535),(0,0)]]
+for (j,r) in [0,90,180,270].enumerated() {
+    for (i,c) in corners.enumerated() { test("touch/rotation-\(r)-corner-\(i)") { try expect(inverseTouch(c.0,c.1,rotation:r)==expected[j][i],"wrong corner") } }
+    test("touch/rotation-\(r)-center") { try expect(inverseTouch(0.5,0.5,rotation:r)==(32768,32768),"wrong center") }
+}
+test("touch/clamp") { try expect(inverseTouch(2,-1,rotation:0)==(65535,0),"clamp failure") }
+for (degrees,expected) in [(-90,270),(-360,0),(450,90),(720,0),(45,0),(-15,0),(270,270)] {
+    test("rotation/normalize-\(degrees)") { try expect(normalizedRotation(degrees)==expected,"wrong normalized rotation") }
+}
+for (dir,sign) in [("up",-1.0),("down",1.0),("left",-1.0),("right",1.0)] {
+    test("touch/swipe-\(dir)") { try expect(swipeDirectionSign(dir)==sign,"wrong swipe direction") }
+}
+for (tag,expected) in [("v1.10.0",[1,10,0]),("1.2.0",[1,2,0]),("0.0.0",[0,0,0]),("v99999999.5.12",[99999999,5,12])] {
+    test("update/valid-\(tag)") { try expect(stableVersion(tag)==expected,"valid version rejected") }
+}
+for (i,tag) in ["1.0","v1.0.0-beta","1.0.00","1..0","../1.0.0","1.2.3/","-1.0.0","","v","vv1.2.3","1.2.3.4"," 1.2.3","1.2.3\n","1.2.+3","1.2.３","100000000.0.0","1.2.3;echo","1.2.3+build","V1.2.3","1.2.3%2F"].enumerated() {
+    test("update/reject-version-\(i)") { try expect(stableVersion(tag)==nil,"unsafe/invalid version accepted") }
+}
+test("update/numeric-version-order") {
+    try expect(stableVersion("1.2.0")!.lexicographicallyPrecedes(stableVersion("v1.10.0")!),"lexical comparison bug")
+    try expect(!stableVersion("1.2.0")!.lexicographicallyPrecedes(stableVersion("v1.2.0")!),"same version considered newer")
+    try expect(!stableVersion("2.0.0")!.lexicographicallyPrecedes(stableVersion("v1.99.99")!),"downgrade permitted")
+}
+print("Swift protocol: \(passed) passed, \(failed) failed")
+if failed > 0 { exit(1) }
