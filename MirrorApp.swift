@@ -60,6 +60,7 @@ private final class MirrorToolButton: MirrorFrameButton {
     private var tracking: NSTrackingArea?
     private var hovering = false, pressing = false
     var accent = false
+    var primary = false
     private func feedback(from opacity:Float) {
         guard isEnabled,!NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,let layer=layer else{return}
         let fade=CABasicAnimation(keyPath:"opacity");fade.fromValue=opacity;fade.toValue=1;fade.duration=0.14
@@ -82,11 +83,11 @@ private final class MirrorToolButton: MirrorFrameButton {
     }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
     override func draw(_ dirtyRect: NSRect) {
-        if accent || (isEnabled && (hovering || pressing)) {
+        if accent || primary || (isEnabled && (hovering || pressing)) {
             let tint=accent ? NSColor.controlAccentColor:NSColor.labelColor
-            let opacity:CGFloat = isEnabled ? (pressing ? 0.24 : (hovering ? 0.15 : 0.10)) : 0.04
+            let opacity:CGFloat = isEnabled ? (pressing ? 0.19 : (hovering ? 0.12 : (primary ? 0.065 : 0.10))) : 0.035
             tint.withAlphaComponent(opacity).setFill()
-            NSBezierPath(roundedRect:bounds.insetBy(dx:1,dy:1),xRadius:8,yRadius:8).fill()
+            NSBezierPath(roundedRect:bounds.insetBy(dx:1,dy:1),xRadius:9,yRadius:9).fill()
         }
         super.draw(dirtyRect)
     }
@@ -110,6 +111,7 @@ private final class MirrorToolButton: MirrorFrameButton {
     private var restartCount=0, restartWork:DispatchWorkItem?, bridgeStarted=0.0
     private var controlButtons=[NSButton]()
     private var chromeButtons=[NSButton]()
+    private var dockButtons=[NSButton]()
     private var api:NativeAPI!, stream:NativeStream!, pump:InputPump!, clipboard:ClipboardSync!
     private var bridge:Process?, bridgeGeneration=0, closing=false, connected=false
     private var logURL:URL?, logHandle:FileHandle?
@@ -151,6 +153,8 @@ private final class MirrorToolButton: MirrorFrameButton {
         manager.keyEquivalent="a";manager.keyEquivalentModifierMask=[.command,.shift]
         deviceMenu.addItem(manager)
         deviceMenu.addItem(actionItem("Prepare / Reconnect iPhone",#selector(reconnect(_:))))
+        deviceMenu.addItem(.separator())
+        for item in audioMenuItems()+[siriMenuItem()] {deviceMenu.addItem(item)}
         deviceItem.submenu=deviceMenu
         NSApp.mainMenu=main
     }
@@ -158,15 +162,20 @@ private final class MirrorToolButton: MirrorFrameButton {
         let l=NSTextField(labelWithString:text);l.font=mono ? .monospacedSystemFont(ofSize:size,weight:.regular):.systemFont(ofSize:size)
         l.textColor = .secondaryLabelColor;l.lineBreakMode = .byTruncatingTail;l.maximumNumberOfLines=1;return l
     }
-    // The dock uses the system symbols, not text-heavy push buttons.
-    private func iconButton(_ title:String,_ symbol:String,_ action:Selector,_ id:String="",size:CGFloat=28)->MirrorToolButton {
+    // Native symbols share one optical scale; retain a known symbol on older systems.
+    private func toolImage(_ symbol:String,_ title:String,fallback:String?=nil)->NSImage? {
+        let image=NSImage(systemSymbolName:symbol,accessibilityDescription:title)
+            ?? fallback.flatMap{NSImage(systemSymbolName:$0,accessibilityDescription:title)}
+        return image.flatMap{$0.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:14,weight:.medium,scale:.medium)) ?? $0}
+    }
+    private func iconButton(_ title:String,_ symbol:String,_ action:Selector,_ id:String="",size:CGFloat=28,fallback:String?=nil)->MirrorToolButton {
         let b=MirrorToolButton(title:"",target:self,action:action)
         b.isBordered=false;b.bezelStyle = .regularSquare;b.controlSize = .regular;b.wantsLayer=true
         b.refusesFirstResponder=true;b.setButtonType(.momentaryChange)
         b.identifier=NSUserInterfaceItemIdentifier(id);b.toolTip=title
         b.setAccessibilityLabel(title)
-        if let image=NSImage(systemSymbolName:symbol,accessibilityDescription:title) {
-            b.image=image.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:15,weight:.medium)) ?? image
+        if let image=toolImage(symbol,title,fallback:fallback) {
+            b.image=image
             b.imagePosition = .imageOnly
         } else {b.title=String(title.prefix(1))}
         b.contentTintColor = .labelColor
@@ -175,11 +184,11 @@ private final class MirrorToolButton: MirrorFrameButton {
         return b
     }
     private func control(_ title:String,_ id:String,_ symbol:String)->NSButton {
-        let b=iconButton(title,symbol,#selector(hardware(_:)),id);controlButtons.append(b);return b
+        let b=iconButton(title,symbol,#selector(hardware(_:)),id,size:34);controlButtons.append(b);return b
     }
     private func dockSeparator()->NSView {
         let line=NSBox();line.boxType = .separator;line.translatesAutoresizingMaskIntoConstraints=false
-        NSLayoutConstraint.activate([line.widthAnchor.constraint(equalToConstant:1),line.heightAnchor.constraint(equalToConstant:18)])
+        NSLayoutConstraint.activate([line.widthAnchor.constraint(equalToConstant:1),line.heightAnchor.constraint(equalToConstant:16)])
         return line
     }
     private func setStatus(_ text:String,ready:Bool=false) {
@@ -265,27 +274,27 @@ private final class MirrorToolButton: MirrorFrameButton {
         emptyState=NSStackView(views:[deviceIcon,emptyTitle,emptyHint,emptyDetail]);emptyState.orientation = .vertical;emptyState.alignment = .centerX;emptyState.spacing=8
         emptyState.translatesAutoresizingMaskIntoConstraints=false
 
-        clipboardButton=iconButton("Clipboard and Unicode text","clipboard",#selector(showClipboardMenu(_:)))
-        controlButtons.append(clipboardButton)
-        let capture=iconButton("Capture screenshot (⌘⇧S)","camera",#selector(captureScreenshot(_:)),"capture")
-        capture.accent=true;capture.contentTintColor = .controlAccentColor;captureButton=capture
-        rotateButton=iconButton("Rotate right","rotate.right",#selector(rotateRight(_:)),"rotate")
-        // Capture has independent busy state; rotate is disabled with device controls.
-        controlButtons.append(rotateButton)
-        let more=iconButton("More controls and settings","ellipsis.circle",#selector(showMoreMenu(_:)))
-        let dock=NSStackView(views:[
-            control("Home","home","house"),control("Lock","lock","lock"),dockSeparator(),
-            control("Volume down","volume-down","speaker.wave.1"),control("Volume up","volume-up","speaker.wave.3"),
-            control("Mute","mute","speaker.slash"),control("Siri","siri","waveform"),dockSeparator(),clipboardButton,captureButton,rotateButton,more
-        ])
-        chromeButtons=controlButtons+[captureButton!,retry,pinButton!,managerButton!,updateButton!,more]
-        dock.orientation = .horizontal;dock.alignment = .centerY;dock.spacing=2
+        let home=control("Home","home","house.fill")
+        let lock=control("Lock","lock","lock.fill")
+        rotateButton=iconButton("Rotate right","iphone.landscape",#selector(rotateRight(_:)),"rotate",size:34,fallback:"rotate.right")
+        clipboardButton=iconButton("Clipboard and Unicode text","doc.on.clipboard",#selector(showClipboardMenu(_:)),"clipboard",size:34,fallback:"clipboard")
+        let capture=iconButton("Capture screenshot (⌘⇧S)","camera.fill",#selector(captureScreenshot(_:)),"capture",size:34,fallback:"camera")
+        capture.primary=true;captureButton=capture
+        let audio=iconButton("Sound controls","speaker.wave.2.fill",#selector(showAudioMenu(_:)),"audio",size:34,fallback:"speaker.wave.2")
+        let more=iconButton("More controls and settings","ellipsis",#selector(showMoreMenu(_:)),"more",size:34,fallback:"ellipsis.circle")
+        // Camera remains a one-click action; sound and Siri remain available in menus.
+        controlButtons += [rotateButton,clipboardButton,audio]
+        dockButtons=[home,lock,rotateButton,capture,clipboardButton,audio,more]
+        let dock=NSStackView(views:[home,lock,dockSeparator(),rotateButton,capture,clipboardButton,dockSeparator(),audio,more])
+        chromeButtons=dockButtons+[retry,pinButton!,managerButton!,updateButton!]
+        dock.orientation = .horizontal;dock.alignment = .centerY;dock.spacing=4
         dock.translatesAutoresizingMaskIntoConstraints=false
-        let dockPanel=MirrorSurface();dockPanel.radius=12;dockPanel.translatesAutoresizingMaskIntoConstraints=false
-        dockPanel.addSubview(dock)
-        // Ten 28-point buttons, two 1-point dividers, eleven 2-point gaps and 14-point insets.
-        NSLayoutConstraint.activate([dockPanel.widthAnchor.constraint(equalToConstant:318),dockPanel.heightAnchor.constraint(equalToConstant:38)])
-        NSLayoutConstraint.activate([dock.leadingAnchor.constraint(equalTo:dockPanel.leadingAnchor,constant:7),dock.trailingAnchor.constraint(equalTo:dockPanel.trailingAnchor,constant:-7),dock.topAnchor.constraint(equalTo:dockPanel.topAnchor,constant:5),dock.bottomAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:-5)])
+        let dockPanel=MirrorSurface();dockPanel.radius=11;dockPanel.outlined=false
+        dockPanel.fill=NSColor.controlBackgroundColor.withAlphaComponent(0.55)
+        dockPanel.translatesAutoresizingMaskIntoConstraints=false;dockPanel.addSubview(dock)
+        // Seven 34-point buttons, two 1-point dividers, eight 4-point gaps, 20-point insets.
+        NSLayoutConstraint.activate([dockPanel.widthAnchor.constraint(equalToConstant:292),dockPanel.heightAnchor.constraint(equalToConstant:44)])
+        NSLayoutConstraint.activate([dock.leadingAnchor.constraint(equalTo:dockPanel.leadingAnchor,constant:10),dock.trailingAnchor.constraint(equalTo:dockPanel.trailingAnchor,constant:-10),dock.topAnchor.constraint(equalTo:dockPanel.topAnchor,constant:5),dock.bottomAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:-5)])
         clipLabel=label("⌘C / ⌘V · Text sync off",size:10);clipLabel.alignment = .center
         clipLabel.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
         clipLabel.translatesAutoresizingMaskIntoConstraints=false
@@ -314,8 +323,8 @@ private final class MirrorToolButton: MirrorFrameButton {
     private func refreshCaptureButton(available:Bool) {
         captureButton.isEnabled=available && !captureBusy
         let title=captureBusy ? "Capturing screenshot…":"Capture screenshot (⌘⇧S)"
-        if let image=NSImage(systemSymbolName:captureBusy ? "hourglass":"camera",accessibilityDescription:title) {
-            captureButton.image=image.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:15,weight:.medium)) ?? image
+        if let image=toolImage(captureBusy ? "hourglass":"camera.fill",title,fallback:captureBusy ? "clock":"camera") {
+            captureButton.image=image
         }
         captureButton.toolTip=title;captureButton.setAccessibilityLabel(title);captureButton.needsDisplay=true
     }
@@ -327,6 +336,27 @@ private final class MirrorToolButton: MirrorFrameButton {
         for item in items {menu.addItem(item)}
         menu.popUp(positioning:nil,at:NSPoint(x:0,y:sender.bounds.midY),in:sender)
     }
+    private func hardwareMenuItem(_ title:String,_ id:String,_ symbol:String)->NSMenuItem {
+        let item=actionItem(title,#selector(hardwareMenu(_:)),tag:id)
+        item.image=toolImage(symbol,title);item.isEnabled=connected
+        return item
+    }
+    private func audioMenuItems()->[NSMenuItem] {
+        [hardwareMenuItem("Volume Up","volume-up","speaker.wave.3"),
+         hardwareMenuItem("Volume Down","volume-down","speaker.wave.1"),
+         hardwareMenuItem("Mute","mute","speaker.slash")]
+    }
+    private func siriMenuItem()->NSMenuItem {
+        hardwareMenuItem("Siri","siri","waveform")
+    }
+    @objc private func showAudioMenu(_ sender:NSButton) {
+        guard connected else{return};showMenu(audioMenuItems(),from:sender)
+    }
+    @objc private func hardwareMenu(_ sender:NSMenuItem) {
+        guard connected,window.attachedSheet==nil,let id=sender.representedObject as? String,
+              ["volume-up","volume-down","mute","siri"].contains(id) else{return}
+        phone.button(id);window.makeFirstResponder(phone)
+    }
     @objc private func showMoreMenu(_ sender:NSButton) {
         let items=[actionItem("Swipe up",#selector(swipeMenu(_:)),tag:"up"),actionItem("Swipe down",#selector(swipeMenu(_:)),tag:"down"),actionItem("Swipe left",#selector(swipeMenu(_:)),tag:"left"),actionItem("Swipe right",#selector(swipeMenu(_:)),tag:"right"),actionItem("Rotate left",#selector(rotateMenu(_:)),tag:"left"),actionItem("Rotate right",#selector(rotateMenu(_:)),tag:"right")]
         items.forEach{$0.isEnabled=connected}
@@ -336,7 +366,7 @@ private final class MirrorToolButton: MirrorFrameButton {
         let reveal=actionItem("Show Last Screenshot in Finder",#selector(revealScreenshot(_:)));reveal.isEnabled=lastScreenshot != nil
         var menuItems:[NSMenuItem]=[actionItem("Apps & Device…",#selector(showDeviceManager(_:))),shot,copy,reveal,actionItem("Open Screenshots Folder",#selector(openScreenshots(_:))),.separator()]
         menuItems.append(contentsOf:items.prefix(4));menuItems.append(.separator());menuItems.append(contentsOf:items.suffix(2))
-        menuItems += [.separator(),actionItem("Fit Window to iPhone",#selector(fitWindow(_:))),pin,.separator(),actionItem("Stream Diagnostics…",#selector(showDiagnostics(_:))),actionItem("Open Bridge Log",#selector(showLog(_:)))]
+        menuItems += [.separator(),siriMenuItem(),actionItem("Fit Window to iPhone",#selector(fitWindow(_:))),pin,.separator(),actionItem("Stream Diagnostics…",#selector(showDiagnostics(_:))),actionItem("Open Bridge Log",#selector(showLog(_:)))]
         showMenu(menuItems,from:sender)
     }
     @objc private func showClipboardMenu(_ sender:NSButton) {
@@ -345,6 +375,7 @@ private final class MirrorToolButton: MirrorFrameButton {
         showMenu([actionItem("Paste from Mac (⌘V)",#selector(pasteText(_:))),actionItem("Type text…",#selector(typeText(_:))),.separator(),actionItem("Push Mac clipboard to iPhone",#selector(pushText(_:))),actionItem("Pull iPhone clipboard to Mac",#selector(pullText(_:))),.separator(),sync],from:sender)
     }
     func validateMenuItem(_ menuItem:NSMenuItem)->Bool {
+        if menuItem.action == #selector(hardwareMenu(_:)) {return connected && window?.attachedSheet==nil}
         if menuItem.action == #selector(captureScreenshot(_:)) {return connected && !captureBusy && window?.attachedSheet==nil}
         if menuItem.action == #selector(copyScreenshot(_:)) || menuItem.action == #selector(revealScreenshot(_:)) {return lastScreenshot != nil}
         return true
@@ -596,11 +627,17 @@ private final class MirrorToolButton: MirrorFrameButton {
         test("offline-camera-disabled",!captureButton.isEnabled)
         test("offline-manager-available",managerButton.isEnabled)
         test("camera-and-rotate-accessible",captureButton.identifier?.rawValue == "capture" && rotateButton.identifier?.rawValue == "rotate")
-        let actual=Set(controlButtons.compactMap{$0.identifier?.rawValue}.filter{!$0.isEmpty && $0 != "rotate"})
-        test("hardware-commands",actual == Set(["home","lock","volume-up","volume-down","mute","siri"]))
+        let direct=controlButtons.filter{$0.action == #selector(hardware(_:))}.compactMap{$0.identifier?.rawValue}
+        let menuHardware=audioMenuItems()+[siriMenuItem()]
+        test("hardware-commands",Set(direct+menuHardware.compactMap{$0.representedObject as? String}) == Set(["home","lock","volume-up","volume-down","mute","siri"]))
+        test("hardware-menu-actions",menuHardware.allSatisfy{$0.action == #selector(hardwareMenu(_:)) && $0.target === self})
+        test("offline-hardware-menu-disabled",menuHardware.allSatisfy{!$0.isEnabled && !validateMenuItem($0)})
+        test("dock-order",dockButtons.compactMap{$0.identifier?.rawValue} == ["home","lock","rotate","capture","clipboard","audio","more"])
+        test("dock-all-icons",dockButtons.allSatisfy{$0.image != nil && !($0.toolTip ?? "").isEmpty})
+        test("camera-neutral-emphasis",captureButton.primary && !captureButton.accent && captureButton.contentTintColor == .labelColor)
         test("accessible-device-controls",controlButtons.allSatisfy{!($0.toolTip ?? "").isEmpty})
         test("phone-accepts-keyboard",phone.acceptsFirstResponder)
-        test("all-chrome-controls-attached",chromeButtons.count == 14 && chromeButtons.allSatisfy{$0.window === window})
+        test("all-chrome-controls-attached",chromeButtons.count == 11 && chromeButtons.allSatisfy{$0.window === window})
         setStatus("Waiting for USB stream: offline",ready:false)
         test("waiting-state",statusLabel.stringValue == "Waiting for iPhone")
         setStatus("Connected · native HEVC",ready:true);setControls(true)
@@ -608,6 +645,9 @@ private final class MirrorToolButton: MirrorFrameButton {
         test("connected-placeholder-hidden",emptyState.isHidden)
         test("connected-device-controls",controlButtons.allSatisfy{$0.isEnabled})
         test("connected-camera-enabled",captureButton.isEnabled)
+        connected=true
+        test("connected-hardware-menu-enabled",(audioMenuItems()+[siriMenuItem()]).allSatisfy{$0.isEnabled && validateMenuItem($0)})
+        connected=false
         captureBusy=true;setControls(true);test("busy-camera-disabled",!captureButton.isEnabled)
         captureBusy=false;setControls(true)
         setStatus("Reconnecting…",ready:false);setControls(false)
@@ -631,6 +671,10 @@ private final class MirrorToolButton: MirrorFrameButton {
                     print("DETAIL ui/\(label) control=\(button.toolTip ?? button.title) frame=\(NSStringFromRect(button.convert(button.bounds,to:root))) video=\(NSStringFromRect(videoRect))")
                 }
                 test("\(label)-no-video-overlap",overlaps.isEmpty)
+                let dockRects=dockButtons.map{$0.convert($0.bounds,to:root)}
+                let ordered=zip(dockRects,dockRects.dropFirst()).allSatisfy{$0.0.maxX <= $0.1.minX+0.5}
+                test("\(label)-dock-spacing",ordered && dockRects.allSatisfy{abs($0.width-34)<0.5 && abs($0.height-34)<0.5})
+                test("\(label)-camera-centered",abs(captureButton.convert(captureButton.bounds,to:root).midX-root.bounds.midX)<1)
             }
         }
         for r in [0,90,180,270] {

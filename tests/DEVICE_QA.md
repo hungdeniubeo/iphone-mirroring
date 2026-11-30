@@ -21,13 +21,14 @@ Automated regression tests exercise application logic, mocked device I/O, and (o
 | Video | Resizing, fullscreen and Retina/non-Retina displays | No clipping; sensible aspect ratio |
 | HID | Tap four corners, drag, release | Correct coordinate mapping and no stuck touch |
 | HID | Rapid reverse scrolling | Correct direction; no long backlog |
-| HID | Home, Lock, volume ±, Mute, Siri | Correct hardware command (device support permitting) |
+| HID | Home/Lock dock; Sound menu volume ± and Mute; More/Device Siri | Correct hardware command (device support permitting) |
 | HID | Keyboard shortcuts and modifier release | No stuck keys or wrong device actions |
 | Clipboard | Mac → iPhone Unicode/emoji and multiline text | Exact text after approved paste |
 | Clipboard | iPhone → Mac copy/pull | Exact selected text |
 | Clipboard | Sync off | No automatic clipboard transfers |
 | Clipboard | Disconnect while writing clipboard | No stale clipboard paste |
 | UI | Hover/press camera, rotate, app grid and Update in light/dark mode | Feedback is visible; controls never overlap the rectangular preview |
+| UI | Compact dock in light/dark, minimum and larger window sizes | Seven legible icons, camera centered, sound and Siri menus accessible, neutral camera highlight |
 | UI | Enable Reduce Motion | No custom button animation |
 | Screenshot | Camera and Cmd+Shift+S | One valid original device PNG saved per accepted action, no Mac chrome |
 | Screenshot | Rapid repeated clicks and disconnect mid-capture | No concurrent requests or stale-session screenshot; camera re-enables on recovery |

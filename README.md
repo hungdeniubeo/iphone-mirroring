@@ -16,12 +16,14 @@ The packaged app includes its Python runtime and USB bridge. It does not require
 
 ## Controls
 
-The main window has a rounded outer window frame with the native macOS title bar and traffic lights. The iPhone preview remains rectangular, with no additional rounded clipping, border, scaling or change to touch mapping. The compact toolbar groups hardware and utility controls, with hover and press feedback, accent-aware actions and short animations that respect Reduced Motion. Light/dark appearance, the USB status chip, Update, More (···), the connection screen and the saved window layout remain available. Full-screen mode uses a square outer backing.
+The main window has a rounded outer window frame with the native macOS title bar and traffic lights. The iPhone preview remains rectangular, with no additional rounded clipping, border, scaling or change to touch mapping. The seven-button toolbar groups navigation (Home, Lock), screen tools (Rotate, Screenshot, Clipboard), and Sound / More. The centered camera has neutral emphasis rather than a persistent accent color. Hover and press feedback and short animations respect Reduced Motion. Light/dark appearance, the USB status chip, Update, More (···), the connection screen and the saved window layout remain available. Full-screen mode uses a square outer backing.
 
 | Action | Input |
 | --- | --- |
 | Tap / drag / scroll | Mouse or trackpad in the phone view |
-| Home, Lock, Volume ±, Mute, Siri | Bottom control dock |
+| Home, Lock | Bottom control dock |
+| Volume ±, Mute | Sound button or Device menu |
+| Siri | More or Device menu |
 | Rotate right | Rotate button in dock |
 | Rotate left / swipe | More (···) menu |
 | Capture iPhone screenshot | Camera button or ⌘⇧S |

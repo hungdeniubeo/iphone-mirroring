@@ -1,3 +1,11 @@
+# 1.4.1
+
+- Simplified the control dock to seven evenly spaced native-symbol buttons in three groups: Home/Lock, Rotate/Screenshot/Clipboard, and Sound/More.
+- Centered the one-click screenshot action with neutral emphasis, removed the strong accent tint, and replaced the heavy dock outline with a softer surface. Volume Up, Volume Down and Mute remain available in Sound and Device; Siri remains in More and Device.
+- Added native smoke checks for icon availability, order, centering, spacing, and hardware-menu accessibility in light/dark and resized windows. The video, window frame, capture implementation, input, IPA manager and updater are unchanged.
+
+**Scope:** control dock refinement; real macOS appearance still requires visual validation.
+
 # 1.4.0
 
 - Refined the exterior outline and grouped toolbar controls with appearance-aware accent color, hover/press feedback and a short Reduced Motion-aware animation. Retains native window controls and rectangular video.
