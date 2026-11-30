@@ -1,0 +1,291 @@
+"""Offline IPA validation and USB action contracts, using fake device services."""
+import argparse
+import contextlib
+import io
+import json
+import os
+import pathlib
+import plistlib
+import sys
+import tempfile
+import types
+import unittest
+import warnings
+import zipfile
+from unittest.mock import AsyncMock, patch
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import device_tools as dt
+from test_bridge import bridge
+
+
+def usb(serial, is_usb=True):
+    return types.SimpleNamespace(serial=serial, is_usb=is_usb)
+
+
+def write_ipa(path, *, info=None, extras=None, executable=True, profile=True, resources=True):
+    with zipfile.ZipFile(path, 'w') as z:
+        if info is None:
+            info = dict(CFBundleIdentifier='com.example.demo', CFBundleExecutable='Demo',
+                        CFBundleDisplayName='Ứng dụng 🧪', CFBundleShortVersionString='1.2')
+        z.writestr('Payload/Demo.app/Info.plist', plistlib.dumps(info) if isinstance(info, dict) else info)
+        if executable:
+            z.writestr('Payload/Demo.app/Demo', b'not executable: test fixture')
+        if profile:
+            z.writestr('Payload/Demo.app/embedded.mobileprovision', b'fixture')
+        if resources:
+            z.writestr('Payload/Demo.app/_CodeSignature/CodeResources', b'fixture')
+        for name, value in extras or []:
+            z.writestr(name, value)
+    return path
+
+
+class IPA(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = pathlib.Path(self.temp.name) / 'signed test.ipa'
+
+    def test_metadata_unicode(self):
+        value = dt.inspect_ipa(write_ipa(self.path))
+        self.assertEqual(value['name'], 'Ứng dụng 🧪')
+        self.assertEqual(value['bundleID'], 'com.example.demo')
+        self.assertEqual(value['version'], '1.2')
+        self.assertEqual(value['size'], self.path.stat().st_size)
+        self.assertTrue(value['profile'] and value['resources'])
+
+    def test_unsigned_metadata_not_claimed_valid(self):
+        value = dt.inspect_ipa(write_ipa(self.path, profile=False, resources=False))
+        self.assertFalse(value['profile']); self.assertFalse(value['resources'])
+
+    def test_case_insensitive_extension(self):
+        self.assertEqual(dt.inspect_ipa(write_ipa(self.path.with_suffix('.IPA')))['bundleID'], 'com.example.demo')
+
+    def test_metadata_fallbacks(self):
+        v = dt.inspect_ipa(write_ipa(self.path, info={'CFBundleIdentifier':'org.example.test','CFBundleExecutable':'Demo','CFBundleVersion':'12'}))
+        self.assertEqual((v['name'], v['version']), ('org.example.test','12'))
+
+    def test_wrong_extension(self):
+        with self.assertRaises(dt.DeviceError): dt.inspect_ipa(write_ipa(self.path.with_suffix('.zip')))
+
+    def test_missing_file(self):
+        with self.assertRaises(dt.DeviceError): dt.inspect_ipa(self.path)
+
+    def test_bad_zip(self):
+        self.path.write_bytes(b'not zip')
+        with self.assertRaises(dt.DeviceError): dt.inspect_ipa(self.path)
+
+    def test_empty(self):
+        self.path.touch()
+        with self.assertRaises(dt.DeviceError): dt.inspect_ipa(self.path)
+
+    def test_missing_executable(self):
+        with self.assertRaises(dt.DeviceError): dt.inspect_ipa(write_ipa(self.path, executable=False))
+
+    def test_malformed_plist(self):
+        with self.assertRaises(dt.DeviceError): dt.inspect_ipa(write_ipa(self.path, info=b'broken'))
+
+    def test_missing_plist(self):
+        with zipfile.ZipFile(self.path,'w') as z: z.writestr('Payload/Demo.app/Demo',b'test')
+        with self.assertRaises(dt.DeviceError): dt.inspect_ipa(self.path)
+
+    def test_missing_bundle(self):
+        with self.assertRaises(dt.DeviceError): dt.inspect_ipa(write_ipa(self.path, info={'CFBundleExecutable':'Demo'}))
+
+    def test_multiple_main_apps(self):
+        with self.assertRaises(dt.DeviceError): dt.inspect_ipa(write_ipa(self.path, extras=[('Payload/Other.app/Info.plist', b'test')]))
+
+    def test_embedded_extension_is_not_main_app(self):
+        self.assertEqual(dt.inspect_ipa(write_ipa(self.path, extras=[('Payload/Demo.app/PlugIns/Ext.appex/Info.plist', b'test')]))['bundleID'],'com.example.demo')
+
+    def test_duplicate_entry(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            with self.assertRaises(dt.DeviceError): dt.inspect_ipa(write_ipa(self.path, extras=[('Payload/Demo.app/Demo', b'duplicate')]))
+
+    def test_input_size_limit(self):
+        with patch.object(dt,'MAX_IPA',10):
+            with self.assertRaises(dt.DeviceError): dt.inspect_ipa(write_ipa(self.path))
+
+    def test_expansion_limit(self):
+        with patch.object(dt,'MAX_EXPANDED',10):
+            with self.assertRaises(dt.DeviceError): dt.inspect_ipa(write_ipa(self.path))
+
+    def test_entry_limit(self):
+        with patch.object(dt,'MAX_ENTRIES',1):
+            with self.assertRaises(dt.DeviceError): dt.inspect_ipa(write_ipa(self.path))
+
+    def test_plist_limit(self):
+        with patch.object(dt,'MAX_PLIST',10):
+            with self.assertRaises(dt.DeviceError): dt.inspect_ipa(write_ipa(self.path))
+
+
+def invalid_entry(name):
+    def test(self):
+        with self.assertRaises(dt.DeviceError): dt.inspect_ipa(write_ipa(self.path, extras=[(name,b'x')]))
+    return test
+for name,path in [('absolute','/tmp/file'),('traversal','Payload/../evil'),('backslash','Payload\\evil'),('double_slash','Payload//evil'),('dot','Payload/./evil'),('drive','C:/evil')]:
+    setattr(IPA,'test_reject_'+name,invalid_entry(path))
+
+
+class Identity(unittest.TestCase):
+    def test_single_usb(self): self.assertEqual(dt.choose_usb([usb('A')]),'A')
+    def test_wifi_ignored(self): self.assertEqual(dt.choose_usb([usb('W',False),usb('A')]),'A')
+    def test_duplicate_transport(self): self.assertEqual(dt.choose_usb([usb('A'),usb('A')]),'A')
+    def test_no_usb(self):
+        with self.assertRaises(dt.DeviceError): dt.choose_usb([usb('W',False)])
+    def test_two_usb(self):
+        with self.assertRaises(dt.DeviceError): dt.choose_usb([usb('A'),usb('B')])
+    def test_expected_device(self): self.assertEqual(dt.choose_usb([usb('A')],'A'),'A')
+    def test_changed_device(self):
+        with self.assertRaises(dt.DeviceError): dt.choose_usb([usb('B')],'A')
+    def test_normalize_apps(self):
+        data={'org.example.z':{'CFBundleName':'Z'}, 'org.example.a':{'CFBundleDisplayName':'a','CFBundleVersion':'3'},'bad/identifier':{},'org.bad':None}
+        rows=dt.normalize_apps(data)
+        self.assertEqual([r['bundleID'] for r in rows],['org.example.a','org.example.z'])
+        self.assertEqual(rows[0]['version'],'3')
+    def test_validate_bad_id(self):
+        for value in ('','com..a','a/b','a b','a'*256,123,None):
+            with self.subTest(value=value),self.assertRaises(dt.DeviceError): dt.validate_bundle_id(value)
+
+
+class FakeLockdown:
+    udid='A';has_developer_mode=True
+    all_values={'DeviceName':'Test iPhone','ProductType':'iPhone99,1','ProductVersion':'27.1'}
+    async def __aenter__(self): return self
+    async def __aexit__(self,*_): pass
+    async def get_developer_mode_status(self): return True
+    async def get_value(self,domain,key): return {'BatteryCurrentCapacity':85,'TotalDataCapacity':1000,'TotalDataAvailable':400}.get(key)
+
+
+class DeviceActions(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
+        self.path=write_ipa(pathlib.Path(self.temp.name)/'test.ipa')
+        self.lock=FakeLockdown()
+        self.proxy=types.SimpleNamespace(get_apps=AsyncMock(return_value={'com.example.demo':{'CFBundleName':'Demo'}}), install_from_local=AsyncMock(), uninstall=AsyncMock())
+        self.streaming=types.SimpleNamespace(install=AsyncMock())
+        self.list_devices=AsyncMock(return_value=[usb('A')]);self.create=AsyncMock(return_value=self.lock)
+        @contextlib.asynccontextmanager
+        async def proxy(**_): yield self.proxy
+        @contextlib.asynccontextmanager
+        async def stream(*_): yield self.streaming
+        modules={
+            'pymobiledevice3':types.ModuleType('pymobiledevice3'),
+            'pymobiledevice3.usbmux':types.SimpleNamespace(list_devices=self.list_devices),
+            'pymobiledevice3.lockdown':types.SimpleNamespace(create_using_usbmux=self.create),
+            'pymobiledevice3.services':types.ModuleType('pymobiledevice3.services'),
+            'pymobiledevice3.services.installation_proxy':types.SimpleNamespace(InstallationProxyService=proxy),
+            'pymobiledevice3.services.streaming_zip_conduit':types.SimpleNamespace(StreamingZipConduitService=stream),
+        }
+        m=patch.dict(sys.modules,modules);m.start();self.addCleanup(m.stop)
+        self.events=[]
+        e=patch.object(dt,'emit',side_effect=lambda event,**kw:self.events.append((event,kw)));e.start();self.addCleanup(e.stop)
+
+    def args(self,action,**kw):
+        return argparse.Namespace(**dict(dict(action=action,path=str(self.path),device='A',bundle='com.example.demo',developer=True,streaming=False,parent=0),**kw))
+
+    async def test_snapshot(self):
+        await dt.run_action(self.args('snapshot',device=None))
+        result=self.events[-1][1]
+        self.assertEqual(result['device']['battery'],85);self.assertEqual(result['device']['ios'],'27.1')
+        self.assertEqual(result['apps'][0]['bundleID'],'com.example.demo')
+        self.proxy.get_apps.assert_awaited_once_with(application_type='User')
+        self.create.assert_awaited_once_with(serial='A',connection_type='USB',pair_timeout=20)
+
+    async def test_inspect_no_device_access(self):
+        await dt.run_action(self.args('inspect'))
+        self.list_devices.assert_not_awaited();self.assertEqual(self.events[-1][0],'ipa')
+
+    async def test_install_correct_device(self):
+        await dt.run_action(self.args('install'))
+        self.proxy.install_from_local.assert_awaited_once()
+        self.assertEqual(self.proxy.install_from_local.await_args.args[0],self.path)
+        self.assertTrue(self.proxy.install_from_local.await_args.kwargs['developer'])
+        self.assertEqual(self.list_devices.await_count,2)
+
+    async def test_streaming(self):
+        await dt.run_action(self.args('install',streaming=True))
+        self.streaming.install.assert_awaited_once();self.proxy.install_from_local.assert_not_awaited()
+
+    async def test_uninstall_selected_user_app(self):
+        await dt.run_action(self.args('uninstall'))
+        self.proxy.uninstall.assert_awaited_once();self.assertEqual(self.proxy.uninstall.await_args.args[0],'com.example.demo')
+
+    async def test_refuse_system_or_missing_app(self):
+        with self.assertRaises(dt.DeviceError): await dt.run_action(self.args('uninstall',bundle='com.apple.Preferences'))
+        self.proxy.uninstall.assert_not_awaited()
+
+    async def test_missing_expected_identity(self):
+        with self.assertRaises(dt.DeviceError): await dt.run_action(self.args('install',device=None))
+        self.proxy.install_from_local.assert_not_awaited()
+
+    async def test_phone_swapped_before_operation(self):
+        self.list_devices.return_value=[usb('B')]
+        with self.assertRaises(dt.DeviceError): await dt.run_action(self.args('install'))
+        self.create.assert_not_awaited()
+
+    async def test_phone_swapped_after_lockdown(self):
+        self.list_devices.side_effect=[[usb('A')],[usb('B')]]
+        with self.assertRaises(dt.DeviceError): await dt.run_action(self.args('install'))
+        self.proxy.install_from_local.assert_not_awaited()
+
+    async def test_wrong_paired_endpoint(self):
+        self.lock.udid='B'
+        with self.assertRaises(dt.DeviceError): await dt.run_action(self.args('uninstall'))
+        self.proxy.uninstall.assert_not_awaited()
+
+    async def test_changed_bundle(self):
+        with self.assertRaises(dt.DeviceError): await dt.run_action(self.args('install',bundle='com.example.other'))
+        self.create.assert_not_awaited()
+
+    async def test_no_retry_install_failure(self):
+        self.proxy.install_from_local.side_effect=RuntimeError('connection lost')
+        with self.assertRaises(RuntimeError): await dt.run_action(self.args('install'))
+        self.proxy.install_from_local.assert_awaited_once();self.streaming.install.assert_not_awaited()
+
+    async def test_optional_device_fields(self):
+        self.lock.get_value=AsyncMock(side_effect=RuntimeError('not available'))
+        self.lock.get_developer_mode_status=AsyncMock(side_effect=RuntimeError('not available'))
+        info=await dt.device_info(self.lock,'A')
+        self.assertIsNone(info['battery']);self.assertIsNone(info['total']);self.assertIsNone(info['developerMode'])
+
+
+class Setup(unittest.IsolatedAsyncioTestCase):
+    async def test_mount_command_pinned_usb(self):
+        cmd=bridge.mount_command('A')
+        self.assertEqual(cmd[-4:],['mounter','auto-mount','--udid','A'])
+        self.assertNotIn('--replace',cmd)
+    async def test_kernel_mount_command(self):
+        self.assertEqual(bridge.mount_command('A',True)[-2:],['--tunnel','A:49151'])
+    async def test_private_setup_status(self):
+        with tempfile.TemporaryDirectory() as d:
+            file=pathlib.Path(d)/'status.json';bridge.setup_status(file,'waiting','Connect USB')
+            self.assertEqual(json.loads(file.read_text()),{'state':'waiting','message':'Connect USB'})
+            self.assertEqual(file.stat().st_mode & 0o777,0o600)
+            self.assertFalse(file.with_suffix('.tmp').exists())
+    async def test_mount_success_and_error(self):
+        for code,output in [(0,b'Already mounted'),(1,b'Developer Mode is disabled'),(1,b'Other error')]:
+            with self.subTest(code=code,output=output), tempfile.TemporaryDirectory() as d:
+                file=pathlib.Path(d)/'status.json'
+                proc=types.SimpleNamespace(returncode=code,communicate=AsyncMock(return_value=(output,None)))
+                with patch.object(bridge.asyncio,'create_subprocess_exec',AsyncMock(return_value=proc)) as run,contextlib.redirect_stdout(io.StringIO()):
+                    result=await bridge.prepare_ddi('A',argparse.Namespace(status_file=str(file),kernel=False,parent=0))
+                    self.assertEqual(result,code==0);self.assertEqual(run.await_args.kwargs['cwd'],str(pathlib.Path.home()))
+                message=json.loads(file.read_text())
+                self.assertEqual(message['state'],'mounting' if code==0 else 'blocked')
+                if b'Developer Mode' in output:self.assertIn('Developer Mode required',message['message'])
+    async def test_parent_exit_cleans_child(self):
+        class Process:
+            returncode=None
+            def __init__(self): self.finished=bridge.asyncio.Event();self.terminated=False
+            async def communicate(self): await self.finished.wait();return b'',None
+            def terminate(self): self.terminated=True;self.returncode=-15;self.finished.set()
+        proc=Process()
+        with patch.object(bridge.asyncio,'create_subprocess_exec',AsyncMock(return_value=proc)),patch.object(bridge.os,'kill',side_effect=ProcessLookupError):
+            with self.assertRaises(SystemExit): await bridge.prepare_ddi('A',argparse.Namespace(status_file=None,kernel=False,parent=1234))
+        self.assertTrue(proc.terminated)
+
+
+if __name__=='__main__': unittest.main()

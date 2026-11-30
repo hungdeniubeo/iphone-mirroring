@@ -22,10 +22,13 @@ import socket
 import sys
 import textwrap
 import time
+from pathlib import Path
 
 VERSION = '11.64.0'
 BUTTONS = {'home', 'lock', 'volume-up', 'volume-down', 'mute', 'siri'}
 LOG = logging.getLogger('native-bridge')
+SETUP_BLOCKED = 42
+
 
 
 def replace_once(src, old, new):
@@ -329,7 +332,76 @@ def install_patch(module, token, port, parent=0):
         cls._ensure_fresh_stream = fresh
 
 
-async def select_usb():
+def setup_status(path, state, message):
+    """Private status channel to the parent app; never includes a device ID."""
+    if not path:
+        return
+    dest = Path(path)
+    temporary = dest.with_suffix('.tmp')
+    try:
+        temporary.write_text(json.dumps(dict(state=state, message=message)), encoding='utf-8')
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, dest)
+    except OSError:
+        LOG.warning('Could not write setup status')
+
+
+def mount_failure(output):
+    lower = output.lower()
+    if 'developer mode is disabled' in lower or 'developermodeisnotenablederror' in lower:
+        return 'Developer Mode required. Enable it in iPhone Settings > Privacy & Security, reboot and confirm, then click Reconnect.'
+    return 'Developer Disk Image setup failed. Unlock and trust the iPhone, check Internet, then click Reconnect. See Bridge Log for details.'
+
+
+def mount_command(udid, kernel=False):
+    result = [sys.executable, '-I', '-B', '-u', '-m', 'pymobiledevice3', 'mounter', 'auto-mount', '--udid', udid]
+    if kernel:
+        result += ['--tunnel', f'{udid}:49151']
+    return result
+
+
+async def prepare_ddi(udid, args):
+    # Upstream auto-mount succeeds when the correct image is already mounted;
+    # never use --replace or attempt to change Developer Mode without consent.
+    setup_status(args.status_file, 'mounting', 'Preparing developer services. The first DDI download may require Internet.')
+    proc = await asyncio.create_subprocess_exec(*mount_command(udid, args.kernel),
+                                               cwd=str(Path.home()), stdout=asyncio.subprocess.PIPE,
+                                               stderr=asyncio.subprocess.STDOUT)
+    task = asyncio.create_task(proc.communicate())
+    deadline = time.monotonic() + 1200
+    try:
+        while not task.done():
+            if args.parent > 1:
+                try:
+                    os.kill(args.parent, 0)
+                except ProcessLookupError:
+                    raise SystemExit('Viewer closed')
+            if time.monotonic() >= deadline:
+                setup_status(args.status_file, 'blocked', 'Developer Disk Image setup timed out. Check Internet and click Reconnect.')
+                return False
+            await asyncio.wait({task}, timeout=0.5)
+        output, _ = await task
+        text = output.decode('utf-8', errors='replace')
+        if text:
+            print(text, flush=True)
+        if proc.returncode != 0:
+            setup_status(args.status_file, 'blocked', mount_failure(text))
+            return False
+        return True
+    finally:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=5)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+
+async def select_usb(status_file=None):
     from pymobiledevice3.usbmux import list_devices
     last = None
     while True:
@@ -343,6 +415,7 @@ async def select_usb():
             message = 'Waiting for USB service (%s)' % type(exc).__name__
         if message != last:
             print(message, flush=True)
+            setup_status(status_file, 'waiting', 'Waiting for iPhone. ' + message)
             last = message
         await asyncio.sleep(2.0)
 
@@ -352,6 +425,7 @@ def main():
     ap.add_argument('--check', action='store_true')
     ap.add_argument('--port',type=int,default=8766)
     ap.add_argument('--parent',type=int,default=0)
+    ap.add_argument('--status-file')
     ap.add_argument('--kernel',action='store_true',help='existing USB tunnel helper on port 49151')
     ap.add_argument('--rctl',action='store_true',help='compare receiver feedback')
     args=ap.parse_args()
@@ -369,16 +443,18 @@ def main():
         # No device is accessed and no service is started by this preflight.
         from pymobiledevice3.__main__ import main as pmd_main
         from pymobiledevice3.usbmux import list_devices
-        if not callable(pmd_main) or not callable(list_devices):
+        from pymobiledevice3.services.mobile_image_mounter import auto_mount
+        if not all(callable(x) for x in (pmd_main, list_devices, auto_mount)):
             raise SystemExit('Missing USB/CLI entrypoints')
         print('Native bridge source and CLI compatibility PASS'); return 0
-    for k in ('PYMOBILEDEVICE3_UDID','PYMOBILEDEVICE3_NATIVE','PYMOBILEDEVICE3_REMOTEPAIRING','PYMOBILEDEVICE3_RECONNECT_ANY'):
-        os.environ.pop(k,None)
+    for k in tuple(os.environ):
+        if k.startswith('PYMOBILEDEVICE3_'):
+            os.environ.pop(k,None)
     with socket.socket() as sock:
         try: sock.bind(('127.0.0.1',args.port))
         except OSError: raise SystemExit('Port already in use; quit the old viewer.')
     async def wait_usb():
-        task = asyncio.create_task(select_usb())
+        task = asyncio.create_task(select_usb(args.status_file))
         try:
             while not task.done():
                 if args.parent > 1:
@@ -392,13 +468,23 @@ def main():
             if not task.done():
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError): await task
+    setup_status(args.status_file, 'waiting', 'Waiting for one unlocked, trusted USB iPhone.')
     udid=asyncio.run(wait_usb())
+    if not asyncio.run(prepare_ddi(udid, args)):
+        return SETUP_BLOCKED
+    setup_status(args.status_file, 'stream', 'Developer services ready. Starting USB mirroring...')
     connection=['--tunnel',f'{udid}:49151'] if args.kernel else ['--userspace','--udid',udid]
-    sys.argv[:]=['pymobiledevice3','--reconnect','developer','core-device','display','serve-web',*connection,
+    sys.argv[:]=['pymobiledevice3','developer','core-device','display','serve-web',*connection,
                  '--bind','127.0.0.1','--http-port',str(args.port),'--no-audio','--no-motion-idr',
                  '--rctl' if args.rctl else '--no-rctl']
     from pymobiledevice3.__main__ import main as pmd_main
     return pmd_main()
 
 if __name__=='__main__':
-    raise SystemExit(main())
+    # Finder/Terminal can have an inaccessible working directory. All resource
+    # paths are absolute; work from the user's home instead.
+    os.chdir(Path.home())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130)

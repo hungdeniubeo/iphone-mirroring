@@ -24,7 +24,7 @@ bundle="$stage/iPhoneMirror Unified.app"
 res="$bundle/Contents/Resources"
 mkdir -p "$bundle/Contents/MacOS" "$res"
 cp Info.plist "$bundle/Contents/Info.plist"
-cp bridge.py LICENSE THIRD_PARTY.md "$res/"
+cp bridge.py device_tools.py LICENSE THIRD_PARTY.md "$res/"
 cp scripts/install-update.sh "$res/"
 arch="$(uname -m)"
 /usr/libexec/PlistBuddy -c "Add :MirrorBuildArchitecture string $arch" "$bundle/Contents/Info.plist"
@@ -33,6 +33,7 @@ echo "Building optimized native viewer for $arch..."
 bash scripts/compile-native.sh app "$bundle/Contents/MacOS/iPhoneMirrorUnified"
 if [[ "$dev" == 1 ]]; then
   "$uv_path" run --managed-python --script "$PWD/bridge.py" --check
+  "$uv_path" run --managed-python --script "$PWD/device_tools.py" check
   printf '%s\n' "$uv_path" > "$res/uv-path.txt"
 else
   echo 'Bundling relocatable Python 3.13 and pinned USB dependencies...'
@@ -48,6 +49,7 @@ else
   bundled="$runtime/bin/python3.13"
   export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
   env -u PYTHONHOME -u PYTHONPATH "$bundled" -I -B "$res/bridge.py" --check
+  env -u PYTHONHOME -u PYTHONPATH "$bundled" -I -B "$res/device_tools.py" check
   "$bundled" -I -B -c 'import importlib.metadata as m; print("\n".join(sorted("{}=={}".format(d.metadata["Name"], d.version) for d in m.distributions() if d.metadata["Name"])))' > "$res/requirements-resolved.txt"
   # Sign native extensions/executables first, then the outer app. No administrator permission.
   "$py" scripts/sign_runtime.py "$runtime" "${CODESIGN_IDENTITY:--}"
@@ -70,7 +72,7 @@ fi
 # Verify after relocation. Never ship a bundle tied to the runner's Python path.
 if [[ "$dev" == 0 ]]; then
   moved="$app/Contents/Resources"
-  if ! env -u PYTHONHOME -u PYTHONPATH "$moved/runtime/bin/python3.13" -I -B "$moved/bridge.py" --check; then
+  if ! env -u PYTHONHOME -u PYTHONPATH "$moved/runtime/bin/python3.13" -I -B "$moved/bridge.py" --check || ! env -u PYTHONHOME -u PYTHONPATH "$moved/runtime/bin/python3.13" -I -B "$moved/device_tools.py" check; then
     mv "$app" "$stage/broken.app"
     if [[ -e "$stage/previous.app" ]]; then mv "$stage/previous.app" "$app"; fi
     echo 'Relocated runtime check failed; no new app installed.' >&2; exit 1

@@ -34,3 +34,18 @@ Automated regression tests exercise application logic, mocked device I/O, and (o
 | Performance | Record finger action + phone/Mac display in high-speed video | Measure median and p95 end-to-end latency; do not equate submission time with actual display |
 
 A release is not considered hardware-validated until these results are recorded. No fixed FPS, latency or source resolution is guaranteed.
+
+
+## v1.3.0 — App Manager and setup (physical iPhone required)
+
+- [ ] Connect a trusted unlocked phone with Developer Mode disabled: show actionable setup guidance; no reconnect loop after a blocked setup.
+- [ ] Enable Developer Mode, reboot and confirm. Click Reconnect; allow the pinned DDI mount to complete, then confirm mirroring.
+- [ ] Swap to a different trusted USB iPhone. Reconnect and verify device identity and video change.
+- [ ] Open Device → Apps & Device. Verify model/iOS, user app list and optional device info. Test no device and two attached devices.
+- [ ] Drag a small, legitimately signed IPA onto the sheet, check metadata, then cancel an install confirmation; verify no app change.
+- [ ] Install a signed test IPA for this device; confirm progress and installed app launch. Test a large signed IPA using streaming, if available.
+- [ ] Try an invalid/expired/incorrectly provisioned IPA; verify rejection and no claim of success.
+- [ ] Switch devices after refreshing the list, then attempt install: verify the change is rejected until refresh.
+- [ ] Select a disposable test app, cancel removal, then confirm removal. Verify the correct app was removed and the list refreshed.
+- [ ] Disconnect during a transfer; verify failure or ambiguous state and refresh required, with no automatic reinstall.
+- [ ] Confirm mirror controls, clipboard, update and window layout still work after closing the sheet.

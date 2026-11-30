@@ -49,6 +49,7 @@ jobs:
           app="$tmp/iPhoneMirror Unified.app"
           codesign --verify --strict --deep "$app"
           env -u PYTHONHOME -u PYTHONPATH PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 "$app/Contents/Resources/runtime/bin/python3.13" -I -B "$app/Contents/Resources/bridge.py" --check
+          env -u PYTHONHOME -u PYTHONPATH PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 "$app/Contents/Resources/runtime/bin/python3.13" -I -B "$app/Contents/Resources/device_tools.py" check
           cd dist
           shasum -a 256 iPhoneMirror-macos-arm64.zip > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4

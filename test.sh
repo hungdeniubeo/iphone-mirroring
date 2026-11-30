@@ -9,7 +9,7 @@ if [[ "$mode" == --all || "$mode" == --portable ]]; then
   "${PYTHON_BIN:-python3}" -m unittest discover -s tests -p 'test_*.py' -v
   swiftc -swift-version 5 Protocol.swift tests/main.swift -o "$work/protocol-tests"
   "$work/protocol-tests"
-  swiftc -frontend -parse -swift-version 5 Protocol.swift NativeStream.swift Controls.swift ReleaseUpdater.swift MirrorApp.swift
+  swiftc -frontend -parse -swift-version 5 Protocol.swift NativeStream.swift Controls.swift ReleaseUpdater.swift DeviceManager.swift MirrorApp.swift
   for script in build.sh test.sh scripts/*.sh; do bash -n "$script"; done
 fi
 if [[ "$mode" == --portable ]]; then exit 0; fi

@@ -1,3 +1,12 @@
+# 1.3.0
+
+- Added **Apps & Device** sheet (Device menu / More / ⌘⇧A) with drag-and-drop IPA inspection, signed IPA installation over USB, installed user app list, confirmed removal and available device information.
+- Validate archive metadata, size and entry limits; require a single matching USB device and re-check identity for installs and removals. Large IPA transfers use the pinned streaming service. No automatic retry after a potentially completed mutation.
+- Prepare Developer Disk Image automatically on USB startup, with distinct waiting, preparation and Developer Mode guidance; never replace a mounted DDI or enable Developer Mode silently. Reconnect restarts USB discovery and setup for the newly attached device. Launch helpers from the home directory to avoid inaccessible working directories.
+- Bundled the device helper and added portable regression tests, AppKit smoke coverage and import checks for the extracted release. Existing mirroring and clipboard pipeline remains in place.
+
+**Scope:** install already-signed, correctly provisioned IPA files; Apple ID login, signing, and automatic app renewal are not implemented. Physical iPhone validation and the macOS release build remain required.
+
 # 1.2.1
 
 - Build audit: one native compiler entrypoint for production and AppKit smoke tests, both targeting macOS 13. CI reports portable tests, native compilation, UI checks, packaging and publication independently. Added an artifact checksum gate, explicit layout dimensions, isolated bundled Python execution and a CLI import preflight.

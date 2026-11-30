@@ -38,7 +38,7 @@ class NativeBuildContract(unittest.TestCase):
         self.assertIn('-O', args)
         self.assertNotIn('MIRROR_UI_TESTS', args)
         self.assertEqual(args[-2:], ['-o', str(output)])
-        self.assertEqual([x for x in args if x.endswith('.swift')], ['Protocol.swift','NativeStream.swift','Controls.swift','ReleaseUpdater.swift','MirrorApp.swift'])
+        self.assertEqual([x for x in args if x.endswith('.swift')], ['Protocol.swift','NativeStream.swift','Controls.swift','ReleaseUpdater.swift','DeviceManager.swift','MirrorApp.swift'])
 
     def test_ui_compiler_matches_production(self):
         result, _ = self.invoke('app')

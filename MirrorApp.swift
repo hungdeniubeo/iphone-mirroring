@@ -52,6 +52,10 @@ private final class MirrorToolButton: MirrorFrameButton {
     private var statusLabel:NSTextField!, statsLabel:NSTextField!, clipLabel:NSTextField!
     private var pinButton:NSButton!, clipboardButton:NSButton!, updateButton:NSButton!
     private var updater:ReleaseUpdater?
+    private var deviceManager:DeviceManager?
+    private struct SetupStatus:Decodable {let state:String;let message:String}
+    private var setupDirectory:URL?, setupTimer:Timer?, lastSetup:SetupStatus?
+    private var restartRequested=false
     private var restartCount=0, restartWork:DispatchWorkItem?, bridgeStarted=0.0
     private var controlButtons=[NSButton]()
     private var chromeButtons=[NSButton]()
@@ -84,6 +88,13 @@ private final class MirrorToolButton: MirrorFrameButton {
         viewMenu.addItem(.separator())
         let diagnostics=NSMenuItem(title:"Stream Diagnostics…",action:#selector(showDiagnostics(_:)),keyEquivalent:"");diagnostics.target=self;viewMenu.addItem(diagnostics)
         let logs=NSMenuItem(title:"Open Bridge Log",action:#selector(showLog(_:)),keyEquivalent:"");logs.target=self;viewMenu.addItem(logs)
+        let deviceItem=NSMenuItem();main.addItem(deviceItem)
+        let deviceMenu=NSMenu(title:"Device")
+        let manager=actionItem("Apps & Device…",#selector(showDeviceManager(_:)))
+        manager.keyEquivalent="a";manager.keyEquivalentModifierMask=[.command,.shift]
+        deviceMenu.addItem(manager)
+        deviceMenu.addItem(actionItem("Prepare / Reconnect iPhone",#selector(reconnect(_:))))
+        deviceItem.submenu=deviceMenu
         NSApp.mainMenu=main
     }
     private func label(_ text:String, size:CGFloat=11,mono:Bool=false)->NSTextField {
@@ -118,6 +129,9 @@ private final class MirrorToolButton: MirrorFrameButton {
         if ready { hasLiveImage=true }
         let lower=text.lowercased()
         if ready {statusLabel.stringValue="Connected"}
+        else if lower.contains("developer mode required") {statusLabel.stringValue="Developer Mode required"}
+        else if lower.contains("developer disk image setup failed") || lower.contains("developer disk image setup timed out") {statusLabel.stringValue="Setup required"}
+        else if lower.contains("preparing developer services") {statusLabel.stringValue="Preparing iPhone"}
         else if lower.contains("reconnect") || lower.contains("restart") {statusLabel.stringValue="Reconnecting"}
         else if lower.contains("keyframe") || lower.contains("retrying") {statusLabel.stringValue="Recovering"}
         else if lower.contains("waiting") {statusLabel.stringValue="Waiting for iPhone"}
@@ -235,7 +249,7 @@ private final class MirrorToolButton: MirrorFrameButton {
         let items=[actionItem("Swipe up",#selector(swipeMenu(_:)),tag:"up"),actionItem("Swipe down",#selector(swipeMenu(_:)),tag:"down"),actionItem("Swipe left",#selector(swipeMenu(_:)),tag:"left"),actionItem("Swipe right",#selector(swipeMenu(_:)),tag:"right"),actionItem("Rotate left",#selector(rotateMenu(_:)),tag:"left"),actionItem("Rotate right",#selector(rotateMenu(_:)),tag:"right")]
         items.forEach{$0.isEnabled=connected}
         let pin=actionItem("Keep window on top",#selector(togglePin(_:)));pin.state=window.level == .floating ? .on : .off
-        showMenu(Array(items.prefix(4))+[.separator()]+Array(items.suffix(2))+[.separator(),actionItem("Fit Window to iPhone",#selector(fitWindow(_:))),pin,.separator(),actionItem("Stream Diagnostics…",#selector(showDiagnostics(_:))),actionItem("Open Bridge Log",#selector(showLog(_:)))],from:sender)
+        showMenu([actionItem("Apps & Device…",#selector(showDeviceManager(_:))),.separator()]+Array(items.prefix(4))+[.separator()]+Array(items.suffix(2))+[.separator(),actionItem("Fit Window to iPhone",#selector(fitWindow(_:))),pin,.separator(),actionItem("Stream Diagnostics…",#selector(showDiagnostics(_:))),actionItem("Open Bridge Log",#selector(showLog(_:)))],from:sender)
     }
     @objc private func showClipboardMenu(_ sender:NSButton) {
         guard connected else{return}
@@ -272,6 +286,29 @@ private final class MirrorToolButton: MirrorFrameButton {
         }
         updater?.check()
     }
+    @objc private func showDeviceManager(_ sender:Any?) {
+        guard window.attachedSheet==nil else{return}
+        if deviceManager==nil {deviceManager=DeviceManager()}
+        deviceManager?.show(in:window)
+    }
+    private func readSetup()->SetupStatus? {
+        guard let url=setupDirectory?.appendingPathComponent("status.json"),
+              let data=try? Data(contentsOf:url),data.count<=16384 else{return nil}
+        return try? JSONDecoder().decode(SetupStatus.self,from:data)
+    }
+    private func clearSetup() {
+        setupTimer?.invalidate();setupTimer=nil
+        if let dir=setupDirectory {try? FileManager.default.removeItem(at:dir)}
+        setupDirectory=nil;lastSetup=nil
+    }
+    private func pollSetup(_ generation:Int) {
+        guard !closing,!restartRequested,bridgeGeneration==generation,let next=readSetup() else{return}
+        if lastSetup?.state==next.state && lastSetup?.message==next.message{return}
+        lastSetup=next;setStatus(next.message)
+        if next.state=="stream" {
+            setupTimer?.invalidate();setupTimer=nil;stream?.start()
+        }
+    }
     private func scheduleBridgeRestart() {
         guard !closing else{return}
         restartWork?.cancel()
@@ -288,7 +325,8 @@ private final class MirrorToolButton: MirrorFrameButton {
         restartWork=work;DispatchQueue.main.asyncAfter(deadline:.now()+delay,execute:work)
     }
     private func launchBridge() {
-        guard !closing else{return}
+        guard !closing,bridge==nil else{return}
+        restartRequested=false;clearSetup()
         restartWork?.cancel();restartWork=nil;bridgeGeneration+=1;let g=bridgeGeneration
         bridgeStarted=ProcessInfo.processInfo.systemUptime
         token=UUID().uuidString+UUID().uuidString
@@ -304,8 +342,12 @@ private final class MirrorToolButton: MirrorFrameButton {
         }
         let log=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/iPhoneMirrorUnified.log")
         do {try FileManager.default.createDirectory(at:log.deletingLastPathComponent(),withIntermediateDirectories:true);if !FileManager.default.fileExists(atPath:log.path) || ((try? log.resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? 0)>2_000_000 {try Data().write(to:log,options:.atomic)};try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:log.path);logHandle=try FileHandle(forWritingTo:log);try logHandle?.seekToEnd();logURL=log} catch {setStatus("Cannot open private bridge log");return}
-        let p=Process();p.executableURL=executable
-        var arguments=(embedded ? ["-I","-B","-u",script.path] : ["run","--managed-python","--script",script.path])+["--port",String(port),"--parent",String(ProcessInfo.processInfo.processIdentifier)]
+        let dir=FileManager.default.temporaryDirectory.appendingPathComponent("iPhoneMirror-setup-"+UUID().uuidString,isDirectory:true)
+        do {try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])}
+        catch {setStatus("Cannot create private setup directory");try? logHandle?.close();logHandle=nil;return}
+        setupDirectory=dir
+        let p=Process();p.executableURL=executable;p.currentDirectoryURL=FileManager.default.homeDirectoryForCurrentUser
+        var arguments=(embedded ? ["-I","-B","-u",script.path] : ["run","--managed-python","--script",script.path])+["--port",String(port),"--parent",String(ProcessInfo.processInfo.processIdentifier),"--status-file",dir.appendingPathComponent("status.json").path]
         if ProcessInfo.processInfo.arguments.contains("--kernel"){arguments.append("--kernel")}
         if ProcessInfo.processInfo.arguments.contains("--rctl"){arguments.append("--rctl")}
         p.arguments=arguments;var environment=ProcessInfo.processInfo.environment;environment["MIRROR_TOKEN"]=token
@@ -314,9 +356,16 @@ private final class MirrorToolButton: MirrorFrameButton {
         if embedded {environment["PATH"]=runtime.appendingPathComponent("bin").path+":/usr/bin:/bin:/usr/sbin:/sbin"}
         p.environment=environment;p.standardOutput=logHandle;p.standardError=logHandle
         p.terminationHandler={[weak self] proc in DispatchQueue.main.async {
-            guard let self=self,self.bridgeGeneration==g,!self.closing else{return};self.connected=false;self.pump?.reset();self.phone.stopInputLocally();self.clipboard?.setConnected(false);self.setControls(false);self.stream?.stop();self.hasLiveImage=false;self.api?.stop();self.bridge=nil;try? self.logHandle?.close();self.logHandle=nil;self.setStatus("USB bridge exited (\(proc.terminationStatus))");self.scheduleBridgeRestart()
+            guard let self=self,self.bridgeGeneration==g,!self.closing else{return}
+            let setup=self.readSetup() ?? self.lastSetup,requested=self.restartRequested
+            self.restartRequested=false;self.clearSetup();self.bridgeGeneration+=1
+            self.connected=false;self.pump?.reset();self.phone.stopInputLocally();self.clipboard?.setConnected(false);self.setControls(false);self.stream?.stop();self.hasLiveImage=false;self.api?.stop();self.bridge=nil
+            try? self.logHandle?.close();self.logHandle=nil
+            if requested {self.launchBridge()}
+            else if proc.terminationStatus==42 {self.setStatus(setup?.message ?? "Developer Disk Image setup failed. Click Reconnect after checking the iPhone.")}
+            else {self.setStatus("USB bridge exited (\(proc.terminationStatus))");self.scheduleBridgeRestart()}
         }}
-        do {try p.run()}catch{setStatus("Cannot start USB bridge: \(error.localizedDescription)");try? logHandle?.close();logHandle=nil;return}
+        do {try p.run()}catch{clearSetup();setStatus("Cannot start USB bridge: \(error.localizedDescription)");try? logHandle?.close();logHandle=nil;return}
         bridge=p;setStatus("Starting USB bridge…")
         api=NativeAPI(port:port,token:token);pump=InputPump(api:api);clipboard=ClipboardSync(api:api,pump:pump)
         phone.pump=pump;phone.clipboard=clipboard
@@ -337,7 +386,8 @@ private final class MirrorToolButton: MirrorFrameButton {
             }
         }
         stream.onStats={[weak self] s in guard let self=self,self.bridgeGeneration==g else{return};self.stats=s;self.renderStats()}
-        stream.start()
+        let timer=Timer(timeInterval:0.5,repeats:true){[weak self] _ in DispatchQueue.main.async {self?.pollSetup(g)}}
+        setupTimer=timer;RunLoop.main.add(timer,forMode:.common);pollSetup(g)
     }
     private func renderStats() {
         guard let s=stats else{return}
@@ -347,7 +397,12 @@ private final class MirrorToolButton: MirrorFrameButton {
     @objc private func reconnect(_ sender:Any?) {
         phone.stopInputLocally();pump?.reset();clipboard?.setConnected(false);connected=false;setControls(false);setStatus("Reconnecting…")
         restartCount=0;restartWork?.cancel();restartWork=nil
-        if let p=bridge,p.isRunning {stream?.reconnect()}else{launchBridge()}
+        if let p=bridge {
+            restartRequested=true
+            setupTimer?.invalidate();setupTimer=nil
+            // Wait for the original process to exit before reusing its TCP port.
+            if p.isRunning {p.interrupt()}
+        } else {launchBridge()}
     }
     @objc private func hardware(_ sender:NSButton){if let id=sender.identifier?.rawValue{phone.button(id)};window.makeFirstResponder(phone)}
     @objc private func swipeMenu(_ sender:NSMenuItem){if connected,let id=sender.representedObject as? String{window.makeFirstResponder(phone);phone.swipe(id)}}
@@ -437,6 +492,8 @@ private final class MirrorToolButton: MirrorFrameButton {
             let frame=phone.displayLayer.frame
             test("rotation-\(r)-renderer-bounds",frame.width>0 && frame.height>0 && frame.width.isFinite && frame.height.isFinite)
         }
+        let manager=DeviceManager()
+        for (name,ok) in manager.smokeChecks(){test(name,ok)}
         print("AppKit smoke: \(passed) passed, \(failed) failed")
         return failed == 0
     }
@@ -446,7 +503,7 @@ private final class MirrorToolButton: MirrorFrameButton {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool {true}
     func applicationWillTerminate(_ notification:Notification) {
         closing=true;restartWork?.cancel();bridgeGeneration+=1;phone.stopInputLocally();clipboard?.setConnected(false);pump?.reset();stream?.stop();api?.stop()
-        if let p=bridge,p.isRunning {p.interrupt()};try? logHandle?.close()
+        if let p=bridge,p.isRunning {p.interrupt()};clearSetup();try? logHandle?.close()
     }
 }
 @main struct Main {

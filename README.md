@@ -1,6 +1,6 @@
 # iPhoneMirror Unified
 
-A compact macOS app for viewing and controlling a connected iPhone over USB. Native HEVC playback, keyboard and mouse input, hardware shortcuts, and text clipboard sharing in one window. No browser or VNC viewer.
+A compact macOS app for viewing and controlling a connected iPhone over USB. Native HEVC playback, keyboard and mouse input, hardware shortcuts, text clipboard sharing, and an integrated IPA app manager in one application. No browser or VNC viewer.
 
 [Download for Apple Silicon](https://github.com/hungdeniubeo/iphone-mirroring/releases/latest) · [Build status](https://github.com/hungdeniubeo/iphone-mirroring/actions)
 
@@ -8,7 +8,7 @@ A compact macOS app for viewing and controlling a connected iPhone over USB. Nat
 
 1. Download `iPhoneMirror-macos-arm64.zip` from a successful GitHub Release and extract it.
 2. Move `iPhoneMirror Unified.app` to Applications (or a writable `~/Applications` folder), then open it.
-3. Connect one unlocked iPhone using a USB data cable. Accept **Trust This Computer** and any developer-service setup prompts on your own device. The app waits for a USB device and attempts to connect automatically.
+3. Connect one unlocked iPhone using a USB data cable. Accept **Trust This Computer** and any developer-service setup prompts on your own device. The app waits for a USB device, prepares the required Developer Disk Image (DDI), and attempts to connect automatically. If Developer Mode is disabled, follow the on-device instructions, reboot, confirm the setting, and choose Reconnect.
 
 The packaged app includes its Python runtime and USB bridge. It does not require `uv`, Homebrew, Xcode or a Terminal at runtime. Source builds are a separate developer workflow.
 
@@ -30,8 +30,20 @@ The main window has a compact bottom dock, native light/dark appearance, a USB s
 | Fit window | View → Fit Window to iPhone |
 | Stream metrics | View → Stream Diagnostics |
 | Update | Header button or application menu |
+| Apps & device management | Device → Apps & Device… (⌘⇧A), or More (···) |
 
 Clipboard sync is opt-in and currently text only. Device-side paste may require confirmation or a focused text field. Video and controls remain local; no cloud relay or VNC server is used. Audio playback on the Mac is not implemented.
+
+## Install IPA and manage apps
+
+1. Open **Device → Apps & Device…** (or the More menu). The attached sheet identifies the single connected USB iPhone and lists installed user apps. Refresh after switching phones.
+2. Drag one `.ipa` onto the file area, or click **Choose IPA…**. Review its name, bundle identifier, version, size, and whether an embedded provisioning profile is present.
+3. Choose the developer package type if appropriate for your existing signature. Click **Install**, review the target iPhone and confirm. Transfer is local over USB; iOS verifies the signature and provisioning. Archives over 512 MiB use the upstream streaming installation service. IPA inputs are limited to 2 GiB, with archive expansion and metadata limits.
+4. Select a user app and choose **Remove Selected…** to uninstall it. Confirm carefully: removing an app may permanently erase its local data. Refresh after any ambiguous error rather than automatically repeating a change.
+
+**Signing is not included.** This manager installs IPA files already signed and provisioned for the target device. It does not request Apple ID credentials, create signing certificates or profiles, bypass iOS signature checks, or renew expired apps. Unsigned or incompatible IPA files will still require a legitimate signing workflow. The profile and CodeResources indicators are metadata, not proof that a signature is valid.
+
+The device panel also reports the product model identifier, iOS version, Developer Mode, battery and storage where the device exposes those fields. All installation operations re-check the expected USB device identity. The automatic DDI preparation uses the pinned upstream `mounter auto-mount` command without replacing an existing image or automatically changing security settings. The first setup may need an Internet connection for Apple's developer services. Reconnect starts a new USB session and reselects the currently attached device.
 
 ## Updates
 
