@@ -74,14 +74,8 @@ jobs:
       - name: Publish versioned release if new
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="$(python3 -c 'import plistlib; print(plistlib.load(open("Info.plist", "rb"))["CFBundleShortVersionString"])')"
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          tag="v$version"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "$tag is already published. Bump Info.plist for a new update."
-          else
-            gh release create "$tag" dist/iPhoneMirror-macos-arm64.zip dist/SHA256SUMS.txt --target "$GITHUB_SHA" --title "iPhoneMirror $tag" --notes-file CHANGELOG.md
-          fi
+        run: python3 scripts/release_notes.py publish
+      - name: Organize historical release descriptions (titles and notes only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_notes.py refresh-history

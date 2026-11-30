@@ -2,13 +2,16 @@ import AppKit
 import Foundation
 
 // Lightweight, appearance-aware AppKit chrome. No per-frame drawing or blur.
-private final class MirrorSurface: NSView {
+final class MirrorSurface: NSView {
     var radius: CGFloat = 12
     var outlined = true
     var fill: NSColor = .controlBackgroundColor
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        guard rect.width>0,rect.height>0 else{return}
+        let r=min(radius,min(rect.width,rect.height)/2)
+        let path = NSBezierPath(roundedRect: rect, xRadius: r, yRadius: r)
         fill.setFill(); path.fill()
         if outlined { NSColor.separatorColor.setStroke(); path.lineWidth = 1; path.stroke() }
     }
@@ -26,6 +29,7 @@ private class MirrorFrameButton: NSButton {
 private final class MirrorToolButton: MirrorFrameButton {
     private var tracking: NSTrackingArea?
     private var hovering = false
+    var accentPill = false
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let area = tracking { removeTrackingArea(area) }
@@ -36,9 +40,13 @@ private final class MirrorToolButton: MirrorFrameButton {
     override func mouseExited(with event: NSEvent) { hovering = false; needsDisplay = true }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
     override func draw(_ dirtyRect: NSRect) {
-        if isEnabled && hovering {
-            NSColor.labelColor.withAlphaComponent(0.075).setFill()
-            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 8, yRadius: 8).fill()
+        if accentPill || (isEnabled && hovering) {
+            let color = accentPill ? NSColor.controlAccentColor : NSColor.labelColor
+            let alpha:CGFloat = accentPill ? (isEnabled ? (hovering ? 0.20 : 0.12) : 0.06) : 0.09
+            color.withAlphaComponent(alpha).setFill()
+            let rect=bounds.insetBy(dx:1,dy:1)
+            let r=max(0,min(rect.width,rect.height)/2)
+            NSBezierPath(roundedRect:rect,xRadius:r,yRadius:r).fill()
         }
         super.draw(dirtyRect)
     }
@@ -47,7 +55,7 @@ private final class MirrorToolButton: MirrorFrameButton {
 @MainActor final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
     private var window:NSWindow!, phone:PhoneView!
     private var statusDot:NSView!
-    private var emptyState:NSStackView!, emptyDetail:NSTextField!
+    private var emptyState:NSStackView!, emptyDetail:NSTextField!, emptyBackdrop:MirrorSurface!
     private var hasLiveImage=false
     private var statusLabel:NSTextField!, statsLabel:NSTextField!, clipLabel:NSTextField!
     private var pinButton:NSButton!, clipboardButton:NSButton!, updateButton:NSButton!
@@ -141,6 +149,7 @@ private final class MirrorToolButton: MirrorFrameButton {
         statusLabel.toolTip=text;statusDot.toolTip=text
         statusDot.layer?.backgroundColor=(ready ? NSColor.systemGreen : NSColor.systemOrange).cgColor
         emptyState.isHidden=hasLiveImage || ready
+        emptyBackdrop.isHidden=emptyState.isHidden
         emptyDetail.stringValue=ready ? "" : text
     }
     private func setClipStatus(_ text:String) {
@@ -169,17 +178,20 @@ private final class MirrorToolButton: MirrorFrameButton {
         statusLabel.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
         let statusStack=NSStackView(views:[statusDot,statusLabel]);statusStack.orientation = .horizontal;statusStack.alignment = .centerY;statusStack.spacing=6
         statusStack.translatesAutoresizingMaskIntoConstraints=false
-        let chip=MirrorSurface();chip.radius=11;chip.outlined=false;chip.fill = .quaternaryLabelColor
+        let chip=MirrorSurface();chip.radius=12;chip.outlined=false;chip.fill = .quaternaryLabelColor
         chip.translatesAutoresizingMaskIntoConstraints=false;chip.addSubview(statusStack)
         NSLayoutConstraint.activate([statusStack.leadingAnchor.constraint(equalTo:chip.leadingAnchor,constant:9),statusStack.trailingAnchor.constraint(equalTo:chip.trailingAnchor,constant:-9),statusStack.centerYAnchor.constraint(equalTo:chip.centerYAnchor),chip.heightAnchor.constraint(equalToConstant:24)])
         chip.setContentHuggingPriority(.defaultHigh,for:.horizontal)
         NSLayoutConstraint.activate([chip.widthAnchor.constraint(equalToConstant:136)])
         let retry=iconButton("Reconnect","arrow.clockwise",#selector(reconnect(_:)),size:28)
         pinButton=iconButton("Keep window on top","pin",#selector(togglePin(_:)),size:28)
-        updateButton=MirrorFrameButton(title:"Update",target:self,action:#selector(checkUpdate(_:)))
-        updateButton.bezelStyle = .rounded;updateButton.controlSize = .small;updateButton.refusesFirstResponder=true
+        let updatePill=MirrorToolButton(title:"Update",target:self,action:#selector(checkUpdate(_:)))
+        updatePill.accentPill=true;updatePill.isBordered=false
+        updatePill.contentTintColor = .controlAccentColor
+        updateButton=updatePill
+        updateButton.bezelStyle = .regularSquare;updateButton.controlSize = .small;updateButton.refusesFirstResponder=true
         updateButton.font = .systemFont(ofSize:11,weight:.medium)
-        updateButton.image=NSImage(systemSymbolName:"arrow.down.circle",accessibilityDescription:"Check for updates")
+        updateButton.image=NSImage(systemSymbolName:"arrow.down.circle",accessibilityDescription:"Check for updates")?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:12,weight:.medium))
         updateButton.imagePosition = .imageLeading;updateButton.toolTip="Check GitHub for a new version"
         updateButton.translatesAutoresizingMaskIntoConstraints=false
         NSLayoutConstraint.activate([updateButton.widthAnchor.constraint(equalToConstant:96),updateButton.heightAnchor.constraint(equalToConstant:26)])
@@ -189,7 +201,10 @@ private final class MirrorToolButton: MirrorFrameButton {
         header.translatesAutoresizingMaskIntoConstraints=false
         header.heightAnchor.constraint(equalToConstant:34).isActive=true
 
-        // A proper empty state, visible only before the first live frame.
+        // A soft, rounded empty-state card disappears when live video arrives.
+        emptyBackdrop=MirrorSurface();emptyBackdrop.radius=22
+        emptyBackdrop.fill = .controlBackgroundColor
+        emptyBackdrop.translatesAutoresizingMaskIntoConstraints=false
         let deviceIcon=NSImageView();deviceIcon.image=NSImage(systemSymbolName:"iphone",accessibilityDescription:"iPhone")?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:38,weight:.light))
         deviceIcon.contentTintColor = .secondaryLabelColor;deviceIcon.imageScaling = .scaleProportionallyDown
         deviceIcon.translatesAutoresizingMaskIntoConstraints=false
@@ -211,7 +226,7 @@ private final class MirrorToolButton: MirrorFrameButton {
         chromeButtons=controlButtons+[retry,pinButton!,updateButton!,more]
         dock.orientation = .horizontal;dock.alignment = .centerY;dock.spacing=3
         dock.translatesAutoresizingMaskIntoConstraints=false
-        let dockPanel=MirrorSurface();dockPanel.radius=12;dockPanel.translatesAutoresizingMaskIntoConstraints=false
+        let dockPanel=MirrorSurface();dockPanel.radius=21;dockPanel.translatesAutoresizingMaskIntoConstraints=false
         dockPanel.addSubview(dock)
         // Eight 32-point buttons, two 1-point dividers, nine 3-point gaps and 14-point insets.
         NSLayoutConstraint.activate([dockPanel.widthAnchor.constraint(equalToConstant:299),dockPanel.heightAnchor.constraint(equalToConstant:42)])
@@ -221,10 +236,11 @@ private final class MirrorToolButton: MirrorFrameButton {
         clipLabel.translatesAutoresizingMaskIntoConstraints=false
         // Keep full telemetry in Diagnostics instead of constantly displaying debug numbers.
         statsLabel=label("Waiting for stream…",size:10,mono:true)
-        root.addSubview(header);root.addSubview(phone);root.addSubview(emptyState);root.addSubview(dockPanel);root.addSubview(clipLabel)
+        root.addSubview(header);root.addSubview(phone);root.addSubview(emptyBackdrop);root.addSubview(emptyState);root.addSubview(dockPanel);root.addSubview(clipLabel)
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo:root.topAnchor,constant:7),header.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:12),header.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-12),
             phone.topAnchor.constraint(equalTo:header.bottomAnchor,constant:10),phone.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:4),phone.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-4),
+            emptyBackdrop.leadingAnchor.constraint(equalTo:phone.leadingAnchor,constant:8),emptyBackdrop.trailingAnchor.constraint(equalTo:phone.trailingAnchor,constant:-8),emptyBackdrop.topAnchor.constraint(equalTo:phone.topAnchor,constant:8),emptyBackdrop.bottomAnchor.constraint(equalTo:phone.bottomAnchor,constant:-8),
             emptyState.centerXAnchor.constraint(equalTo:phone.centerXAnchor),emptyState.centerYAnchor.constraint(equalTo:phone.centerYAnchor),emptyState.widthAnchor.constraint(lessThanOrEqualTo:phone.widthAnchor,constant:-36),emptyHint.widthAnchor.constraint(lessThanOrEqualTo:emptyState.widthAnchor),emptyDetail.widthAnchor.constraint(lessThanOrEqualTo:emptyState.widthAnchor),
             dockPanel.topAnchor.constraint(equalTo:phone.bottomAnchor,constant:8),dockPanel.centerXAnchor.constraint(equalTo:root.centerXAnchor),dockPanel.leadingAnchor.constraint(greaterThanOrEqualTo:root.leadingAnchor,constant:10),dockPanel.trailingAnchor.constraint(lessThanOrEqualTo:root.trailingAnchor,constant:-10),
             clipLabel.topAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:5),clipLabel.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:12),clipLabel.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-12),clipLabel.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-9),
@@ -451,6 +467,9 @@ private final class MirrorToolButton: MirrorFrameButton {
         }
         test("one-window",phone.window === window)
         test("first-connection-placeholder",!emptyState.isHidden)
+        test("rounded-empty-card-visible",!emptyBackdrop.isHidden && emptyBackdrop.radius==22)
+        test("rounded-update-pill",(updateButton as? MirrorToolButton)?.accentPill == true)
+        test("rounded-dock",root.subviews.compactMap{$0 as? MirrorSurface}.contains{$0.radius==21 && abs($0.bounds.height-42)<0.5})
         test("offline-device-controls",controlButtons.allSatisfy{!$0.isEnabled})
         test("offline-update-available",updateButton.isEnabled)
         let actual=Set(controlButtons.compactMap{$0.identifier?.rawValue}.filter{!$0.isEmpty})
@@ -463,6 +482,7 @@ private final class MirrorToolButton: MirrorFrameButton {
         setStatus("Connected · native HEVC",ready:true);setControls(true)
         test("connected-state",statusLabel.stringValue == "Connected")
         test("connected-placeholder-hidden",emptyState.isHidden)
+        test("empty-card-hides-for-video",emptyBackdrop.isHidden)
         test("connected-device-controls",controlButtons.allSatisfy{$0.isEnabled})
         setStatus("Reconnecting…",ready:false);setControls(false)
         test("recovering-keeps-previous-image",emptyState.isHidden)
@@ -491,6 +511,10 @@ private final class MirrorToolButton: MirrorFrameButton {
             phone.layoutSubtreeIfNeeded()
             let frame=phone.displayLayer.frame
             test("rotation-\(r)-renderer-bounds",frame.width>0 && frame.height>0 && frame.width.isFinite && frame.height.isFinite)
+            if let clip=phone.displayLayer.superlayer {
+                test("rotation-\(r)-rounded-video",clip.masksToBounds && clip.cornerRadius>0 && clip.cornerRadius<=26)
+                test("rotation-\(r)-video-aspect-preserved",abs(frame.width/frame.height-1248.0/2704.0)<0.0001)
+            } else {test("rotation-\(r)-rounded-video",false)}
         }
         let manager=DeviceManager()
         for (name,ok) in manager.smokeChecks(){test(name,ok)}

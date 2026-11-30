@@ -16,7 +16,7 @@ The packaged app includes its Python runtime and USB bridge. It does not require
 
 ## Controls
 
-The main window has a compact bottom dock, native light/dark appearance, a USB status chip and a dedicated Update button. Advanced controls and stream diagnostics are available from the More (···) menu, keeping the phone screen clear. A connection screen appears until the first live image; reconnects retain the last picture when available. The new layout uses its own saved window frame to avoid inheriting oversized windows from older versions.
+The main window has a rounded iPhone preview, a pill-shaped bottom dock, native light/dark appearance, a USB status chip and a dedicated Update button. Rounded corners affect presentation only; the decoded frame size and touch mapping are unchanged. Advanced controls and stream diagnostics are available from the More (···) menu, keeping the phone screen clear. A connection screen appears until the first live image; reconnects retain the last picture when available. The layout retains its saved window frame. The Apps & Device sheet uses rounded device, IPA and app-list cards.
 
 | Action | Input |
 | --- | --- |
@@ -81,7 +81,7 @@ bash build.sh
 
 `bash build.sh --build-only` builds without launching. Portable builds copy a relocatable Python 3.13 distribution and install `pymobiledevice3==11.64.0` into the app. The bridge verifies the pinned upstream source at build time and after relocation. `bash build.sh --dev` uses the local uv environment instead, for development only. `--kernel` launches against an existing supported kernel tunnel (advanced, not required by the default userspace path).
 
-The GitHub Actions workflow builds an arm64 ZIP, checks its extracted runtime and code signature, and publishes a new Release when the version in `Info.plist` changes on `main`. A failed build does not publish a release. Bump the three-part version, update the changelog, and commit to publish an update. No physical iPhone is available to CI; real-device tests remain necessary.
+The GitHub Actions workflow builds an arm64 ZIP, checks its extracted runtime and code signature, and publishes a new Release when the version in `Info.plist` changes on `main`. A failed build does not publish a release. Bump the three-part version, update the changelog, and add a matching `releases/vX.Y.Z.md` file (the first heading is the release title; the rest is its description). Commit to publish an update. The release job uses the matching notes only, not the entire changelog. No physical iPhone is available to CI; real-device tests remain necessary.
 
 ## Quality gates
 

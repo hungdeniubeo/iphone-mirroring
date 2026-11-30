@@ -1,3 +1,11 @@
+# 1.3.1
+
+- Rounded native video presentation with continuous corners and a subtle edge; unchanged frame dimensions, rotation and touch mapping.
+- Refined the pill-shaped dock, hover states, Update button and connection placeholder. Rounded device, IPA drop and installed-app cards with drag-over feedback.
+- Added AppKit appearance checks and release publication contract tests. Version-specific notes now live in `releases/`; existing published release titles and descriptions are refreshed without changing their tags or assets.
+
+**Scope:** visual and release-description update. No change to USB transport, IPA signing requirements, installation logic or the updater. Device tests are still required.
+
 # 1.3.0
 
 - Added **Apps & Device** sheet (Device menu / More / ⌘⇧A) with drag-and-drop IPA inspection, signed IPA installation over USB, installed user app list, confirmed removal and available device information.
