@@ -32,9 +32,10 @@ Automated regression tests exercise application logic, mocked device I/O, and (o
 | Update | Valid newer release | Consent, verified install, relaunch and retained backup |
 | Performance | Compare 10-minute sessions with previous version | Report RX, enqueue, skipped frames, HID timings, CPU and memory |
 | Performance | Record finger action + phone/Mac display in high-speed video | Measure median and p95 end-to-end latency; do not equate submission time with actual display |
-| UI | Rounded preview in portrait and landscape | Small corner clips only; picture remains sharp, aligned and proportional |
-| UI | Light/dark mode and minimum window size | Rounded connection card, dock and update pill stay visible without overlap |
-| UI | Apps & Device in light/dark mode | Rounded cards, drag feedback, list headers and selection remain usable |
+| UI | Portrait and both landscape orientations | All four source-image corners visible; no added rounded clipping or outline on the video |
+| UI | Light/dark mode and minimum window size | Only the outer macOS window contour is rounded; all controls remain below the native title bar and outside the video |
+| UI | Enter and exit full screen | Square full-screen backing; rounded outer contour restored on exit; no change to video geometry |
+| UI | Apps & Device in light/dark mode | Original v1.3.0 interior, drag-and-drop, list headers and selection remain usable |
 
 A release is not considered hardware-validated until these results are recorded. No fixed FPS, latency or source resolution is guaranteed.
 

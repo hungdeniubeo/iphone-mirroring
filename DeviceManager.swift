@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import QuartzCore
 
 private struct ManagerDevice: Decodable {
     let id:String, name:String, model:String, ios:String
@@ -23,10 +22,9 @@ private struct ManagerEvent: Decodable {
 @MainActor private final class IPADropArea:NSView {
     var accept:((URL)->Void)?
     var allowed = true
-    private var targeted=false
     override init(frame:NSRect) {
         super.init(frame:frame)
-        wantsLayer=true;layer?.cornerRadius=18;layer?.cornerCurve = .continuous;layer?.masksToBounds=true;layer?.borderWidth=1
+        wantsLayer=true;layer?.cornerRadius=10;layer?.borderWidth=1
         layer?.borderColor=NSColor.separatorColor.cgColor
         layer?.backgroundColor=NSColor.controlBackgroundColor.cgColor
         registerForDraggedTypes([.fileURL])
@@ -34,38 +32,17 @@ private struct ManagerEvent: Decodable {
     required init?(coder:NSCoder){fatalError("init(coder:) not supported")}
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        updateSurface()
-    }
-    private func updateSurface() {
-        layer?.borderColor=(targeted ? NSColor.controlAccentColor:NSColor.separatorColor).cgColor
-        layer?.backgroundColor=(targeted ? NSColor.controlAccentColor.withAlphaComponent(0.08):NSColor.controlBackgroundColor).cgColor
+        layer?.borderColor=NSColor.separatorColor.cgColor
+        layer?.backgroundColor=NSColor.controlBackgroundColor.cgColor
     }
     private func candidate(_ info:NSDraggingInfo)->URL? {
         guard allowed,let objects=info.draggingPasteboard.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]),
               objects.count==1,let url=objects.first as? URL,url.isFileURL,url.pathExtension.lowercased()=="ipa" else{return nil}
         return url
     }
-    override func draggingEntered(_ sender:NSDraggingInfo)->NSDragOperation {
-        targeted=candidate(sender) != nil;updateSurface();return targeted ? .copy:[]
-    }
-    override func draggingExited(_ sender:NSDraggingInfo?) {targeted=false;updateSurface()}
+    override func draggingEntered(_ sender:NSDraggingInfo)->NSDragOperation {candidate(sender) == nil ? []:.copy}
     override func performDragOperation(_ sender:NSDraggingInfo)->Bool {
-        targeted=false;updateSurface()
         guard let url=candidate(sender) else{return false};accept?(url);return true
-    }
-}
-
-// Clip the scrolling list as a card, with appearance-aware border color.
-@MainActor private final class ManagerListView:NSScrollView {
-    override init(frame:NSRect) {
-        super.init(frame:frame)
-        borderType = .noBorder;wantsLayer=true
-        layer?.cornerRadius=14;layer?.cornerCurve = .continuous;layer?.masksToBounds=true;layer?.borderWidth=1
-        layer?.borderColor=NSColor.separatorColor.cgColor
-    }
-    required init?(coder:NSCoder){fatalError("init(coder:) not supported")}
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance();layer?.borderColor=NSColor.separatorColor.cgColor
     }
 }
 
@@ -73,7 +50,6 @@ private struct ManagerEvent: Decodable {
     private let panel=NSWindow(contentRect:NSRect(x:0,y:0,width:600,height:486),styleMask:[.titled],backing:.buffered,defer:false)
     private weak var parent:NSWindow?
     private let table=NSTableView()
-    private let scroll=ManagerListView(frame:NSRect(x:20,y:86,width:560,height:174))
     private let titleLabel=NSTextField(labelWithString:"App Manager")
     private let deviceLabel=NSTextField(labelWithString:"Connect one unlocked iPhone over USB.")
     private let detailLabel=NSTextField(labelWithString:"Device details appear after Refresh.")
@@ -99,9 +75,6 @@ private struct ManagerEvent: Decodable {
     private func makePanel(){
         panel.title="iPhoneMirror — Apps & Device";panel.isReleasedWhenClosed=false
         let root=NSView(frame:NSRect(x:0,y:0,width:600,height:486));panel.contentView=root
-        let deviceCard=MirrorSurface(frame:NSRect(x:12,y:388,width:576,height:55))
-        deviceCard.radius=14;deviceCard.fill = .controlBackgroundColor
-        root.addSubview(deviceCard)
         label(titleLabel,NSRect(x:20,y:445,width:320,height:27),21,weight:.semibold)
         label(deviceLabel,NSRect(x:20,y:415,width:465,height:21),13,weight:.medium)
         label(detailLabel,NSRect(x:20,y:392,width:560,height:17),11,secondary:true)
@@ -117,9 +90,9 @@ private struct ManagerEvent: Decodable {
         for v in [ipaLabel,ipaDetail,developer,chooseButton!,installButton!] as [NSView] {drop.addSubview(v)}
         let listTitle=NSTextField(labelWithString:"Installed user apps")
         label(listTitle,NSRect(x:20,y:266,width:360,height:21),13,weight:.semibold)
-        scroll.hasVerticalScroller=true
+        let scroll=NSScrollView(frame:NSRect(x:20,y:86,width:560,height:174))
+        scroll.hasVerticalScroller=true;scroll.borderType = .bezelBorder
         table.rowHeight=25;table.usesAlternatingRowBackgroundColors=true;table.allowsMultipleSelection=false
-        table.style = .inset
         for (id,title,width) in [("name","Application",200.0),("bundle","Bundle identifier",245.0),("version","Version",92.0)] {
             let c=NSTableColumn(identifier:NSUserInterfaceItemIdentifier(id));c.title=title;c.width=CGFloat(width);c.minWidth=50;table.addTableColumn(c)
         }
@@ -282,9 +255,7 @@ private struct ManagerEvent: Decodable {
          ("manager-three-columns",table.tableColumns.count==3),
          ("manager-drag-ipa",drop.registeredDraggedTypes.contains(.fileURL)),
          ("manager-device-window",panel.contentView != nil),
-         ("manager-no-credentials",ipaDetail.stringValue.contains("already signed")),
-         ("manager-rounded-drop",drop.layer?.cornerRadius == 18 && drop.layer?.masksToBounds == true),
-         ("manager-rounded-list",scroll.layer?.cornerRadius == 14 && scroll.layer?.masksToBounds == true)]
+         ("manager-no-credentials",ipaDetail.stringValue.contains("already signed"))]
     }
     #endif
 }

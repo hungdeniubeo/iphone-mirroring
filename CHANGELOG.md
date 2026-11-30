@@ -1,3 +1,11 @@
+# 1.3.2
+
+- Corrected the rounding scope: a 20-point continuous-radius outer window backing with native macOS traffic lights and a transparent title bar; square backing in full screen.
+- Restored the v1.3.0 rectangular video presentation and original interior controls, connection placeholder and Apps & Device sheet. No additional video mask or border.
+- Added native checks for exterior-only rounding, title-bar clearance, full-screen styling and rectangular video in all four rotations.
+
+**Scope:** appearance-only correction. USB bridge, native stream, touch mapping, IPA installation, release history and updater are unchanged. macOS visual and physical-device checks remain necessary.
+
 # 1.3.1
 
 - Rounded native video presentation with continuous corners and a subtle edge; unchanged frame dimensions, rotation and touch mapping.

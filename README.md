@@ -16,7 +16,7 @@ The packaged app includes its Python runtime and USB bridge. It does not require
 
 ## Controls
 
-The main window has a rounded iPhone preview, a pill-shaped bottom dock, native light/dark appearance, a USB status chip and a dedicated Update button. Rounded corners affect presentation only; the decoded frame size and touch mapping are unchanged. Advanced controls and stream diagnostics are available from the More (···) menu, keeping the phone screen clear. A connection screen appears until the first live image; reconnects retain the last picture when available. The layout retains its saved window frame. The Apps & Device sheet uses rounded device, IPA and app-list cards.
+The main window has a rounded outer window frame with the native macOS title bar and traffic lights. The iPhone preview remains rectangular, with no additional rounded clipping, border, scaling or change to touch mapping. Interior controls and the Apps & Device sheet retain the v1.3.0 appearance. Light/dark appearance, the USB status chip, Update, More (···) controls, the connection screen and the saved window layout remain available. Full-screen mode uses a square outer backing.
 
 | Action | Input |
 | --- | --- |

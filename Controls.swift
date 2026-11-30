@@ -175,9 +175,6 @@ final class PhoneView:NSView {
     override init(frame frameRect:NSRect) {
         super.init(frame:frameRect);wantsLayer=true;layer=CALayer();layer?.backgroundColor=NSColor.black.cgColor
         clipLayer.masksToBounds=true;clipLayer.backgroundColor=NSColor.black.cgColor
-        clipLayer.cornerCurve = .continuous
-        clipLayer.borderWidth=1
-        clipLayer.borderColor=NSColor(white:0.5,alpha:0.32).cgColor
         displayLayer.videoGravity = .resize
         clipLayer.addSublayer(displayLayer);layer?.addSublayer(clipLayer)
     }
@@ -192,9 +189,6 @@ final class PhoneView:NSView {
         contentRect=CGRect(x:bounds.midX-size.width/2,y:bounds.midY-size.height/2,width:size.width,height:size.height)
         CATransaction.begin();CATransaction.setDisableActions(true)
         clipLayer.bounds=CGRect(x:0,y:0,width:g.contentW*scale,height:g.contentH*scale)
-        // Only the presentation layer is rounded; the decoded frame, aspect
-        // ratio, rotation and touch-coordinate mapping stay unchanged.
-        clipLayer.cornerRadius=min(26,min(clipLayer.bounds.width,clipLayer.bounds.height)*0.07)
         clipLayer.position=CGPoint(x:bounds.midX,y:bounds.midY)
         // AppKit/layer geometry here is y-up, source orientation is clockwise.
         clipLayer.transform=CATransform3DMakeRotation(-CGFloat(g.rotation) * CGFloat.pi/180,0,0,1)
