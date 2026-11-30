@@ -150,6 +150,52 @@ class Identity(unittest.TestCase):
             with self.subTest(value=value),self.assertRaises(dt.DeviceError): dt.validate_bundle_id(value)
 
 
+class ErrorDetails(unittest.TestCase):
+    def native(self, kind, message):
+        return type(kind, (Exception,), {})(message)
+
+    def test_preserves_signature_error(self):
+        detail=dt.describe_error(self.native('AppInstallError','ApplicationVerificationFailed: 0xe8008015'), 'install')
+        self.assertIn('0xe8008015',detail);self.assertIn('provisioning',detail);self.assertIn('cannot sign',detail)
+
+    def test_does_not_misdiagnose_storage(self):
+        detail=dt.describe_error(self.native('StreamingZipConduitError','NoSpace'), 'install')
+        self.assertIn('Free storage',detail);self.assertIn('NoSpace',detail);self.assertNotIn('signature',detail)
+
+    def test_incompatible_app(self):
+        detail=dt.describe_error(self.native('AppInstallError','Unsupported architecture'), 'install')
+        self.assertIn('iPhone model and iOS version',detail)
+
+    def test_restrictions(self):
+        detail=dt.describe_error(self.native('AppInstallError','InstallProhibited'), 'install')
+        self.assertIn('restrictions',detail)
+
+    def test_unknown_native_error_preserved(self):
+        detail=dt.describe_error(self.native('AppInstallError','MIInstallerErrorDomain 9'), 'install')
+        self.assertIn('MIInstallerErrorDomain 9',detail);self.assertNotIn('signature',detail)
+
+    def test_permission_error(self):
+        detail=dt.describe_error(PermissionError('Operation not permitted'), 'inspect')
+        self.assertIn('Files and Folders',detail);self.assertIn('Operation not permitted',detail)
+
+    def test_connection_error(self):
+        detail=dt.describe_error(self.native('ConnectionTerminatedError','Connection closed'), 'install')
+        self.assertIn('refresh',detail);self.assertIn('USB connection',detail)
+
+    def test_timeout(self):
+        self.assertIn('timed out',dt.describe_error(TimeoutError(), 'snapshot'))
+
+    def test_generic_error_keeps_class_and_message(self):
+        detail=dt.describe_error(TypeError('unexpected keyword argument'), 'install')
+        self.assertIn('TypeError: unexpected keyword argument',detail)
+
+    def test_device_error_exact(self):
+        self.assertEqual(dt.describe_error(dt.DeviceError('Connect one iPhone.'), 'snapshot'),'Connect one iPhone.')
+
+    def test_error_message_bounded(self):
+        self.assertLess(len(dt.describe_error(RuntimeError('x'*100000), 'install')),1600)
+
+
 class FakeLockdown:
     udid='A';has_developer_mode=True
     all_values={'DeviceName':'Test iPhone','ProductType':'iPhone99,1','ProductVersion':'27.1'}

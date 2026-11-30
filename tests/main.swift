@@ -30,6 +30,33 @@ func rejectsConfig(_ data: Data) throws {
     catch WireError.malformedConfig { }
 }
 
+// Exercise the same filter used by the native App Manager, without AppKit.
+let managerApps=[
+    ManagerApp(bundleID:"com.google.authenticator",name:"Authenticator",version:"5.2.1"),
+    ManagerApp(bundleID:"com.microsoft.authenticator",name:"Authenticator",version:"6.8.58"),
+    ManagerApp(bundleID:"com.example.grocery",name:"Bách Hóa Xanh",version:"3.0.9"),
+    ManagerApp(bundleID:"com.example.notes",name:"Notes",version:"1.0")
+]
+for (name,query,expected) in [
+    ("blank","",managerApps.map(\.bundleID)),
+    ("spaces","  \t  ",managerApps.map(\.bundleID)),
+    ("case","AUTHENTICATOR",["com.google.authenticator","com.microsoft.authenticator"]),
+    ("duplicate-name-identity","microsoft authenticator",["com.microsoft.authenticator"]),
+    ("bundle-id","com.google.authenticator",["com.google.authenticator"]),
+    ("diacritics","bach hoa xanh",["com.example.grocery"]),
+    ("version","6.8.58",["com.microsoft.authenticator"]),
+    ("multi-field","notes 1.0",["com.example.notes"]),
+    ("no-match","missing",[]),
+    ("all-terms-required","authenticator notes",[])
+] {
+    test("manager-filter/\(name)") {
+        try expect(ManagerApp.filtered(managerApps,query:query).map(\.bundleID)==expected,"incorrect filtered identity or order")
+    }
+}
+test("manager-filter/empty-source") {
+    try expect(ManagerApp.filtered([],query:"notes").isEmpty,"empty source unexpectedly matched")
+}
+
 let payloads = [Data([0,1,2,3]), Data([4,5,6]), Data("{\"rotation\":90}".utf8), Data(), Data([255,0,128])]
 let types: [UInt8] = [0,1,4,6,2]
 let wire = zip(types,payloads).reduce(into:Data()) { $0.append(record($1.0,Array($1.1))) }

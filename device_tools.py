@@ -207,6 +207,50 @@ async def with_parent(args):
                 await task
 
 
+def describe_error(exc, action):
+    """Report local error details, without dumping tracebacks or credentials.
+
+    Keep the device's original installer code when available. Do not imply that
+    every installation failure is signing-related or retry a mutation.
+    """
+    kind = type(exc).__name__
+    if isinstance(exc, DeviceError):
+        return str(exc)[:1600]
+    # Exception messages are shown locally only; never include the environment,
+    # traceback, pairing records or raw exception attributes.
+    raw = ' '.join(str(exc).split())[:1200]
+    detail = f'{kind}: {raw}' if raw else kind
+    lower = raw.casefold()
+    if kind in ('AppInstallError', 'StreamingZipConduitError', 'InstallCoordinationError'):
+        if any(code in lower for code in ('applicationverificationfailed', '0xe8008015', '0xe8008018', 'provisioning profile', 'signature', 'code signing', 'entitlement')):
+            hint = ('iOS could not verify the existing signature, provisioning profile or entitlements. '
+                    'Use an IPA legitimately signed for this iPhone. App Manager cannot sign or renew it.')
+        elif any(code in lower for code in ('nospace', 'notenoughspace', 'not enough space', 'disk space', 'out of space')):
+            hint = 'Free storage on the iPhone before installing again.'
+        elif any(code in lower for code in ('minimumosversion', 'minimum os', 'incompatible', 'unsupported architecture', 'not supported')):
+            hint = 'Check that the app supports this iPhone model and iOS version.'
+        elif any(code in lower for code in ('installprohibited', 'installation prohibited', 'restrictions')):
+            hint = 'Check iOS installation restrictions or device-management policy.'
+        else:
+            hint = 'Check the original installer error below. Refresh the app list before retrying; the previous operation may have changed the device.'
+        return hint + '\n\nDevice error: ' + detail
+    if isinstance(exc, PermissionError):
+        hint = 'The app cannot access the selected file or a required local directory. Choose a readable local IPA and check macOS Files and Folders permissions.'
+    elif isinstance(exc, TimeoutError) or kind.endswith('TimeoutError'):
+        hint = 'The USB operation timed out. Unlock the iPhone, check the cable and refresh before retrying.'
+    elif kind in ('DeveloperModeIsNotEnabledError', 'DeveloperModeError'):
+        hint = 'Enable Developer Mode on the iPhone if required by the signed app.'
+    elif kind in ('NotTrustedError', 'NotPairedError', 'PasswordRequiredError', 'PasscodeRequiredError', 'PairingError', 'UserDeniedPairingError'):
+        hint = 'Unlock the iPhone, accept Trust This Computer if prompted, and refresh.'
+    elif kind in ('ConnectionTerminatedError', 'StreamClosedError', 'ConnectionFailedError', 'ConnectionFailedToUsbmuxdError', 'DeviceNotFoundError', 'NoDeviceConnectedError', 'NotConnectedError') or isinstance(exc, ConnectionError):
+        hint = 'The USB connection was interrupted. Reconnect and refresh the installed-app list before repeating the operation.'
+    elif kind in ('AfcException', 'AfcFileNotFoundError', 'AfcDeleteError'):
+        hint = 'The USB file-transfer service failed. Check storage and the cable, then refresh. Do not assume the install was rolled back.'
+    else:
+        hint = 'Could not complete the device operation. Review the error below and refresh before retrying.'
+    return hint + '\n\nError: ' + detail
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall'])
@@ -241,15 +285,7 @@ def main(argv=None):
         emit('done')
         return 0
     except Exception as exc:
-        # Preserve Apple's installation error (e.g. signature/profile mismatch),
-        # without dumping pairing records, environment variables or a traceback.
-        if isinstance(exc, DeviceError):
-            message = str(exc)
-        elif type(exc).__name__ in ('AppInstallError', 'StreamingZipConduitError'):
-            message = 'iOS rejected the operation: ' + str(exc)[:600] + '. Verify the IPA signature, provisioning and device compatibility.'
-        else:
-            message = 'Device operation failed (' + type(exc).__name__ + '). Unlock and trust the iPhone, then refresh.'
-        emit('error', text=message)
+        emit('error', text=describe_error(exc, args.action))
         return 1
 
 

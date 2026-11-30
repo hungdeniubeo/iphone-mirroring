@@ -1,3 +1,13 @@
+# 1.4.2
+
+- Redesigned Apps & Device as a two-column native sheet: device overview and IPA install on the left, a taller installed-app list on the right.
+- Added live search across app name, bundle identifier and version, an app count, clear empty states, and a more readable list with neutral generic app symbols and bundle identifiers beneath names.
+- Preserved selected identity across filtering; removal still requires confirmation of the exact bundle and expected device. No change to signing, USB transfer, video, capture or updater.
+- Added portable search tests and AppKit checks for layout, appearance, filtering, selection and busy-state locks.
+- Added readable, copyable device-error details and targeted hints for signature, storage, compatibility, permission and connection errors. Retains original installer codes and never retries an installation automatically.
+
+**Scope:** manager UI and diagnostics; visual validation and signed IPA installation on a physical iPhone are still required.
+
 # 1.4.1
 
 - Simplified the control dock to seven evenly spaced native-symbol buttons in three groups: Home/Lock, Rotate/Screenshot/Clipboard, and Sound/More.

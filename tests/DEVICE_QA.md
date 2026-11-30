@@ -42,7 +42,7 @@ Automated regression tests exercise application logic, mocked device I/O, and (o
 | UI | Portrait and both landscape orientations | All four source-image corners visible; no added rounded clipping or outline on the video |
 | UI | Light/dark mode and minimum window size | Only the outer macOS window contour is rounded; all controls remain below the native title bar and outside the video |
 | UI | Enter and exit full screen | Square full-screen backing; rounded outer contour restored on exit; no change to video geometry |
-| UI | Apps & Device in light/dark mode | Original v1.3.0 interior, drag-and-drop, list headers and selection remain usable |
+| UI | Apps & Device in light/dark mode | Two-column overview, IPA area and taller searchable list fit; drag/drop, version labels and selection remain usable |
 
 A release is not considered hardware-validated until these results are recorded. No fixed FPS, latency or source resolution is guaranteed.
 
@@ -60,3 +60,13 @@ A release is not considered hardware-validated until these results are recorded.
 - [ ] Select a disposable test app, cancel removal, then confirm removal. Verify the correct app was removed and the list refreshed.
 - [ ] Disconnect during a transfer; verify failure or ambiguous state and refresh required, with no automatic reinstall.
 - [ ] Confirm mirror controls, clipboard, update and window layout still work after closing the sheet.
+
+## v1.4.2 — App Manager redesign
+
+- [ ] Open the manager at normal display scaling in Light and Dark Mode; check the two columns, footer and scrolling list.
+- [ ] Search by name, bundle identifier, version and unaccented Vietnamese text; clear search to restore the full count.
+- [ ] Select an app with a duplicate name; filter to its exact bundle identifier; verify the confirmation names the correct app. Change search to hide the selection and verify Remove is disabled.
+- [ ] Select a signed IPA; check file name, version, size and profile metadata (full details in tooltips); confirm and cancel an install, then test a disposable signed package.
+- [ ] Test refresh, empty result, disconnect, failed install, and progress states. All destructive actions remain disabled while a helper is busy.
+
+| IPA | Rejected signed or incompatible IPA | Error alert and copyable original iOS code; no automatic retry; refresh required after failed install |
