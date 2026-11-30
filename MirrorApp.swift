@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import QuartzCore
 
 // Round only the outer macOS window backing. Do not clip the view hierarchy:
 // the display layer must retain its original rectangular frame and hit testing.
@@ -24,7 +25,7 @@ private final class MirrorWindowFrame:NSView {
         guard let surface=layer else{return}
         effectiveAppearance.performAsCurrentDrawingAppearance {
             surface.backgroundColor=NSColor.windowBackgroundColor.cgColor
-            surface.borderColor=NSColor.separatorColor.cgColor
+            surface.borderColor=(window?.isKeyWindow == true ? NSColor.controlAccentColor.withAlphaComponent(0.42) : NSColor.separatorColor).cgColor
         }
         surface.cornerRadius=full ? 0 : Self.radius
         surface.borderWidth=full ? 0 : 1
@@ -57,32 +58,50 @@ private class MirrorFrameButton: NSButton {
 
 private final class MirrorToolButton: MirrorFrameButton {
     private var tracking: NSTrackingArea?
-    private var hovering = false
+    private var hovering = false, pressing = false
+    var accent = false
+    private func feedback(from opacity:Float) {
+        guard isEnabled,!NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,let layer=layer else{return}
+        let fade=CABasicAnimation(keyPath:"opacity");fade.fromValue=opacity;fade.toValue=1;fade.duration=0.14
+        layer.add(fade,forKey:"chromeFeedback")
+    }
+    func successFeedback(){feedback(from:0.55)}
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let area = tracking { removeTrackingArea(area) }
         let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
         addTrackingArea(area); tracking = area
     }
-    override func mouseEntered(with event: NSEvent) { hovering = true; needsDisplay = true }
+    override func mouseEntered(with event: NSEvent) { hovering = true; needsDisplay = true;feedback(from:0.84) }
     override func mouseExited(with event: NSEvent) { hovering = false; needsDisplay = true }
+    override func mouseDown(with event:NSEvent) {
+        guard isEnabled else{return}
+        pressing=true;needsDisplay=true;displayIfNeeded()
+        super.mouseDown(with:event)
+        pressing=false;needsDisplay=true;feedback(from:0.78)
+    }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
     override func draw(_ dirtyRect: NSRect) {
-        if isEnabled && hovering {
-            NSColor.labelColor.withAlphaComponent(0.075).setFill()
-            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 8, yRadius: 8).fill()
+        if accent || (isEnabled && (hovering || pressing)) {
+            let tint=accent ? NSColor.controlAccentColor:NSColor.labelColor
+            let opacity:CGFloat = isEnabled ? (pressing ? 0.24 : (hovering ? 0.15 : 0.10)) : 0.04
+            tint.withAlphaComponent(opacity).setFill()
+            NSBezierPath(roundedRect:bounds.insetBy(dx:1,dy:1),xRadius:8,yRadius:8).fill()
         }
         super.draw(dirtyRect)
     }
 }
 
-@MainActor final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate {
+@MainActor final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuItemValidation {
     private var window:NSWindow!, phone:PhoneView!
     private var statusDot:NSView!
     private var emptyState:NSStackView!, emptyDetail:NSTextField!
     private var hasLiveImage=false
     private var statusLabel:NSTextField!, statsLabel:NSTextField!, clipLabel:NSTextField!
     private var pinButton:NSButton!, clipboardButton:NSButton!, updateButton:NSButton!
+    private var captureButton:MirrorToolButton!, rotateButton:NSButton!, managerButton:NSButton!
+    private var captureTask:URLSessionDataTask?, captureBusy=false, captureEpoch=0
+    private var lastScreenshot:URL?
     private var updater:ReleaseUpdater?
     private var deviceManager:DeviceManager?
     private struct SetupStatus:Decodable {let state:String;let message:String}
@@ -118,6 +137,12 @@ private final class MirrorToolButton: MirrorFrameButton {
         viewMenu.addItem(actionItem("Keep Window on Top",#selector(togglePin(_:))))
         viewMenu.addItem(actionItem("Reconnect",#selector(reconnect(_:))))
         viewMenu.addItem(.separator())
+        let capture=actionItem("Capture iPhone Screenshot",#selector(captureScreenshot(_:)))
+        capture.keyEquivalent="s";capture.keyEquivalentModifierMask=[.command,.shift];viewMenu.addItem(capture)
+        viewMenu.addItem(actionItem("Copy Last Screenshot",#selector(copyScreenshot(_:))))
+        viewMenu.addItem(actionItem("Show Last Screenshot in Finder",#selector(revealScreenshot(_:))))
+        viewMenu.addItem(actionItem("Open Screenshots Folder",#selector(openScreenshots(_:))))
+        viewMenu.addItem(.separator())
         let diagnostics=NSMenuItem(title:"Stream Diagnostics…",action:#selector(showDiagnostics(_:)),keyEquivalent:"");diagnostics.target=self;viewMenu.addItem(diagnostics)
         let logs=NSMenuItem(title:"Open Bridge Log",action:#selector(showLog(_:)),keyEquivalent:"");logs.target=self;viewMenu.addItem(logs)
         let deviceItem=NSMenuItem();main.addItem(deviceItem)
@@ -134,14 +159,14 @@ private final class MirrorToolButton: MirrorFrameButton {
         l.textColor = .secondaryLabelColor;l.lineBreakMode = .byTruncatingTail;l.maximumNumberOfLines=1;return l
     }
     // The dock uses the system symbols, not text-heavy push buttons.
-    private func iconButton(_ title:String,_ symbol:String,_ action:Selector,_ id:String="",size:CGFloat=32)->NSButton {
+    private func iconButton(_ title:String,_ symbol:String,_ action:Selector,_ id:String="",size:CGFloat=28)->MirrorToolButton {
         let b=MirrorToolButton(title:"",target:self,action:action)
-        b.isBordered=false;b.bezelStyle = .regularSquare;b.controlSize = .regular
+        b.isBordered=false;b.bezelStyle = .regularSquare;b.controlSize = .regular;b.wantsLayer=true
         b.refusesFirstResponder=true;b.setButtonType(.momentaryChange)
         b.identifier=NSUserInterfaceItemIdentifier(id);b.toolTip=title
         b.setAccessibilityLabel(title)
         if let image=NSImage(systemSymbolName:symbol,accessibilityDescription:title) {
-            b.image=image.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:16,weight:.medium)) ?? image
+            b.image=image.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:15,weight:.medium)) ?? image
             b.imagePosition = .imageOnly
         } else {b.title=String(title.prefix(1))}
         b.contentTintColor = .labelColor
@@ -208,18 +233,23 @@ private final class MirrorToolButton: MirrorFrameButton {
         chip.translatesAutoresizingMaskIntoConstraints=false;chip.addSubview(statusStack)
         NSLayoutConstraint.activate([statusStack.leadingAnchor.constraint(equalTo:chip.leadingAnchor,constant:9),statusStack.trailingAnchor.constraint(equalTo:chip.trailingAnchor,constant:-9),statusStack.centerYAnchor.constraint(equalTo:chip.centerYAnchor),chip.heightAnchor.constraint(equalToConstant:24)])
         chip.setContentHuggingPriority(.defaultHigh,for:.horizontal)
-        NSLayoutConstraint.activate([chip.widthAnchor.constraint(equalToConstant:136)])
+        NSLayoutConstraint.activate([chip.widthAnchor.constraint(equalToConstant:120)])
         let retry=iconButton("Reconnect","arrow.clockwise",#selector(reconnect(_:)),size:28)
+        managerButton=iconButton("Apps & Device (⌘⇧A)","square.grid.2x2",#selector(showDeviceManager(_:)),size:28)
+        (managerButton as? MirrorToolButton)?.accent=true
+        managerButton.contentTintColor = .controlAccentColor
         pinButton=iconButton("Keep window on top","pin",#selector(togglePin(_:)),size:28)
-        updateButton=MirrorFrameButton(title:"Update",target:self,action:#selector(checkUpdate(_:)))
-        updateButton.bezelStyle = .rounded;updateButton.controlSize = .small;updateButton.refusesFirstResponder=true
+        let update=MirrorToolButton(title:"Update",target:self,action:#selector(checkUpdate(_:)))
+        update.accent=true;update.wantsLayer=true;update.isBordered=false;update.contentTintColor = .controlAccentColor
+        updateButton=update
+        updateButton.bezelStyle = .regularSquare;updateButton.controlSize = .small;updateButton.refusesFirstResponder=true
         updateButton.font = .systemFont(ofSize:11,weight:.medium)
         updateButton.image=NSImage(systemSymbolName:"arrow.down.circle",accessibilityDescription:"Check for updates")
         updateButton.imagePosition = .imageLeading;updateButton.toolTip="Check GitHub for a new version"
         updateButton.translatesAutoresizingMaskIntoConstraints=false
-        NSLayoutConstraint.activate([updateButton.widthAnchor.constraint(equalToConstant:96),updateButton.heightAnchor.constraint(equalToConstant:26)])
+        NSLayoutConstraint.activate([updateButton.widthAnchor.constraint(equalToConstant:92),updateButton.heightAnchor.constraint(equalToConstant:26)])
         let spacer=NSView();spacer.setContentHuggingPriority(.defaultLow,for:.horizontal)
-        let header=NSStackView(views:[chip,spacer,retry,pinButton,updateButton])
+        let header=NSStackView(views:[chip,spacer,retry,pinButton,managerButton,updateButton])
         header.orientation = .horizontal;header.alignment = .centerY;header.spacing=4
         header.translatesAutoresizingMaskIntoConstraints=false
         header.heightAnchor.constraint(equalToConstant:34).isActive=true
@@ -237,19 +267,24 @@ private final class MirrorToolButton: MirrorFrameButton {
 
         clipboardButton=iconButton("Clipboard and Unicode text","clipboard",#selector(showClipboardMenu(_:)))
         controlButtons.append(clipboardButton)
+        let capture=iconButton("Capture screenshot (⌘⇧S)","camera",#selector(captureScreenshot(_:)),"capture")
+        capture.accent=true;capture.contentTintColor = .controlAccentColor;captureButton=capture
+        rotateButton=iconButton("Rotate right","rotate.right",#selector(rotateRight(_:)),"rotate")
+        // Capture has independent busy state; rotate is disabled with device controls.
+        controlButtons.append(rotateButton)
         let more=iconButton("More controls and settings","ellipsis.circle",#selector(showMoreMenu(_:)))
         let dock=NSStackView(views:[
             control("Home","home","house"),control("Lock","lock","lock"),dockSeparator(),
             control("Volume down","volume-down","speaker.wave.1"),control("Volume up","volume-up","speaker.wave.3"),
-            control("Mute","mute","speaker.slash"),control("Siri","siri","waveform"),dockSeparator(),clipboardButton,more
+            control("Mute","mute","speaker.slash"),control("Siri","siri","waveform"),dockSeparator(),clipboardButton,captureButton,rotateButton,more
         ])
-        chromeButtons=controlButtons+[retry,pinButton!,updateButton!,more]
-        dock.orientation = .horizontal;dock.alignment = .centerY;dock.spacing=3
+        chromeButtons=controlButtons+[captureButton!,retry,pinButton!,managerButton!,updateButton!,more]
+        dock.orientation = .horizontal;dock.alignment = .centerY;dock.spacing=2
         dock.translatesAutoresizingMaskIntoConstraints=false
         let dockPanel=MirrorSurface();dockPanel.radius=12;dockPanel.translatesAutoresizingMaskIntoConstraints=false
         dockPanel.addSubview(dock)
-        // Eight 32-point buttons, two 1-point dividers, nine 3-point gaps and 14-point insets.
-        NSLayoutConstraint.activate([dockPanel.widthAnchor.constraint(equalToConstant:299),dockPanel.heightAnchor.constraint(equalToConstant:42)])
+        // Ten 28-point buttons, two 1-point dividers, eleven 2-point gaps and 14-point insets.
+        NSLayoutConstraint.activate([dockPanel.widthAnchor.constraint(equalToConstant:318),dockPanel.heightAnchor.constraint(equalToConstant:38)])
         NSLayoutConstraint.activate([dock.leadingAnchor.constraint(equalTo:dockPanel.leadingAnchor,constant:7),dock.trailingAnchor.constraint(equalTo:dockPanel.trailingAnchor,constant:-7),dock.topAnchor.constraint(equalTo:dockPanel.topAnchor,constant:5),dock.bottomAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:-5)])
         clipLabel=label("⌘C / ⌘V · Text sync off",size:10);clipLabel.alignment = .center
         clipLabel.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
@@ -271,7 +306,19 @@ private final class MirrorToolButton: MirrorFrameButton {
             window.makeKeyAndOrderFront(nil);window.makeFirstResponder(phone)
         }
     }
-    private func setControls(_ on:Bool) {controlButtons.forEach{$0.isEnabled=on}}
+    private func setControls(_ on:Bool) {
+        controlButtons.forEach{$0.isEnabled=on}
+        if !on {captureEpoch+=1;captureTask?.cancel();captureTask=nil;captureBusy=false}
+        refreshCaptureButton(available:on)
+    }
+    private func refreshCaptureButton(available:Bool) {
+        captureButton.isEnabled=available && !captureBusy
+        let title=captureBusy ? "Capturing screenshot…":"Capture screenshot (⌘⇧S)"
+        if let image=NSImage(systemSymbolName:captureBusy ? "hourglass":"camera",accessibilityDescription:title) {
+            captureButton.image=image.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:15,weight:.medium)) ?? image
+        }
+        captureButton.toolTip=title;captureButton.setAccessibilityLabel(title);captureButton.needsDisplay=true
+    }
     private func actionItem(_ title:String,_ action:Selector,tag:String?=nil)->NSMenuItem {
         let item=NSMenuItem(title:title,action:action,keyEquivalent:"");item.target=self;item.representedObject=tag;return item
     }
@@ -284,12 +331,56 @@ private final class MirrorToolButton: MirrorFrameButton {
         let items=[actionItem("Swipe up",#selector(swipeMenu(_:)),tag:"up"),actionItem("Swipe down",#selector(swipeMenu(_:)),tag:"down"),actionItem("Swipe left",#selector(swipeMenu(_:)),tag:"left"),actionItem("Swipe right",#selector(swipeMenu(_:)),tag:"right"),actionItem("Rotate left",#selector(rotateMenu(_:)),tag:"left"),actionItem("Rotate right",#selector(rotateMenu(_:)),tag:"right")]
         items.forEach{$0.isEnabled=connected}
         let pin=actionItem("Keep window on top",#selector(togglePin(_:)));pin.state=window.level == .floating ? .on : .off
-        showMenu([actionItem("Apps & Device…",#selector(showDeviceManager(_:))),.separator()]+Array(items.prefix(4))+[.separator()]+Array(items.suffix(2))+[.separator(),actionItem("Fit Window to iPhone",#selector(fitWindow(_:))),pin,.separator(),actionItem("Stream Diagnostics…",#selector(showDiagnostics(_:))),actionItem("Open Bridge Log",#selector(showLog(_:)))],from:sender)
+        let shot=actionItem("Capture iPhone Screenshot (⌘⇧S)",#selector(captureScreenshot(_:)));shot.isEnabled=connected && !captureBusy
+        let copy=actionItem("Copy Last Screenshot",#selector(copyScreenshot(_:)));copy.isEnabled=lastScreenshot != nil
+        let reveal=actionItem("Show Last Screenshot in Finder",#selector(revealScreenshot(_:)));reveal.isEnabled=lastScreenshot != nil
+        var menuItems:[NSMenuItem]=[actionItem("Apps & Device…",#selector(showDeviceManager(_:))),shot,copy,reveal,actionItem("Open Screenshots Folder",#selector(openScreenshots(_:))),.separator()]
+        menuItems.append(contentsOf:items.prefix(4));menuItems.append(.separator());menuItems.append(contentsOf:items.suffix(2))
+        menuItems += [.separator(),actionItem("Fit Window to iPhone",#selector(fitWindow(_:))),pin,.separator(),actionItem("Stream Diagnostics…",#selector(showDiagnostics(_:))),actionItem("Open Bridge Log",#selector(showLog(_:)))]
+        showMenu(menuItems,from:sender)
     }
     @objc private func showClipboardMenu(_ sender:NSButton) {
         guard connected else{return}
         let sync=actionItem("Auto-sync text",#selector(toggleSync(_:)));sync.state=clipboardEnabled ? .on : .off
         showMenu([actionItem("Paste from Mac (⌘V)",#selector(pasteText(_:))),actionItem("Type text…",#selector(typeText(_:))),.separator(),actionItem("Push Mac clipboard to iPhone",#selector(pushText(_:))),actionItem("Pull iPhone clipboard to Mac",#selector(pullText(_:))),.separator(),sync],from:sender)
+    }
+    func validateMenuItem(_ menuItem:NSMenuItem)->Bool {
+        if menuItem.action == #selector(captureScreenshot(_:)) {return connected && !captureBusy && window?.attachedSheet==nil}
+        if menuItem.action == #selector(copyScreenshot(_:)) || menuItem.action == #selector(revealScreenshot(_:)) {return lastScreenshot != nil}
+        return true
+    }
+    private var screenshotFolder:URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Pictures/iPhoneMirror",isDirectory:true)
+    }
+    @objc private func captureScreenshot(_ sender:Any?) {
+        guard connected,!captureBusy,window.attachedSheet==nil,let api=api else{return}
+        phone.cancelInput();captureBusy=true;refreshCaptureButton(available:true);captureEpoch+=1
+        let epoch=captureEpoch,g=bridgeGeneration
+        setClipStatus("Capturing iPhone screenshot…")
+        captureTask=api.send("/native-screenshot",method:"POST",timeout:24){[weak self] result in DispatchQueue.main.async {
+            guard let self=self,self.captureEpoch==epoch,self.bridgeGeneration==g,self.connected,!self.closing else{return}
+            self.captureTask=nil;self.captureBusy=false;self.refreshCaptureButton(available:true)
+            do {
+                let data=try result.get()
+                guard let (w,h)=ScreenshotPNG.dimensions(data),NSBitmapImageRep(data:data) != nil else{throw CocoaError(.fileReadCorruptFile)}
+                let url=try ScreenshotPNG.save(data,in:self.screenshotFolder);self.lastScreenshot=url
+                self.setClipStatus("Screenshot saved · \(w)×\(h)");self.clipLabel.toolTip=url.path
+                self.captureButton.successFeedback()
+            } catch {self.setClipStatus("Screenshot failed · check iPhone or folder permissions");self.clipLabel.toolTip=error.localizedDescription}
+        }}
+    }
+    @objc private func copyScreenshot(_ sender:Any?) {
+        guard let url=lastScreenshot,let data=try? Data(contentsOf:url),ScreenshotPNG.dimensions(data) != nil else{setClipStatus("No saved screenshot available");return}
+        let pb=NSPasteboard.general;pb.clearContents()
+        setClipStatus(pb.setData(data,forType:.png) ? "Screenshot copied to Mac clipboard":"Could not copy screenshot")
+    }
+    @objc private func revealScreenshot(_ sender:Any?) {
+        guard let url=lastScreenshot,FileManager.default.fileExists(atPath:url.path) else{setClipStatus("No saved screenshot available");return}
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+    @objc private func openScreenshots(_ sender:Any?) {
+        do {try FileManager.default.createDirectory(at:screenshotFolder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700]);NSWorkspace.shared.open(screenshotFolder)}
+        catch {setClipStatus("Cannot open screenshots folder")}
     }
     @objc private func fitWindow(_ sender:Any?) {
         guard !window.styleMask.contains(.fullScreen) else{return}
@@ -442,7 +533,11 @@ private final class MirrorToolButton: MirrorFrameButton {
     @objc private func hardware(_ sender:NSButton){if let id=sender.identifier?.rawValue{phone.button(id)};window.makeFirstResponder(phone)}
     @objc private func swipeMenu(_ sender:NSMenuItem){if connected,let id=sender.representedObject as? String{window.makeFirstResponder(phone);phone.swipe(id)}}
     @objc private func rotateMenu(_ sender:NSMenuItem) {
-        guard connected,let id=sender.representedObject as? String,let data=try? JSONSerialization.data(withJSONObject:["direction":id])else{return}
+        guard let id=sender.representedObject as? String else{return};rotate(id)
+    }
+    @objc private func rotateRight(_ sender:Any?){rotate("right")}
+    private func rotate(_ id:String) {
+        guard connected,let data=try? JSONSerialization.data(withJSONObject:["direction":id])else{return}
         phone.cancelInput();api.send("/rotate",method:"POST",body:data){[weak self] result in DispatchQueue.main.async {if case .failure = result{self?.setClipStatus("Rotation request failed")}}};window.makeFirstResponder(phone)
     }
     @objc private func toggleSync(_ sender:NSMenuItem){
@@ -498,20 +593,27 @@ private final class MirrorToolButton: MirrorFrameButton {
         test("first-connection-placeholder",!emptyState.isHidden)
         test("offline-device-controls",controlButtons.allSatisfy{!$0.isEnabled})
         test("offline-update-available",updateButton.isEnabled)
-        let actual=Set(controlButtons.compactMap{$0.identifier?.rawValue}.filter{!$0.isEmpty})
+        test("offline-camera-disabled",!captureButton.isEnabled)
+        test("offline-manager-available",managerButton.isEnabled)
+        test("camera-and-rotate-accessible",captureButton.identifier?.rawValue == "capture" && rotateButton.identifier?.rawValue == "rotate")
+        let actual=Set(controlButtons.compactMap{$0.identifier?.rawValue}.filter{!$0.isEmpty && $0 != "rotate"})
         test("hardware-commands",actual == Set(["home","lock","volume-up","volume-down","mute","siri"]))
         test("accessible-device-controls",controlButtons.allSatisfy{!($0.toolTip ?? "").isEmpty})
         test("phone-accepts-keyboard",phone.acceptsFirstResponder)
-        test("all-chrome-controls-attached",chromeButtons.count == 11 && chromeButtons.allSatisfy{$0.window === window})
+        test("all-chrome-controls-attached",chromeButtons.count == 14 && chromeButtons.allSatisfy{$0.window === window})
         setStatus("Waiting for USB stream: offline",ready:false)
         test("waiting-state",statusLabel.stringValue == "Waiting for iPhone")
         setStatus("Connected · native HEVC",ready:true);setControls(true)
         test("connected-state",statusLabel.stringValue == "Connected")
         test("connected-placeholder-hidden",emptyState.isHidden)
         test("connected-device-controls",controlButtons.allSatisfy{$0.isEnabled})
+        test("connected-camera-enabled",captureButton.isEnabled)
+        captureBusy=true;setControls(true);test("busy-camera-disabled",!captureButton.isEnabled)
+        captureBusy=false;setControls(true)
         setStatus("Reconnecting…",ready:false);setControls(false)
         test("recovering-keeps-previous-image",emptyState.isHidden)
         test("recovering-disables-device-controls",controlButtons.allSatisfy{!$0.isEnabled})
+        test("recovering-cancels-capture",!captureButton.isEnabled && !captureBusy && captureTask==nil)
         let sizes=[NSSize(width:344,height:440),NSSize(width:420,height:740),NSSize(width:800,height:600)]
         for appearance in [NSAppearance.Name.aqua,.darkAqua] {
             root.appearance=NSAppearance(named:appearance)
@@ -550,11 +652,12 @@ private final class MirrorToolButton: MirrorFrameButton {
     #endif
     func windowDidEnterFullScreen(_ notification:Notification){(window.contentView as? MirrorWindowFrame)?.refreshFrame(fullScreen:true)}
     func windowDidExitFullScreen(_ notification:Notification){(window.contentView as? MirrorWindowFrame)?.refreshFrame(fullScreen:false);window.invalidateShadow()}
-    func windowDidResignKey(_ notification:Notification){phone.cancelInput()}
+    func windowDidBecomeKey(_ notification:Notification){(window.contentView as? MirrorWindowFrame)?.refreshFrame()}
+    func windowDidResignKey(_ notification:Notification){phone.cancelInput();(window.contentView as? MirrorWindowFrame)?.refreshFrame()}
     func windowWillClose(_ notification:Notification){NSApp.terminate(nil)}
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool {true}
     func applicationWillTerminate(_ notification:Notification) {
-        closing=true;restartWork?.cancel();bridgeGeneration+=1;phone.stopInputLocally();clipboard?.setConnected(false);pump?.reset();stream?.stop();api?.stop()
+        closing=true;captureEpoch+=1;captureTask?.cancel();restartWork?.cancel();bridgeGeneration+=1;phone.stopInputLocally();clipboard?.setConnected(false);pump?.reset();stream?.stop();api?.stop()
         if let p=bridge,p.isRunning {p.interrupt()};clearSetup();try? logHandle?.close()
     }
 }

@@ -27,6 +27,12 @@ Automated regression tests exercise application logic, mocked device I/O, and (o
 | Clipboard | iPhone → Mac copy/pull | Exact selected text |
 | Clipboard | Sync off | No automatic clipboard transfers |
 | Clipboard | Disconnect while writing clipboard | No stale clipboard paste |
+| UI | Hover/press camera, rotate, app grid and Update in light/dark mode | Feedback is visible; controls never overlap the rectangular preview |
+| UI | Enable Reduce Motion | No custom button animation |
+| Screenshot | Camera and Cmd+Shift+S | One valid original device PNG saved per accepted action, no Mac chrome |
+| Screenshot | Rapid repeated clicks and disconnect mid-capture | No concurrent requests or stale-session screenshot; camera re-enables on recovery |
+| Screenshot | Rotate phone, capture, open last image and copy | Original dimensions/orientation are preserved; Finder and clipboard actions work |
+| Screenshot | Unsupported DVT service or unwritable output folder | Explicit failure, no misleading success or stream restart |
 | Update | Same version / no release / network failure | Clear status; installed app unchanged |
 | Update | Tampered or incompatible test archive | Rejected; installed app unchanged |
 | Update | Valid newer release | Consent, verified install, relaunch and retained backup |

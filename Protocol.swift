@@ -79,3 +79,35 @@ func stableVersion(_ raw: String) -> [Int]? {
     }
     return numbers
 }
+
+// Local screenshot files preserve the bytes supplied by the device's DVT service.
+struct ScreenshotPNG {
+    static let maximumBytes = 32 * 1024 * 1024
+    static func dimensions(_ data:Data) -> (Int,Int)? {
+        guard data.count >= 33, data.count <= maximumBytes else{return nil}
+        let b=Array(data.prefix(24))
+        guard Array(b.prefix(16)) == [137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82] else{return nil}
+        func number(_ i:Int)->Int {Int(b[i])<<24 | Int(b[i+1])<<16 | Int(b[i+2])<<8 | Int(b[i+3])}
+        let w=number(16),h=number(20)
+        guard w>0,h>0,w<=16384,h<=16384,w*h<=64_000_000 else{return nil}
+        return (w,h)
+    }
+    static func save(_ data:Data,in folder:URL,now:Date=Date()) throws -> URL {
+        guard dimensions(data) != nil else{throw CocoaError(.fileReadCorruptFile)}
+        try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        let formatter=DateFormatter();formatter.locale=Locale(identifier:"en_US_POSIX");formatter.dateFormat="yyyy-MM-dd_HH-mm-ss"
+        let filename="iPhone_"+formatter.string(from:now)+"_"+UUID().uuidString+".png"
+        let url=folder.appendingPathComponent(filename,isDirectory:false)
+        // Write privately, then publish a complete file. moveItem refuses to replace
+        // an existing destination. A failed disk write leaves no partial PNG.
+        let stage=folder.appendingPathComponent(".capture-"+UUID().uuidString,isDirectory:true)
+        let fm=FileManager.default
+        try fm.createDirectory(at:stage,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+        defer {try? fm.removeItem(at:stage)}
+        let temporary=stage.appendingPathComponent("image.png")
+        try data.write(to:temporary,options:.atomic)
+        try fm.setAttributes([.posixPermissions:0o600],ofItemAtPath:temporary.path)
+        try fm.moveItem(at:temporary,to:url)
+        return url
+    }
+}

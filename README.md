@@ -16,13 +16,16 @@ The packaged app includes its Python runtime and USB bridge. It does not require
 
 ## Controls
 
-The main window has a rounded outer window frame with the native macOS title bar and traffic lights. The iPhone preview remains rectangular, with no additional rounded clipping, border, scaling or change to touch mapping. Interior controls and the Apps & Device sheet retain the v1.3.0 appearance. Light/dark appearance, the USB status chip, Update, More (···) controls, the connection screen and the saved window layout remain available. Full-screen mode uses a square outer backing.
+The main window has a rounded outer window frame with the native macOS title bar and traffic lights. The iPhone preview remains rectangular, with no additional rounded clipping, border, scaling or change to touch mapping. The compact toolbar groups hardware and utility controls, with hover and press feedback, accent-aware actions and short animations that respect Reduced Motion. Light/dark appearance, the USB status chip, Update, More (···), the connection screen and the saved window layout remain available. Full-screen mode uses a square outer backing.
 
 | Action | Input |
 | --- | --- |
 | Tap / drag / scroll | Mouse or trackpad in the phone view |
 | Home, Lock, Volume ±, Mute, Siri | Bottom control dock |
-| Rotate or swipe | More (···) menu |
+| Rotate right | Rotate button in dock |
+| Rotate left / swipe | More (···) menu |
+| Capture iPhone screenshot | Camera button or ⌘⇧S |
+| Copy / reveal last screenshot; open folder | View or More (···) |
 | Copy / paste text | ⌘C / ⌘V in the phone view |
 | Push / Pull / Type Unicode | Clipboard menu |
 | Keep above other windows | Pin or More (···) |
@@ -30,9 +33,13 @@ The main window has a rounded outer window frame with the native macOS title bar
 | Fit window | View → Fit Window to iPhone |
 | Stream metrics | View → Stream Diagnostics |
 | Update | Header button or application menu |
-| Apps & device management | Device → Apps & Device… (⌘⇧A), or More (···) |
+| Apps & device management | Apps grid button, Device → Apps & Device… (⌘⇧A), or More (···) |
 
 Clipboard sync is opt-in and currently text only. Device-side paste may require confirmation or a focused text field. Video and controls remain local; no cloud relay or VNC server is used. Audio playback on the Mac is not implemented.
+
+## Quick screenshots
+
+Click the camera button or press **⌘⇧S** while a compatible iPhone is connected. The app requests a PNG from the active device's DVT screenshot service, not a capture of the Mac window. The original PNG is saved to `~/Pictures/iPhoneMirror` with a date and unique suffix. The View and More menus can copy the last screenshot explicitly, reveal it in Finder, or open the screenshot folder. No image is copied to the clipboard automatically, and nothing is uploaded. Capture requires a compatible DVT service; if it is unavailable or the phone disconnects, the app reports failure rather than saving an outdated preview. Protected content may be excluded by iOS. The PNG may differ in orientation or resolution from the streamed preview.
 
 ## Install IPA and manage apps
 

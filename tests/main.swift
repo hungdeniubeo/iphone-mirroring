@@ -131,5 +131,34 @@ test("update/numeric-version-order") {
     try expect(!stableVersion("1.2.0")!.lexicographicallyPrecedes(stableVersion("v1.2.0")!),"same version considered newer")
     try expect(!stableVersion("2.0.0")!.lexicographicallyPrecedes(stableVersion("v1.99.99")!),"downgrade permitted")
 }
+// Screenshot transport validation and non-overwriting local file saves.
+func screenshotHeader(_ w:UInt32,_ h:UInt32)->Data {
+    var b:[UInt8]=[137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82]
+    for n in [w,h] { b += [UInt8((n>>24)&255),UInt8((n>>16)&255),UInt8((n>>8)&255),UInt8(n&255)] }
+    b += [UInt8](repeating:0,count:9);return Data(b)
+}
+test("screenshot/valid-dimensions") {
+    let dims=ScreenshotPNG.dimensions(screenshotHeader(1170,2532));try expect(dims?.0==1170 && dims?.1==2532,"wrong dimensions")
+}
+for (w,h) : (UInt32,UInt32) in [(0,1),(1,0),(16385,1),(1,16385),(10000,10000),(UInt32.max,1)] {
+    test("screenshot/reject-\(w)x\(h)") {try expect(ScreenshotPNG.dimensions(screenshotHeader(w,h))==nil,"invalid dimensions")}
+}
+test("screenshot/reject-truncated") {try expect(ScreenshotPNG.dimensions(screenshotHeader(1,1).prefix(32))==nil,"truncated accepted")}
+test("screenshot/reject-header") {var data=screenshotHeader(1,1);data[0]=0;try expect(ScreenshotPNG.dimensions(data)==nil,"bad signature")}
+test("screenshot/unique-byte-exact-saves") {
+    let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+    defer {try? FileManager.default.removeItem(at:dir)}
+    let data=screenshotHeader(1,1),now=Date(timeIntervalSince1970:0)
+    let a=try ScreenshotPNG.save(data,in:dir,now:now),b=try ScreenshotPNG.save(data,in:dir,now:now)
+    try expect(a != b && a.pathExtension=="png" && b.pathExtension=="png","filename collision")
+    let savedA=try Data(contentsOf:a),savedB=try Data(contentsOf:b)
+    try expect(savedA==data && savedB==data,"changed screenshot bytes")
+}
+test("screenshot/no-file-for-invalid-data") {
+    let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+    defer {try? FileManager.default.removeItem(at:dir)}
+    do {_ = try ScreenshotPNG.save(Data(),in:dir);throw TestFailure(description:"accepted invalid PNG")} catch is CocoaError {}
+    try expect(!FileManager.default.fileExists(atPath:dir.path),"invalid file created")
+}
 print("Swift protocol: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }

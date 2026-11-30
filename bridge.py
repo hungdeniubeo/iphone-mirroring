@@ -232,6 +232,49 @@ async def media_next(queue, reader, writer):
     return None
 
 
+
+# Capture on demand through the same paired RSD session, not the Mac preview.
+# No screenshot pixels are logged, cached in the bridge, or sent off-machine.
+MAX_SCREENSHOT = 32 * 1024 * 1024
+
+
+def valid_screenshot(data):
+    if not isinstance(data, bytes) or not 33 <= len(data) <= MAX_SCREENSHOT:
+        return False
+    if data[:16] != b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR':
+        return False
+    w, h = (int.from_bytes(data[i:i+4], 'big') for i in (16, 20))
+    return 0 < w <= 16384 and 0 < h <= 16384 and w*h <= 64_000_000
+
+
+async def capture_device_png(rsd):
+    from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
+    from pymobiledevice3.services.dvt.instruments.screenshot import Screenshot
+    async with DvtProvider(rsd) as provider, Screenshot(provider) as screenshot:
+        return await screenshot.get_screenshot()
+
+
+async def capture_screenshot(server, timeout=15):
+    def live():
+        return server._active_service is not None and not server._device_disconnected.is_set()
+    if not live():
+        return 503, b'device not ready'
+    if server._native_capture_lock.locked():
+        return 409, b'capture already running'
+    session = server._active_session_id
+    async with server._native_capture_lock:
+        try:
+            data = await asyncio.wait_for(capture_device_png(server._rsd), timeout=timeout)
+            if not live() or server._active_session_id != session:
+                return 503, b'device session changed'
+            if not valid_screenshot(data):
+                return 503, b'invalid screenshot'
+            return 200, data
+        except Exception as exc:
+            LOG.warning('Screenshot failed (%s)', type(exc).__name__)
+            return 503, b'screenshot unavailable on this device'
+
+
 def install_patch(module, token, port, parent=0):
     cls = module.ScreenStreamServer
     orig_init, orig_serve, orig_refuse = cls.__init__, cls.serve, cls._refuse_request
@@ -258,7 +301,26 @@ def install_patch(module, token, port, parent=0):
             writer.close()
             return
 '''
-    source = replace_once(source, anchor, insert + anchor)
+    # POST only, authenticated by the existing loopback token and Origin check.
+    capture_route = r'''        if path == "/native-screenshot":
+            if method != "POST" or headers.get("content-length", "0") != "0" or "transfer-encoding" in headers:
+                _respond(writer, b"400 Bad Request")
+                await writer.drain()
+                writer.close()
+                return
+            code, result = await _native_capture(self)
+            status = {200: b"200 OK", 409: b"409 Conflict", 503: b"503 Device Not Ready"}[code]
+            content_type = b"image/png" if code == 200 else b"text/plain"
+            writer.write(b"HTTP/1.1 " + status + b"\r\nContent-Type: " + content_type + b"\r\nCache-Control: no-store\r\nContent-Length: " + str(len(result)).encode() + b"\r\nConnection: close\r\n\r\n" + result)
+            try:
+                await asyncio.wait_for(writer.drain(), timeout=5)
+            except (asyncio.TimeoutError, ConnectionError):
+                pass
+            finally:
+                writer.close()
+            return
+'''
+    source = replace_once(source, anchor, capture_route + insert + anchor)
     # Delete the now-unreachable old HID branch entirely (including old raw
     # body debug logging). Keep all other upstream endpoints unchanged.
     start = source.index(anchor, source.index('return\n', source.index('403 Native Control Only')))
@@ -286,6 +348,7 @@ def install_patch(module, token, port, parent=0):
     source = replace_once(source, old, new)
     namespace = {}
     module._native_dispatch_job = dispatch_job
+    module._native_capture = capture_screenshot
     module._native_media_next = media_next
     module._native_media_queue = NativeMediaQueue
     exec(compile(source, '<native-http>', 'exec'), vars(module), namespace)
@@ -294,6 +357,7 @@ def install_patch(module, token, port, parent=0):
         orig_init(self,*args,**kwargs)
         self._native_lock = asyncio.Lock()
         self._native_clip_lock = asyncio.Lock()
+        self._native_capture_lock = asyncio.Lock()
         self._native_touch = None
         self._native_hid_ms = 0.0
 
@@ -444,7 +508,9 @@ def main():
         from pymobiledevice3.__main__ import main as pmd_main
         from pymobiledevice3.usbmux import list_devices
         from pymobiledevice3.services.mobile_image_mounter import auto_mount
-        if not all(callable(x) for x in (pmd_main, list_devices, auto_mount)):
+        from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
+        from pymobiledevice3.services.dvt.instruments.screenshot import Screenshot
+        if not all(callable(x) for x in (pmd_main, list_devices, auto_mount, DvtProvider, Screenshot.get_screenshot)):
             raise SystemExit('Missing USB/CLI entrypoints')
         print('Native bridge source and CLI compatibility PASS'); return 0
     for k in tuple(os.environ):

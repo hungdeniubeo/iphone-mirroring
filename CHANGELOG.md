@@ -1,3 +1,11 @@
+# 1.4.0
+
+- Refined the exterior outline and grouped toolbar controls with appearance-aware accent color, hover/press feedback and a short Reduced Motion-aware animation. Retains native window controls and rectangular video.
+- Added direct Screenshot, Rotate Right and Apps & Device actions. Screenshot requests use the active DVT session over authenticated loopback and save original validated PNG bytes in `~/Pictures/iPhoneMirror`; View and More provide copy/reveal/open-folder actions.
+- Added capture busy/disconnect handling, size and PNG header bounds, unique local filenames, HTTP authentication and concurrency tests, and native layout smoke checks. No change to the HEVC decoding or USB input paths.
+
+**Scope:** screenshot support depends on the iOS device and requires hardware testing. IPA signing/renewal are not included.
+
 # 1.3.2
 
 - Corrected the rounding scope: a 20-point continuous-radius outer window backing with native macOS traffic lights and a transparent title bar; square backing in full screen.
