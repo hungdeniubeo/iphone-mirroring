@@ -10,12 +10,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import importlib.metadata
 import json
 import os
 import plistlib
 import re
 import sys
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -25,6 +27,8 @@ MAX_IPA = 2 * 1024**3
 MAX_EXPANDED = 8 * 1024**3
 MAX_ENTRIES = 100_000
 MAX_PLIST = 2 * 1024**2
+TRANSFER_CHUNK = 1024**2
+STAGING_DIRECTORY = "/PublicStaging/pymobiledevice3"
 BUNDLE_ID = re.compile(r'[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\Z')
 
 
@@ -136,6 +140,79 @@ async def device_info(lockdown, serial):
                 free=free if type(free) is int and free >= 0 else None)
 
 
+async def verified_install(lockdown, path, candidate, developer, serial, list_devices, progress):
+    """Stage the original IPA via AFC, read it back, then request installation.
+
+    A successful hash comparison proves the staged archive matches the bytes
+    sent, not that Apple's signature or provisioning policy accepts it.
+    Never repack, alter, sign, or retry an IPA automatically.
+    """
+    from pymobiledevice3.services.afc import AfcService
+    from pymobiledevice3.services.installation_proxy import InstallationProxyService
+
+    expected = candidate['size']
+    remote = f'{STAGING_DIRECTORY}/{uuid.uuid4()}.ipa'
+    async with AfcService(lockdown) as afc:
+        await afc.makedirs(STAGING_DIRECTORY)
+        try:
+            local_hash = hashlib.sha256()
+            with Path(path).open('rb') as source:
+                start = os.fstat(source.fileno())
+                if start.st_size != expected:
+                    raise DeviceError('IPA changed since inspection. Choose the file again.')
+                handle = await afc.fopen(remote, 'w')
+                sent = 0
+                try:
+                    emit('progress', text='Uploading original IPA over USB…', percent=0)
+                    while sent < expected:
+                        chunk = source.read(min(TRANSFER_CHUNK, expected - sent))
+                        if not chunk:
+                            raise DeviceError('The local IPA ended early. Choose the file again.')
+                        await afc.fwrite(handle, chunk)
+                        local_hash.update(chunk)
+                        sent += len(chunk)
+                        emit('progress', text='Uploading original IPA over USB…', percent=50 * sent / expected)
+                    end = os.fstat(source.fileno())
+                    if (source.read(1) or end.st_size != start.st_size or end.st_mtime_ns != start.st_mtime_ns
+                            or end.st_ctime_ns != start.st_ctime_ns):
+                        raise DeviceError('IPA changed during upload. Choose the file again.')
+                finally:
+                    await afc.fclose(handle)
+            info = await afc.stat(remote)
+            if info.get('st_ifmt') != 'S_IFREG' or info.get('st_size') != expected:
+                raise DeviceError('USB transfer verification failed: staged IPA size differs. No install was requested.')
+            remote_hash = hashlib.sha256()
+            read = 0
+            handle = await afc.fopen(remote, 'r')
+            try:
+                emit('progress', text='Verifying transferred IPA (SHA-256)…', percent=50)
+                while read < expected:
+                    count = min(TRANSFER_CHUNK, expected - read)
+                    chunk = await afc.fread(handle, count)
+                    if len(chunk) != count:
+                        raise DeviceError('USB transfer verification failed: staged IPA read was incomplete. No install was requested.')
+                    remote_hash.update(chunk)
+                    read += len(chunk)
+                    emit('progress', text='Verifying transferred IPA (SHA-256)…', percent=50 + 40 * read / expected)
+            finally:
+                await afc.fclose(handle)
+            if remote_hash.digest() != local_hash.digest() or (await afc.stat(remote)).get('st_size') != expected:
+                raise DeviceError('USB transfer verification failed: staged IPA differs from the original. No install was requested.')
+            choose_usb(await asyncio.wait_for(list_devices(), 5), serial)
+            emit('progress', text='USB verified · iOS checking signature and installing…', percent=90)
+            options = {'PackageType': 'Developer'} if developer else {}
+            try:
+                async with InstallationProxyService(lockdown=lockdown) as proxy:
+                    await proxy.send_package('Install', options, progress, remote)
+            except Exception as exc:
+                raise DeviceError('USB transfer verified: staged IPA matches the original (SHA-256).\n\n'
+                                  + describe_error(exc, 'install')) from exc
+        finally:
+            # Keep the original verification/installation error even if cleanup fails.
+            with contextlib.suppress(Exception):
+                await afc.rm_single(remote, force=True)
+
+
 async def run_action(args):
     if args.action == 'inspect':
         emit('ipa', ipa=inspect_ipa(args.path))
@@ -168,15 +245,17 @@ async def run_action(args):
             if isinstance(percent, (int, float)) and 0 <= percent <= 100:
                 emit('progress', text='Installing on iPhone…' if args.action == 'install' else 'Removing app…', percent=float(percent))
         if args.action == 'install':
-            emit('progress', text='Transferring IPA over USB…')
-            # A large archive is streamed in chunks, not loaded wholly into RAM. No
-            # automatic retry after any transfer: the device may already have installed it.
-            if args.streaming or candidate['size'] > 512 * 1024**2:
+            if args.streaming:
+                # Explicit advanced CLI mode only: streaming is not byte-for-byte
+                # verification of the original archive. Never fall back automatically.
+                emit('progress', text='Streaming IPA over USB (no archive readback)…')
                 async with StreamingZipConduitService(lockdown) as service:
                     await service.install(Path(args.path), developer=args.developer, handler=progress)
             else:
-                async with InstallationProxyService(lockdown=lockdown) as proxy:
-                    await proxy.install_from_local(Path(args.path), developer=args.developer, handler=progress)
+                def verified_progress(percent):
+                    if isinstance(percent, (int, float)) and 0 <= percent <= 100:
+                        emit('progress', text='USB verified · iOS installing…', percent=90 + float(percent) / 10)
+                await verified_install(lockdown, args.path, candidate, args.developer, serial, list_devices, verified_progress)
         elif args.action == 'uninstall':
             async with InstallationProxyService(lockdown=lockdown) as proxy:
                 user_apps = await proxy.get_apps(application_type='User')
@@ -215,14 +294,14 @@ def describe_error(exc, action):
     """
     kind = type(exc).__name__
     if isinstance(exc, DeviceError):
-        return str(exc)[:1600]
+        return str(exc)[:2000]
     # Exception messages are shown locally only; never include the environment,
     # traceback, pairing records or raw exception attributes.
     raw = ' '.join(str(exc).split())[:1200]
     detail = f'{kind}: {raw}' if raw else kind
     lower = raw.casefold()
     if kind in ('AppInstallError', 'StreamingZipConduitError', 'InstallCoordinationError'):
-        if any(code in lower for code in ('applicationverificationfailed', '0xe8008015', '0xe8008018', 'provisioning profile', 'signature', 'code signing', 'entitlement')):
+        if any(code in lower for code in ('applicationverificationfailed', '0xe8008001', '0xe8008015', '0xe8008018', 'provisioning profile', 'signature', 'code signing', 'entitlement')):
             hint = ('iOS could not verify the existing signature, provisioning profile or entitlements. '
                     'Use an IPA legitimately signed for this iPhone. App Manager cannot sign or renew it.')
         elif any(code in lower for code in ('nospace', 'notenoughspace', 'not enough space', 'disk space', 'out of space')):
@@ -268,9 +347,12 @@ def main(argv=None):
             from pymobiledevice3.lockdown import create_using_usbmux
             from pymobiledevice3.services.installation_proxy import InstallationProxyService
             from pymobiledevice3.services.streaming_zip_conduit import StreamingZipConduitService
+            from pymobiledevice3.services.afc import AfcService
             if not all(callable(x) for x in (create_using_usbmux, InstallationProxyService.get_apps,
-                                            InstallationProxyService.install_from_local, InstallationProxyService.uninstall,
-                                            StreamingZipConduitService.install)):
+                                            InstallationProxyService.send_package, InstallationProxyService.uninstall,
+                                            StreamingZipConduitService.install, AfcService.makedirs, AfcService.fopen,
+                                            AfcService.fwrite, AfcService.fread, AfcService.fclose,
+                                            AfcService.stat, AfcService.rm_single)):
                 raise DeviceError('Missing device-manager library entrypoints.')
         else:
             if args.action in ('inspect', 'install') and not args.path:

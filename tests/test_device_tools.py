@@ -210,13 +210,29 @@ class DeviceActions(unittest.IsolatedAsyncioTestCase):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
         self.path=write_ipa(pathlib.Path(self.temp.name)/'test.ipa')
         self.lock=FakeLockdown()
-        self.proxy=types.SimpleNamespace(get_apps=AsyncMock(return_value={'com.example.demo':{'CFBundleName':'Demo'}}), install_from_local=AsyncMock(), uninstall=AsyncMock())
+        self.proxy=types.SimpleNamespace(get_apps=AsyncMock(return_value={'com.example.demo':{'CFBundleName':'Demo'}}), send_package=AsyncMock(), uninstall=AsyncMock())
         self.streaming=types.SimpleNamespace(install=AsyncMock())
+        self.staged=bytearray();self.read_offset=0
+        async def fopen(path,mode='r'):
+            if mode=='w': self.staged.clear()
+            self.read_offset=0
+            return 1 if mode=='w' else 2
+        async def fwrite(handle,chunk):
+            self.assertEqual(handle,1);self.staged.extend(chunk)
+        async def fread(handle,count):
+            self.assertEqual(handle,2)
+            chunk=bytes(self.staged[self.read_offset:self.read_offset+count]);self.read_offset+=len(chunk)
+            return chunk
+        async def stat(path): return {'st_ifmt':'S_IFREG','st_size':len(self.staged)}
+        self.afc=types.SimpleNamespace(makedirs=AsyncMock(),fopen=AsyncMock(side_effect=fopen),fwrite=AsyncMock(side_effect=fwrite),
+                                       fread=AsyncMock(side_effect=fread),fclose=AsyncMock(),stat=AsyncMock(side_effect=stat),rm_single=AsyncMock())
         self.list_devices=AsyncMock(return_value=[usb('A')]);self.create=AsyncMock(return_value=self.lock)
         @contextlib.asynccontextmanager
         async def proxy(**_): yield self.proxy
         @contextlib.asynccontextmanager
         async def stream(*_): yield self.streaming
+        @contextlib.asynccontextmanager
+        async def afc(*_): yield self.afc
         modules={
             'pymobiledevice3':types.ModuleType('pymobiledevice3'),
             'pymobiledevice3.usbmux':types.SimpleNamespace(list_devices=self.list_devices),
@@ -224,6 +240,7 @@ class DeviceActions(unittest.IsolatedAsyncioTestCase):
             'pymobiledevice3.services':types.ModuleType('pymobiledevice3.services'),
             'pymobiledevice3.services.installation_proxy':types.SimpleNamespace(InstallationProxyService=proxy),
             'pymobiledevice3.services.streaming_zip_conduit':types.SimpleNamespace(StreamingZipConduitService=stream),
+            'pymobiledevice3.services.afc':types.SimpleNamespace(AfcService=afc),
         }
         m=patch.dict(sys.modules,modules);m.start();self.addCleanup(m.stop)
         self.events=[]
@@ -246,14 +263,102 @@ class DeviceActions(unittest.IsolatedAsyncioTestCase):
 
     async def test_install_correct_device(self):
         await dt.run_action(self.args('install'))
-        self.proxy.install_from_local.assert_awaited_once()
-        self.assertEqual(self.proxy.install_from_local.await_args.args[0],self.path)
-        self.assertTrue(self.proxy.install_from_local.await_args.kwargs['developer'])
-        self.assertEqual(self.list_devices.await_count,2)
+        self.proxy.send_package.assert_awaited_once()
+        cmd,options,callback,remote=self.proxy.send_package.await_args.args
+        self.assertEqual((cmd,options),('Install',{'PackageType':'Developer'}))
+        self.assertTrue(remote.startswith(dt.STAGING_DIRECTORY+'/'));self.assertTrue(remote.endswith('.ipa'))
+        self.assertEqual(bytes(self.staged),self.path.read_bytes())
+        self.assertEqual(self.read_offset,self.path.stat().st_size)
+        self.assertEqual(self.list_devices.await_count,3)
+        self.afc.rm_single.assert_awaited_once_with(remote,force=True)
+        self.assertEqual(self.afc.fclose.await_count,2)
+        self.assertIn('USB verified',self.events[-1][1]['text'])
+        self.streaming.install.assert_not_awaited()
+
+    async def test_verified_customer_package(self):
+        await dt.run_action(self.args('install',developer=False))
+        self.assertEqual(self.proxy.send_package.await_args.args[1],{})
+
+    async def test_verified_chunks_and_progress(self):
+        with patch.object(dt,'TRANSFER_CHUNK',101):
+            await dt.run_action(self.args('install'))
+        writes=self.afc.fwrite.await_args_list
+        self.assertGreater(len(writes),1)
+        self.assertTrue(all(len(call.args[1])<=101 for call in writes))
+        self.assertEqual(b''.join(call.args[1] for call in writes),self.path.read_bytes())
+        values=[event[1]['percent'] for event in self.events if 'percent' in event[1]]
+        self.assertEqual(values,sorted(values));self.assertEqual(values[-1],90)
+        self.assertEqual(len(writes),self.afc.fread.await_count)
+
+    async def test_same_size_corruption_stops_before_install(self):
+        original=self.afc.fread.side_effect
+        async def corrupt(handle,count):
+            chunk=await original(handle,count)
+            return bytes([chunk[0]^1])+chunk[1:]
+        self.afc.fread.side_effect=corrupt
+        with self.assertRaisesRegex(dt.DeviceError,'staged IPA differs'):
+            await dt.run_action(self.args('install'))
+        self.proxy.send_package.assert_not_awaited();self.streaming.install.assert_not_awaited()
+        self.afc.rm_single.assert_awaited_once()
+
+    async def test_truncated_staged_file(self):
+        self.afc.stat.side_effect=None
+        self.afc.stat.return_value={'st_ifmt':'S_IFREG','st_size':1}
+        with self.assertRaisesRegex(dt.DeviceError,'size differs'):
+            await dt.run_action(self.args('install'))
+        self.proxy.send_package.assert_not_awaited();self.afc.fread.assert_not_awaited()
+        self.afc.rm_single.assert_awaited_once()
+
+    async def test_short_read_stops_install(self):
+        self.afc.fread.side_effect=None;self.afc.fread.return_value=b''
+        with self.assertRaisesRegex(dt.DeviceError,'read was incomplete'):
+            await dt.run_action(self.args('install'))
+        self.proxy.send_package.assert_not_awaited();self.afc.rm_single.assert_awaited_once()
+        self.assertEqual(self.afc.fclose.await_count,2)
+
+    async def test_failed_write_cleans_staged_file(self):
+        self.afc.fwrite.side_effect=OSError('USB write failed')
+        with self.assertRaisesRegex(OSError,'USB write failed'):
+            await dt.run_action(self.args('install'))
+        self.afc.fclose.assert_awaited_once_with(1);self.afc.rm_single.assert_awaited_once()
+        self.proxy.send_package.assert_not_awaited();self.streaming.install.assert_not_awaited()
+
+    async def test_device_swapped_after_upload(self):
+        self.list_devices.side_effect=[[usb('A')],[usb('A')],[usb('B')]]
+        with self.assertRaisesRegex(dt.DeviceError,'connected iPhone changed'):
+            await dt.run_action(self.args('install'))
+        self.proxy.send_package.assert_not_awaited();self.afc.rm_single.assert_awaited_once()
+
+    async def test_signature_error_preserves_verified_transfer(self):
+        self.proxy.send_package.side_effect=type('AppInstallError',(Exception,),{})('ApplicationVerificationFailed: 0xe8008001')
+        self.afc.rm_single.side_effect=OSError('cleanup failed')
+        with self.assertRaises(dt.DeviceError) as result:
+            await dt.run_action(self.args('install'))
+        message=str(result.exception)
+        self.assertIn('USB transfer verified',message);self.assertIn('0xe8008001',message);self.assertIn('cannot sign',message)
+        self.proxy.send_package.assert_awaited_once();self.streaming.install.assert_not_awaited()
+        self.afc.rm_single.assert_awaited_once()
+
+    async def test_remote_size_changed_during_readback(self):
+        size=self.path.stat().st_size
+        self.afc.stat.side_effect=[{'st_ifmt':'S_IFREG','st_size':size},{'st_ifmt':'S_IFREG','st_size':size+1}]
+        with self.assertRaisesRegex(dt.DeviceError,'staged IPA differs'):
+            await dt.run_action(self.args('install'))
+        self.proxy.send_package.assert_not_awaited()
+
+    async def test_local_file_changed_during_upload(self):
+        original=self.afc.fwrite.side_effect
+        async def modify(handle,chunk):
+            await original(handle,chunk)
+            with self.path.open('ab') as out: out.write(b'x')
+        self.afc.fwrite.side_effect=modify
+        with self.assertRaisesRegex(dt.DeviceError,'changed during upload'):
+            await dt.run_action(self.args('install'))
+        self.proxy.send_package.assert_not_awaited();self.afc.rm_single.assert_awaited_once()
 
     async def test_streaming(self):
         await dt.run_action(self.args('install',streaming=True))
-        self.streaming.install.assert_awaited_once();self.proxy.install_from_local.assert_not_awaited()
+        self.streaming.install.assert_awaited_once();self.proxy.send_package.assert_not_awaited();self.afc.fopen.assert_not_awaited()
 
     async def test_uninstall_selected_user_app(self):
         await dt.run_action(self.args('uninstall'))
@@ -265,7 +370,7 @@ class DeviceActions(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_expected_identity(self):
         with self.assertRaises(dt.DeviceError): await dt.run_action(self.args('install',device=None))
-        self.proxy.install_from_local.assert_not_awaited()
+        self.proxy.send_package.assert_not_awaited()
 
     async def test_phone_swapped_before_operation(self):
         self.list_devices.return_value=[usb('B')]
@@ -275,7 +380,7 @@ class DeviceActions(unittest.IsolatedAsyncioTestCase):
     async def test_phone_swapped_after_lockdown(self):
         self.list_devices.side_effect=[[usb('A')],[usb('B')]]
         with self.assertRaises(dt.DeviceError): await dt.run_action(self.args('install'))
-        self.proxy.install_from_local.assert_not_awaited()
+        self.proxy.send_package.assert_not_awaited()
 
     async def test_wrong_paired_endpoint(self):
         self.lock.udid='B'
@@ -287,9 +392,9 @@ class DeviceActions(unittest.IsolatedAsyncioTestCase):
         self.create.assert_not_awaited()
 
     async def test_no_retry_install_failure(self):
-        self.proxy.install_from_local.side_effect=RuntimeError('connection lost')
-        with self.assertRaises(RuntimeError): await dt.run_action(self.args('install'))
-        self.proxy.install_from_local.assert_awaited_once();self.streaming.install.assert_not_awaited()
+        self.proxy.send_package.side_effect=RuntimeError('connection lost')
+        with self.assertRaisesRegex(dt.DeviceError,'USB transfer verified'): await dt.run_action(self.args('install'))
+        self.proxy.send_package.assert_awaited_once();self.streaming.install.assert_not_awaited()
 
     async def test_optional_device_fields(self):
         self.lock.get_value=AsyncMock(side_effect=RuntimeError('not available'))

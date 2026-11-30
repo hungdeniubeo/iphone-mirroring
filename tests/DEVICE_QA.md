@@ -70,3 +70,11 @@ A release is not considered hardware-validated until these results are recorded.
 - [ ] Test refresh, empty result, disconnect, failed install, and progress states. All destructive actions remain disabled while a helper is busy.
 
 | IPA | Rejected signed or incompatible IPA | Error alert and copyable original iOS code; no automatic retry; refresh required after failed install |
+
+## v1.4.3 — Verified IPA transfer
+
+- [ ] Install a legitimately signed IPA and observe upload, SHA-256 verification, then iOS installation. Confirm the app launches.
+- [ ] Repeat with a large signed IPA; observe bounded memory and measure extra USB readback time.
+- [ ] Disconnect during upload or readback: no install request, no automatic retry. Refresh before proceeding.
+- [ ] Try a rejected signature: after successful byte verification, error details retain the actual iOS rejection (including 0xe8008001 if reported).
+- [ ] Verify missing-profile/CodeResources warning, cancellation and correct device identity.

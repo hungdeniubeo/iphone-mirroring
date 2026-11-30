@@ -1,3 +1,11 @@
+# 1.4.3
+
+- Verify the original IPA staged over USB using a bounded AFC upload and SHA-256 readback before requesting installation. Check byte count, source changes and USB identity again; abort on mismatch and clean up the staged package where possible.
+- Distinguish verified-transfer installation errors from USB staging failures; preserve iOS error codes including `0xe8008001`. Warn about absent profile or CodeResources before installing.
+- Use verified AFC for all App Manager IPA sizes; retain explicit streaming CLI mode without automatic fallback. No change to mirroring, dock, screenshots or IPA signing requirements.
+
+**Scope:** verified transport, not an IPA signing or signature repair tool. Readback adds USB traffic; macOS and real-device validation remain required.
+
 # 1.4.2
 
 - Redesigned Apps & Device as a two-column native sheet: device overview and IPA install on the left, a taller installed-app list on the right.

@@ -257,7 +257,12 @@ private struct ManagerEvent: Decodable {
     @objc private func install(_ sender:Any?){
         guard !busy,let target=device,let package=ipa,let url=ipaURL else{return}
         let alert=NSAlert();alert.messageText="Install \(package.name)?"
-        alert.informativeText="Install \(package.bundleID) on \(target.name) (\(target.model), iOS \(target.ios)). The IPA must already have a valid iOS signature and provisioning for this device. Existing app data may be affected if replacing an app."
+        alert.informativeText="Install \(package.bundleID) on \(target.name) (\(target.model), iOS \(target.ios)). The original IPA will be uploaded and checked by SHA-256 before iOS receives the install request. It must already have a valid iOS signature and provisioning for this device. Existing app data may be affected if replacing an app."
+        if !package.profile || !package.resources {
+            alert.alertStyle = .warning
+            if !package.profile { alert.informativeText += "\n\nNo embedded provisioning profile was found. Developer Mode does not supply a profile or sign the IPA." }
+            if !package.resources { alert.informativeText += "\n\nCodeResources was not found. The existing signature may be missing or invalid." }
+        }
         alert.addButton(withTitle:"Install");alert.addButton(withTitle:"Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else{return}
         var arguments=["--path",url.path,"--device",target.id,"--bundle",package.bundleID]
