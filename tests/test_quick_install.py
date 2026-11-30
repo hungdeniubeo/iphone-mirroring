@@ -1,0 +1,185 @@
+"""Quick Install contracts; no real account/device access except an unsigned CI build."""
+import argparse
+import asyncio
+import base64
+import hashlib
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, patch
+from xml.etree import ElementTree
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import device_tools as dt
+from test_signing import profile, ipa, BUNDLE, TEAM, IDENTITY
+
+SERIAL = 'DEVICE-A'
+TARGET = dt.quick_bundle_id(BUNDLE, TEAM)
+TEAM_ROW = dict(id=TEAM, name='Apple Development: Test')
+IDENTITIES = f'  1) {IDENTITY} "Apple Development: Test"\n  1 valid identities found\n'
+
+
+def dev_profile(bundle=TARGET, days=7, **overrides):
+    p = profile(ExpirationDate=(datetime.now(timezone.utc)+timedelta(days=days)).replace(tzinfo=None), **overrides)
+    p['Entitlements']['application-identifier'] = TEAM + '.' + bundle
+    return p
+
+
+class QuickIdentity(unittest.TestCase):
+    def test_stable_generated_identifier(self):
+        self.assertEqual(dt.quick_bundle_id(BUNDLE, TEAM), TARGET)
+        self.assertEqual(dt.validate_bundle_id(TARGET), TARGET)
+        self.assertNotEqual(TARGET, BUNDLE)
+    def test_different_app_id(self):
+        self.assertNotEqual(dt.quick_bundle_id('com.example.other', TEAM), TARGET)
+    def test_different_team(self):
+        self.assertNotEqual(dt.quick_bundle_id(BUNDLE, 'TESTTEAM02'), TARGET)
+    def test_bundle_case_is_preserved_in_hash(self):
+        self.assertNotEqual(dt.quick_bundle_id(BUNDLE.upper(), TEAM), TARGET)
+    def test_invalid_team(self):
+        for bad in ('', None, 'x;echo hi', 'short', 'ABCDEFGHIJK'):
+            with self.subTest(bad=bad),self.assertRaises(dt.DeviceError): dt.quick_bundle_id(BUNDLE, bad)
+    def test_no_untrusted_bundle(self):
+        with self.assertRaises(dt.DeviceError): dt.quick_bundle_id('com.app;id', TEAM)
+    def test_cert_team_from_matching_public_cert(self):
+        # Use stdlib PEM decoding, mock only the X.509 subject parser. Portable
+        # CI has no installed USB package; packaged check imports cryptography.
+        der=b'fixture-public-cert';pem=b'-----BEGIN CERTIFICATE-----\n'+base64.b64encode(der)+b'\n-----END CERTIFICATE-----\n'
+        fp=hashlib.sha1(der).hexdigest().upper()
+        cert=types.SimpleNamespace(subject=types.SimpleNamespace(get_attributes_for_oid=lambda _: [types.SimpleNamespace(value=TEAM)]))
+        mock_x509=types.SimpleNamespace(load_der_x509_certificate=lambda _:cert)
+        with patch.dict(sys.modules,{'cryptography':types.SimpleNamespace(x509=mock_x509),'cryptography.x509':mock_x509,'cryptography.x509.oid':types.SimpleNamespace(NameOID=types.SimpleNamespace(ORGANIZATIONAL_UNIT_NAME='OU'))}):
+            self.assertEqual(dt.certificate_teams(f'1) {fp} "Apple Development: Test"',pem),[TEAM_ROW])
+            self.assertEqual(dt.certificate_teams(f'1) {fp} "Apple Distribution: Test"',pem),[])
+            self.assertEqual(dt.certificate_teams(IDENTITIES,pem),[])
+    def test_project_is_fixed_and_shared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);p=dt.make_provision_project(root)
+            self.assertIn('PBXNativeTarget',(p/'project.pbxproj').read_text())
+            scheme=ElementTree.parse(p/'xcshareddata/xcschemes/QuickProvision.xcscheme')
+            self.assertEqual(scheme.find('.//BuildableReference').get('BlueprintName'),'QuickProvision')
+            self.assertIn('UIApplicationMain',(root/'main.m').read_text())
+    def test_provision_command(self):
+        args=dt.provision_command(Path('/tmp/work'),Path('/tmp/work/QuickProvision.xcodeproj'),TARGET,TEAM,SERIAL)
+        self.assertIn('id='+SERIAL,args);self.assertIn('DEVELOPMENT_TEAM='+TEAM,args);self.assertIn('PRODUCT_BUNDLE_IDENTIFIER='+TARGET,args)
+        self.assertIn('-allowProvisioningUpdates',args);self.assertIn('-allowProvisioningDeviceRegistration',args)
+        self.assertEqual(args[-1],'build');self.assertNotIn('run',args);self.assertNotIn('install',args);self.assertNotIn('test',args)
+    def test_provision_injection_rejected(self):
+        with self.assertRaises(dt.DeviceError): dt.provision_command('/tmp','/tmp/p',TARGET,TEAM,'id=x;whoami')
+    def test_unsigned_ci_build_never_provisions(self):
+        args=dt.provision_command('/tmp','/tmp/p',TARGET)
+        self.assertIn('CODE_SIGNING_ALLOWED=NO',args);self.assertNotIn('-allowProvisioningUpdates',args)
+        self.assertIn('generic/platform=iOS',args)
+
+
+class QuickProfiles(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name)
+        self.profiles={}
+        async def apple(tool,*args,**kwargs):
+            if args[0]=='find-identity':return IDENTITIES.encode()
+            if args[0]=='cms':return plistlib.dumps(self.profiles[Path(args[-1]).name])
+            raise AssertionError((tool,args))
+        self.apple=AsyncMock(side_effect=apple)
+    def add(self,name,p):
+        path=self.root/(name+'.mobileprovision');path.write_bytes(b'fixture');self.profiles[path.name]=p;return path
+    async def find(self):
+        with patch.object(dt,'apple_tool',self.apple):return await dt.matching_cached_profile(TARGET,TEAM,SERIAL,[self.root])
+    async def test_select_exact_profile(self):
+        self.add('old-test-project',dev_profile('com.example.IPASigner'))
+        right=self.add('right',dev_profile())
+        self.assertEqual(await self.find(),right)
+    async def test_latest_matching_profile(self):
+        self.add('older',dev_profile(days=1));right=self.add('newer',dev_profile(days=2))
+        self.assertEqual(await self.find(),right)
+    async def test_expired_wrong_device_and_wrong_certificate(self):
+        self.add('expired',dev_profile(days=-1));self.add('wrong-device',dev_profile(ProvisionedDevices=['DEVICE-B']));self.add('wrong-cert',dev_profile(DeveloperCertificates=[b'wrong']))
+        self.assertIsNone(await self.find())
+    async def test_exact_preferred_to_wildcard(self):
+        self.add('wildcard',dev_profile('*',days=5));right=self.add('exact',dev_profile(days=2))
+        self.assertEqual(await self.find(),right)
+    async def test_cached_profile_avoids_xcode(self):
+        right=self.add('right',dev_profile())
+        with patch.object(dt,'signing_teams',AsyncMock(return_value=[TEAM_ROW])),patch.object(dt,'matching_cached_profile',AsyncMock(return_value=right)),patch.object(dt,'apple_tool',self.apple),patch.object(dt,'emit'):
+            self.assertEqual(await dt.get_quick_profile(self.root,TARGET,TEAM,SERIAL),right)
+        self.apple.assert_not_awaited()
+    async def test_unavailable_team_never_provisions(self):
+        with patch.object(dt,'signing_teams',AsyncMock(return_value=[])),patch.object(dt,'apple_tool',self.apple):
+            with self.assertRaisesRegex(dt.DeviceError,'valid Keychain identity'):await dt.get_quick_profile(self.root,TARGET,TEAM,SERIAL)
+        self.apple.assert_not_awaited()
+    async def test_new_profile_built_not_installed(self):
+        output=self.root/'DerivedData/Build/Products/Debug-iphoneos/QuickProvision.app/embedded.mobileprovision'
+        async def build(tool,*args,**kw):
+            self.assertEqual(tool,dt.XCODEBUILD);self.assertIn('-allowProvisioningUpdates',args);self.assertEqual(args[-1],'build')
+            output.parent.mkdir(parents=True);output.write_bytes(b'fixture');return b''
+        with patch.object(dt,'signing_teams',AsyncMock(return_value=[TEAM_ROW])),patch.object(dt,'matching_cached_profile',AsyncMock(return_value=None)),patch.object(dt,'apple_tool',side_effect=build),patch.object(dt,'emit'):
+            self.assertEqual(await dt.get_quick_profile(self.root,TARGET,TEAM,SERIAL),output)
+    async def test_no_profile_after_xcode_fails_closed(self):
+        with patch.object(dt,'signing_teams',AsyncMock(return_value=[TEAM_ROW])),patch.object(dt,'matching_cached_profile',AsyncMock(return_value=None)),patch.object(dt,'apple_tool',AsyncMock(return_value=b'')),patch.object(dt,'emit'):
+            with self.assertRaisesRegex(dt.DeviceError,'did not produce'):await dt.get_quick_profile(self.root,TARGET,TEAM,SERIAL)
+
+
+class QuickFlow(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name)
+        self.source=ipa(self.root/'original.ipa');self.before=self.source.read_bytes()
+        self.args=argparse.Namespace(path=str(self.source),bundle=BUNDLE,team=TEAM,approve_provisioning=True,allow_reduced=False)
+        self.devices=AsyncMock(return_value=[types.SimpleNamespace(serial=SERIAL,is_usb=True)])
+        class Lock:
+            udid=SERIAL
+            async def __aenter__(self): return self
+            async def __aexit__(self,*args): pass
+        self.connect=AsyncMock(return_value=Lock())
+        self.verify=AsyncMock();self.sign=AsyncMock(side_effect=self.fake_sign)
+        self.out=None
+        for name,value in [('sign_ipa',self.sign),('verified_install',self.verify),('emit',lambda *a,**kw:None)]:
+            context=patch.object(dt,name,value);context.start();self.addCleanup(context.stop)
+        context=patch.object(dt.sys,'platform','darwin');context.start();self.addCleanup(context.stop)
+    async def fake_sign(self,args,serial,**kwargs):
+        self.assertEqual(args.new_bundle,TARGET);self.assertEqual(kwargs['required_team'],TEAM);self.assertFalse(kwargs['report'])
+        self.assertFalse(args.allow_reduced);self.out=Path(args.output);self.out.write_bytes(b'signed fixture')
+        return dict(bundleID=TARGET,profile=True,resources=True,size=self.out.stat().st_size)
+    async def run_quick(self):await dt.quick_install(self.args,SERIAL,self.devices,self.connect,lambda _:None)
+    async def test_sign_then_verified_install(self):
+        await self.run_quick();self.sign.assert_awaited_once();self.verify.assert_awaited_once();self.connect.assert_awaited_once()
+        self.assertEqual(self.verify.await_args.args[1],self.out);self.assertTrue(self.verify.await_args.args[3]);self.assertEqual(self.verify.await_args.args[4],SERIAL)
+        self.assertFalse(self.out.exists());self.assertEqual(self.source.read_bytes(),self.before)
+    async def test_no_confirmation_no_sign(self):
+        self.args.approve_provisioning=False
+        with self.assertRaisesRegex(dt.DeviceError,'Confirm'):await self.run_quick()
+        self.sign.assert_not_awaited();self.verify.assert_not_awaited()
+    async def test_ipa_changed_no_sign(self):
+        self.args.bundle='com.other.app'
+        with self.assertRaisesRegex(dt.DeviceError,'changed'):await self.run_quick()
+        self.sign.assert_not_awaited();self.verify.assert_not_awaited()
+    async def test_sign_failure_no_install(self):
+        self.sign.side_effect=dt.DeviceError('encrypted')
+        with self.assertRaisesRegex(dt.DeviceError,'encrypted'):await self.run_quick()
+        self.verify.assert_not_awaited();self.connect.assert_not_awaited()
+    async def test_wrong_signed_bundle_no_install(self):
+        self.sign.side_effect=None;self.sign.return_value=dict(bundleID='com.other.app',profile=True,resources=True)
+        with self.assertRaisesRegex(dt.DeviceError,'expected IPA'):await self.run_quick()
+        self.verify.assert_not_awaited()
+    async def test_device_changed_before_install(self):
+        self.devices.return_value=[types.SimpleNamespace(serial='DEVICE-B',is_usb=True)]
+        with self.assertRaisesRegex(dt.DeviceError,'changed'):await self.run_quick()
+        self.verify.assert_not_awaited();self.connect.assert_not_awaited();self.assertFalse(self.out.exists())
+    async def test_no_automatic_retry_on_install_error(self):
+        self.verify.side_effect=dt.DeviceError('iOS rejected')
+        with self.assertRaisesRegex(dt.DeviceError,'iOS rejected'):await self.run_quick()
+        self.verify.assert_awaited_once();self.assertFalse(self.out.exists())
+
+
+@unittest.skipUnless(sys.platform=='darwin' and os.environ.get('MIRROR_XCODE_SMOKE')=='1','unsigned Xcode project build runs in macOS CI')
+class XcodeProjectSmoke(unittest.TestCase):
+    def test_unsigned_provision_project_builds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);project=dt.make_provision_project(root)
+            subprocess.run(['/usr/bin/plutil','-lint',str(project/'project.pbxproj')],check=True,timeout=10)
+            asyncio.run(dt.apple_tool(dt.XCODEBUILD,*dt.provision_command(root,project,TARGET),timeout=600))
+            self.assertTrue((root/'DerivedData/Build/Products/Debug-iphoneos/QuickProvision.app/QuickProvision').is_file())

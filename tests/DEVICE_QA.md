@@ -88,3 +88,13 @@ A release is not considered hardware-validated until these results are recorded.
 - [ ] Confirm unsupported entitlements fail by default; only explicitly approved reduced-capability signing can remove them. Verify the user sees the limitation.
 - [ ] Confirm Sign IPA is disabled when no ready device/package is selected and while another operation is busy; test layout and picker in Light/Dark mode.
 - [ ] Install the signed copy over verified USB and launch the authorized test app; check behavior after provisioning expiry, Xcode renewal and re-signing with the same identity. Confirm original data is not assumed to survive an identity change.
+
+
+## Quick Install v1.6.0 — physical-device acceptance
+
+- On a clean Mac without an Apple Development identity, Setup shows the Xcode/account/certificate guide; it does not ask for a password or attempt installation. Sign in to a free Personal Team and create the certificate in Xcode; return to Setup, select that team, then connect and refresh one unlocked iPhone. No test project creation required.
+- Drop a small, authorized unencrypted development IPA. Confirm the target and team, watch Xcode provision the derived ID if no profile exists, verify the temporary signed copy and USB stage, and check the installed app actually launches. The original IPA remains unchanged. Confirm the temporary QuickProvision project is not installed as an extra app.
+- Drop a different app and confirm that the new development bundle ID is different. Reinstall the original app using the same team, confirm the same derived ID, and verify that a matching cached profile is reused where possible. After expiration, confirm Xcode can request a replacement when the original IPA is dropped again. Apple quota errors must be shown, not circumvented.
+- Cancel the confirmation: no profile issuance or installation. Switch/remove the phone during signing: installation must not proceed. Check wrong team, unavailable certificates, Xcode missing or license/setup incomplete, wrong iOS support, denied Keychain access and expired Apple Account session. Copy the original error and confirm no automatic retry.
+- Check encrypted or nested-extension IPA rejection and unsupported capability refusal. Test explicit capability reduction only with a package you control and confirm any affected features. Test Advanced manual signing and install-as-is; the main Install button must use a freshly manually signed selection without re-signing it.
+- On macOS CI the unsigned project smoke test must build successfully with no credentials or device; this does not establish account provisioning or real-device success.

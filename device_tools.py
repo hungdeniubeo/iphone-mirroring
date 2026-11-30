@@ -16,6 +16,7 @@ import json
 import os
 import plistlib
 import re
+import signal
 import sys
 import stat
 import struct
@@ -198,22 +199,26 @@ def make_entitlements(original, identifier, team, grants, allow_reduced=False):
     return result, omitted
 
 
-async def apple_tool(tool, *arguments, unsigned_ok=False):
+async def apple_tool(tool, *arguments, unsigned_ok=False, timeout=300):
     """Invoke fixed Apple tools, no shell, no passwords, bounded lifetime."""
+    environment = dict(os.environ)
+    environment.pop('XCODE_XCCONFIG_FILE', None)
     process = await asyncio.create_subprocess_exec(tool, *map(str, arguments),
                                                     stdin=asyncio.subprocess.DEVNULL,
                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                                                    cwd=str(Path.home()))
+                                                    cwd=str(Path.home()), env=environment, start_new_session=True)
     try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), 300)
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
     except BaseException:
         if process.returncode is None:
             with contextlib.suppress(ProcessLookupError):
-                process.kill()
+                os.killpg(process.pid, signal.SIGKILL)
             await process.wait()
         raise
     if process.returncode:
         detail = stderr.decode('utf-8', errors='replace')
+        if tool == '/usr/bin/xcodebuild':
+            detail = (detail + '\n' + stdout.decode('utf-8', errors='replace'))[-2500:]
         if unsigned_ok and 'code object is not signed at all' in detail.casefold():
             return b''
         raise DeviceError(Path(tool).name + ' failed: ' + ' '.join(detail.split())[:700])
@@ -372,17 +377,213 @@ def code_to_sign(app, info):
     return sorted(nested, key=lambda p: (-len(p.parts), str(p)))
 
 
-async def sign_ipa(args, serial):
+# Quick Install uses only Apple's supported local signing tooling. The temporary
+# Xcode project is fixed code; no executable or build script from an IPA is run.
+XCODEBUILD = '/usr/bin/xcodebuild'
+TEAM_ID = re.compile(r'[A-Z0-9]{10}\Z')
+DEVICE_ID = re.compile(r'[A-Za-z0-9-]{8,80}\Z')
+IDENTITY_RE = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"((?:Apple Development|iPhone Developer):[^"\r\n]+)"', re.MULTILINE)
+
+
+def quick_bundle_id(bundle, team):
+    validate_bundle_id(bundle)
+    if not isinstance(team, str) or not TEAM_ID.fullmatch(team):
+        raise DeviceError('Select a valid Apple Development team in Signing Setup.')
+    # Stable per original bundle and team; never reuse the IPASigner test ID
+    # for a different app. Do not silently fall back to somebody else's profile.
+    digest = hashlib.sha256(bundle.encode('ascii')).hexdigest()[:32]
+    return f'com.iphonemirror.personal.{team.lower()}.a{digest}'
+
+
+def certificate_teams(identities, pem_data):
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+    import ssl
+    valid = {fingerprint.upper(): name for fingerprint, name in IDENTITY_RE.findall(identities)}
+    teams = {}
+    for pem in re.findall(rb'-----BEGIN CERTIFICATE-----\s+.*?-----END CERTIFICATE-----', pem_data, re.DOTALL):
+        try:
+            der = ssl.PEM_cert_to_DER_cert(pem.decode('ascii'))
+            fingerprint = hashlib.sha1(der).hexdigest().upper()
+            if fingerprint not in valid:
+                continue
+            certificate = x509.load_der_x509_certificate(der)
+            units = certificate.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)
+            if len(units) != 1 or not TEAM_ID.fullmatch(units[0].value):
+                continue
+            team = units[0].value
+            teams[team] = dict(id=team, name=valid[fingerprint][:180])
+        except (ValueError, UnicodeError, TypeError):
+            continue
+    return [teams[key] for key in sorted(teams)]
+
+
+async def signing_teams():
+    if sys.platform != 'darwin':
+        raise DeviceError('Quick Install requires macOS and Apple Development signing.')
+    identities = (await apple_tool(SECURITY, 'find-identity', '-v', '-p', 'codesigning')).decode('utf-8', errors='replace')
+    if not IDENTITY_RE.search(identities):
+        return []
+    certs = await apple_tool(SECURITY, 'find-certificate', '-a', '-p')
+    return certificate_teams(identities, certs)
+
+
+def profile_directories(home=None):
+    home = Path.home() if home is None else Path(home)
+    return [home / 'Library/Developer/Xcode/UserData/Provisioning Profiles',
+            home / 'Library/MobileDevice/Provisioning Profiles']
+
+
+async def matching_cached_profile(bundle, team, serial, directories=None):
+    # Only profiles authorizing this exact generated ID, this device and a
+    # locally usable certificate qualify. Prefer exact and newest profiles.
+    identities = (await apple_tool(SECURITY, 'find-identity', '-v', '-p', 'codesigning')).decode('utf-8', errors='replace')
+    eligible = []
+    for directory in profile_directories() if directories is None else directories:
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob('*.mobileprovision'))[:512]:
+            try:
+                if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= MAX_PROFILE:
+                    continue
+                profile = plistlib.loads(await apple_tool(SECURITY, 'cms', '-D', '-i', path))
+                _, selected_team, grants, certs = signing_profile(profile, bundle, serial)
+                if selected_team != team:
+                    continue
+                select_signing_identity(identities, certs)
+                expiry = profile['ExpirationDate']
+                expiry = expiry.replace(tzinfo=timezone.utc) if expiry.tzinfo is None else expiry.astimezone(timezone.utc)
+                eligible.append((not grants['application-identifier'].endswith('*'), expiry, str(path), path))
+            except (DeviceError, ValueError, OSError, TypeError, KeyError, plistlib.InvalidFileException):
+                continue
+    return max(eligible)[-1] if eligible else None
+
+
+# A small, deterministic project for provisioning only. Build it but never run
+# or install it. This avoids spending an additional Personal Team app slot.
+QUICK_PROJECT = '''// !$*UTF8*$!
+{
+ archiveVersion = 1;
+ classes = {};
+ objectVersion = 56;
+ objects = {
+  A00000000000000000000001 = {isa = PBXProject; buildConfigurationList = A00000000000000000000002; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base); mainGroup = A00000000000000000000003; productRefGroup = A00000000000000000000004; projectDirPath = ""; projectRoot = ""; targets = (A00000000000000000000005); };
+  A00000000000000000000002 = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000006); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+  A00000000000000000000003 = {isa = PBXGroup; children = (A00000000000000000000007, A00000000000000000000004); sourceTree = "<group>"; };
+  A00000000000000000000004 = {isa = PBXGroup; children = (A00000000000000000000008); name = Products; sourceTree = "<group>"; };
+  A00000000000000000000005 = {isa = PBXNativeTarget; buildConfigurationList = A00000000000000000000009; buildPhases = (A0000000000000000000000A); buildRules = (); dependencies = (); name = QuickProvision; productName = QuickProvision; productReference = A00000000000000000000008; productType = "com.apple.product-type.application"; };
+  A00000000000000000000006 = {isa = XCBuildConfiguration; buildSettings = {}; name = Debug; };
+  A00000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = main.m; sourceTree = "<group>"; };
+  A00000000000000000000008 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = QuickProvision.app; sourceTree = BUILT_PRODUCTS_DIR; };
+  A00000000000000000000009 = {isa = XCConfigurationList; buildConfigurations = (A0000000000000000000000B); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+  A0000000000000000000000A = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A0000000000000000000000C); runOnlyForDeploymentPostprocessing = 0; };
+  A0000000000000000000000B = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; CODE_SIGN_IDENTITY = "Apple Development"; CLANG_ENABLE_OBJC_ARC = YES; CURRENT_PROJECT_VERSION = 1; MARKETING_VERSION = 1.0; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; PRODUCT_BUNDLE_IDENTIFIER = com.iphonemirror.placeholder; PRODUCT_NAME = "$(TARGET_NAME)"; SDKROOT = iphoneos; SUPPORTED_PLATFORMS = iphoneos; TARGETED_DEVICE_FAMILY = 1; OTHER_LDFLAGS = ("-framework", UIKit); }; name = Debug; };
+  A0000000000000000000000C = {isa = PBXBuildFile; fileRef = A00000000000000000000007; };
+ };
+ rootObject = A00000000000000000000001;
+}
+'''
+QUICK_SCHEME = '''<?xml version="1.0" encoding="UTF-8"?>
+<Scheme LastUpgradeVersion="1600" version="1.7"><BuildAction parallelizeBuildables="YES" buildImplicitDependencies="YES"><BuildActionEntries><BuildActionEntry buildForTesting="YES" buildForRunning="YES" buildForProfiling="YES" buildForArchiving="YES" buildForAnalyzing="YES"><BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="A00000000000000000000005" BuildableName="QuickProvision.app" BlueprintName="QuickProvision" ReferencedContainer="container:QuickProvision.xcodeproj"/></BuildActionEntry></BuildActionEntries></BuildAction></Scheme>
+'''
+
+
+def make_provision_project(work):
+    work = Path(work)
+    project = work / 'QuickProvision.xcodeproj'
+    schemes = project / 'xcshareddata/xcschemes'
+    schemes.mkdir(parents=True, exist_ok=False)
+    (project / 'project.pbxproj').write_text(QUICK_PROJECT, encoding='ascii')
+    (schemes / 'QuickProvision.xcscheme').write_text(QUICK_SCHEME, encoding='ascii')
+    (work / 'main.m').write_text('#import <UIKit/UIKit.h>\nint main(int argc, char *argv[]) { @autoreleasepool { return UIApplicationMain(argc, argv, nil, nil); } }\n', encoding='ascii')
+    return project
+
+
+def provision_command(work, project, bundle, team=None, serial=None):
+    validate_bundle_id(bundle)
+    args = ['-project', str(project), '-scheme', 'QuickProvision', '-configuration', 'Debug', '-sdk', 'iphoneos',
+            '-derivedDataPath', str(Path(work) / 'DerivedData'), '-quiet']
+    if team is None and serial is None:  # CI smoke build, never uses an account or device.
+        args += ['-destination', 'generic/platform=iOS', 'CODE_SIGNING_ALLOWED=NO']
+    else:
+        if not isinstance(team, str) or not TEAM_ID.fullmatch(team) or not isinstance(serial, str) or not DEVICE_ID.fullmatch(serial):
+            raise DeviceError('Invalid signing team or iPhone identifier. Refresh and select the team again.')
+        args += ['-destination', f'id={serial}', '-allowProvisioningUpdates', '-allowProvisioningDeviceRegistration',
+                 f'DEVELOPMENT_TEAM={team}', 'CODE_SIGN_STYLE=Automatic', 'CODE_SIGN_IDENTITY=Apple Development']
+    args += [f'PRODUCT_BUNDLE_IDENTIFIER={bundle}', 'build']
+    return args
+
+
+async def get_quick_profile(work, bundle, team, serial):
+    if not any(t['id'] == team for t in await signing_teams()):
+        raise DeviceError('The selected development team no longer has a valid Keychain identity. Open Signing Setup.')
+    cached = await matching_cached_profile(bundle, team, serial)
+    if cached is not None:
+        emit('progress', text='Using a matching, unexpired Xcode profile…')
+        return cached
+    emit('progress', text='Requesting a development profile through Xcode…')
+    project = make_provision_project(work)
+    try:
+        await apple_tool(XCODEBUILD, *provision_command(work, project, bundle, team, serial), timeout=600)
+    except DeviceError as exc:
+        raise DeviceError('Xcode could not create a profile. Open Xcode, sign in under Settings > Accounts, '
+                          'ensure iOS support and the device are ready, and check Personal Team limits.\n\n' + str(exc)) from exc
+    profile = Path(work) / 'DerivedData/Build/Products/Debug-iphoneos/QuickProvision.app/embedded.mobileprovision'
+    if not profile.is_file():
+        raise DeviceError('Xcode did not produce a device provisioning profile. Check account and device settings.')
+    # sign_ipa validates the actual returned profile again, including team,
+    # device, bundle, expiry and certificate. No other cached ID is reused.
+    return profile
+
+
+async def quick_install(args, serial, list_devices, connect, progress):
+    if sys.platform != 'darwin':
+        raise DeviceError('Quick Install requires macOS and Apple Development signing.')
+    target_bundle = quick_bundle_id(args.bundle, args.team)
+    if not args.approve_provisioning:
+        raise DeviceError('Confirm Quick Install and Apple provisioning before continuing.')
+    if inspect_ipa(args.path)['bundleID'] != args.bundle:
+        raise DeviceError('IPA changed since inspection. Choose it again.')
+    with tempfile.TemporaryDirectory(prefix='iphonemirror-quick-') as temporary:
+        root = Path(temporary)
+        signed = root / 'signed.ipa'
+        signing = argparse.Namespace(path=args.path, profile=None, output=str(signed), bundle=args.bundle,
+                                     new_bundle=target_bundle, allow_reduced=args.allow_reduced)
+        async def provide_profile(work):
+            choose_usb(await asyncio.wait_for(list_devices(), 5), serial)
+            return await get_quick_profile(work, target_bundle, args.team, serial)
+        candidate = await sign_ipa(signing, serial, profile_provider=provide_profile, required_team=args.team, report=False)
+        if not candidate or candidate['bundleID'] != target_bundle or not candidate['profile'] or not candidate['resources']:
+            raise DeviceError('Local signing did not produce the expected IPA. No install was requested.')
+        choose_usb(await asyncio.wait_for(list_devices(), 5), serial)
+        # Xcode can restart device services while provisioning. Open a new
+        # paired USB session instead of retaining the pre-signing connection.
+        async with await asyncio.wait_for(connect(serial=serial, connection_type='USB', pair_timeout=20), 30) as lockdown:
+            if lockdown.udid != serial:
+                raise DeviceError('Device identity changed. Refresh App Manager.')
+            emit('progress', text='Signed copy ready · installing over verified USB…')
+            await verified_install(lockdown, signed, candidate, True, serial, list_devices, progress)
+
+
+async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, report=True):
     if sys.platform != 'darwin':
         raise DeviceError('IPA signing requires macOS security and codesign tools.')
-    source, profile_path, output = Path(args.path), Path(args.profile), Path(args.output)
+    source, output = Path(args.path), Path(args.output)
     new_bundle = validate_bundle_id(args.new_bundle)
-    if not profile_path.is_file() or profile_path.suffix.lower() != '.mobileprovision' or not 0 < profile_path.stat().st_size <= MAX_PROFILE:
-        raise DeviceError('Choose a valid .mobileprovision file from Xcode.')
     if output.suffix.lower() != '.ipa' or output.exists() or output.is_symlink() or output.resolve() == source.resolve() or not output.parent.is_dir():
         raise DeviceError('Choose a new .ipa output filename in an existing folder. The original is never overwritten.')
     with tempfile.TemporaryDirectory(prefix='iphonemirror-sign-') as temporary:
         work = Path(temporary)
+        emit('progress', text='Preparing a private copy of the IPA…')
+        app, info = await extract_for_signing(source, work, args.bundle)
+        nested = code_to_sign(app, info)
+        original = await existing_entitlements(app)
+        for path in nested:
+            if await existing_entitlements(path):
+                raise DeviceError('An embedded library or framework has its own entitlements; this signing workflow does not change them.')
+        profile_path = Path(await profile_provider(work)) if profile_provider is not None else Path(args.profile)
+        if not profile_path.is_file() or profile_path.suffix.lower() != '.mobileprovision' or not 0 < profile_path.stat().st_size <= MAX_PROFILE:
+            raise DeviceError('Choose a valid .mobileprovision file from Xcode.')
         profile_copy = work / 'selected.mobileprovision'
         with profile_path.open('rb') as f:
             profile_data = f.read(MAX_PROFILE + 1)
@@ -395,16 +596,11 @@ async def sign_ipa(args, serial):
         except plistlib.InvalidFileException as exc:
             raise DeviceError('Could not decode the provisioning profile.') from exc
         identifier, team, grants, certificates = signing_profile(profile, new_bundle, serial)
+        if required_team is not None and team != required_team:
+            raise DeviceError('Xcode returned a profile for another development team. No IPA was signed.')
         identities = (await apple_tool(SECURITY, 'find-identity', '-v', '-p', 'codesigning')).decode('utf-8', errors='replace')
         identity = select_signing_identity(identities, certificates)
-        emit('progress', text='Preparing a private copy of the IPA…')
-        app, info = await extract_for_signing(source, work, args.bundle)
-        nested = code_to_sign(app, info)
-        original = await existing_entitlements(app)
         entitlements, omitted = make_entitlements(original, identifier, team, grants, args.allow_reduced)
-        for path in nested:
-            if await existing_entitlements(path):
-                raise DeviceError('An embedded library or framework has its own entitlements; this signing workflow does not change them.')
         info['CFBundleIdentifier'] = new_bundle
         (app / 'Info.plist').write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
         (app / 'embedded.mobileprovision').write_bytes(profile_data)
@@ -434,8 +630,10 @@ async def sign_ipa(args, serial):
             os.link(staged, output)  # Atomic publication, no overwrite.
         finally:
             staged.unlink(missing_ok=True)
-        emit('ipa', ipa=metadata)
-        emit('progress', text='Signed copy saved locally.' + (' Some unsupported capabilities were removed with your approval.' if omitted else ''))
+        if report:
+            emit('ipa', ipa=metadata)
+        emit('progress', text=('Signed copy saved locally.' if report else 'Signed temporary copy verified.') + (' Some unsupported capabilities were removed with your approval.' if omitted else ''))
+        return metadata
 
 
 def choose_usb(devices, expected=None):
@@ -560,19 +758,35 @@ async def run_action(args):
     if args.action == 'inspect':
         emit('ipa', ipa=inspect_ipa(args.path))
         return
+    if args.action == 'teams':
+        emit('teams', teams=await signing_teams())
+        return
     from pymobiledevice3.usbmux import list_devices
     from pymobiledevice3.lockdown import create_using_usbmux
     from pymobiledevice3.services.installation_proxy import InstallationProxyService
     from pymobiledevice3.services.streaming_zip_conduit import StreamingZipConduitService
-    if args.action in ('install', 'uninstall', 'sign') and not args.device:
+    if args.action in ('install', 'uninstall', 'sign', 'quick-install') and not args.device:
         raise DeviceError('Refresh device information before changing installed apps.')
     serial = choose_usb(await asyncio.wait_for(list_devices(), 5), args.device)
-    candidate = inspect_ipa(args.path) if args.action == 'install' else None
+    candidate = inspect_ipa(args.path) if args.action in ('install', 'quick-install') else None
     if candidate and candidate['bundleID'] != args.bundle:
         raise DeviceError('IPA changed since inspection. Choose the file again.')
     if args.action == 'uninstall':
         validate_bundle_id(args.bundle)
     emit('progress', text='Connecting to the selected iPhone…')
+    if args.action == 'quick-install':
+        if not args.approve_provisioning:
+            raise DeviceError('Confirm Quick Install and Apple provisioning before continuing.')
+        async with await asyncio.wait_for(create_using_usbmux(serial=serial, connection_type='USB', pair_timeout=20), 30) as lockdown:
+            if lockdown.udid != serial:
+                raise DeviceError('Device identity changed. Refresh App Manager.')
+            if lockdown.has_developer_mode and not await asyncio.wait_for(lockdown.get_developer_mode_status(), 5):
+                raise DeviceError('Enable Developer Mode on this iPhone and refresh before Quick Install.')
+        def verified_progress(percent):
+            if isinstance(percent, (int, float)) and 0 <= percent <= 100:
+                emit('progress', text='USB verified · iOS installing…', percent=90 + float(percent) / 10)
+        await quick_install(args, serial, list_devices, create_using_usbmux, verified_progress)
+        return
     async with await asyncio.wait_for(create_using_usbmux(serial=serial, connection_type='USB', pair_timeout=20), 30) as lockdown:
         # Check both transport enumeration and the paired endpoint, never a Wi-Fi device.
         if lockdown.udid != serial:
@@ -611,7 +825,7 @@ async def run_action(args):
 
 async def with_parent(args):
     task = asyncio.create_task(run_action(args))
-    limit = 1800 if args.action in ('install', 'sign') else 120
+    limit = 2400 if args.action == 'quick-install' else (1800 if args.action in ('install', 'sign') else 120)
     deadline = asyncio.get_running_loop().time() + limit
     try:
         while not task.done():
@@ -648,7 +862,7 @@ def describe_error(exc, action):
     if kind in ('AppInstallError', 'StreamingZipConduitError', 'InstallCoordinationError'):
         if any(code in lower for code in ('applicationverificationfailed', '0xe8008001', '0xe8008015', '0xe8008018', 'provisioning profile', 'signature', 'code signing', 'entitlement')):
             hint = ('iOS could not verify the existing signature, provisioning profile or entitlements. '
-                    'Use an IPA legitimately signed for this iPhone. Choose Sign IPA with a matching development profile and Keychain identity; automatic renewal is not supported.')
+                    'Use an IPA legitimately signed for this iPhone. Use Quick Install for a fresh development signature or choose Sign IPA in Advanced. No background renewal is performed.')
         elif any(code in lower for code in ('nospace', 'notenoughspace', 'not enough space', 'disk space', 'out of space')):
             hint = 'Free storage on the iPhone before installing again.'
         elif any(code in lower for code in ('minimumosversion', 'minimum os', 'incompatible', 'unsupported architecture', 'not supported')):
@@ -679,13 +893,15 @@ def describe_error(exc, action):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign'])
+    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'quick-install'])
     parser.add_argument('--path')
     parser.add_argument('--device')
     parser.add_argument('--bundle')
     parser.add_argument('--profile')
     parser.add_argument('--output')
     parser.add_argument('--new-bundle')
+    parser.add_argument('--team')
+    parser.add_argument('--approve-provisioning', action='store_true')
     parser.add_argument('--allow-reduced', action='store_true')
     parser.add_argument('--developer', action='store_true')
     parser.add_argument('--streaming', action='store_true')
@@ -695,6 +911,9 @@ def main(argv=None):
         if importlib.metadata.version('pymobiledevice3') != VERSION:
             raise DeviceError('Wrong bundled USB library version.')
         if args.action == 'check':
+            from cryptography import x509
+            if not callable(x509.load_der_x509_certificate):
+                raise DeviceError('Missing certificate parser.')
             from pymobiledevice3.lockdown import create_using_usbmux
             from pymobiledevice3.services.installation_proxy import InstallationProxyService
             from pymobiledevice3.services.streaming_zip_conduit import StreamingZipConduitService
@@ -706,12 +925,16 @@ def main(argv=None):
                                             AfcService.stat, AfcService.rm_single)):
                 raise DeviceError('Missing device-manager library entrypoints.')
         else:
-            if args.action in ('inspect', 'install', 'sign') and not args.path:
+            if args.action in ('inspect', 'install', 'sign', 'quick-install') and not args.path:
                 raise DeviceError('Choose an IPA file.')
-            if args.action in ('install', 'uninstall', 'sign') and not args.bundle:
+            if args.action in ('install', 'uninstall', 'sign', 'quick-install') and not args.bundle:
                 raise DeviceError('Missing application identifier.')
             if args.action == 'sign' and not (args.profile and args.output and args.new_bundle):
                 raise DeviceError('Choose a profile, new IPA output and matching bundle identifier.')
+            if args.action == 'quick-install':
+                quick_bundle_id(args.bundle, args.team)
+                if not args.device or not args.approve_provisioning:
+                    raise DeviceError('Confirm the target iPhone and Apple provisioning first.')
             # Never inherit a remote device override from a shell environment.
             for key in tuple(os.environ):
                 if key.startswith('PYMOBILEDEVICE3_'):

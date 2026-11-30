@@ -29,7 +29,7 @@ jobs:
       - name: Python and Swift protocol regression tests
         run: |
           uv python install 3.13
-          PYTHON_BIN="$(uv python find --managed-python 3.13)" bash test.sh --portable
+          MIRROR_XCODE_SMOKE=1 PYTHON_BIN="$(uv python find --managed-python 3.13)" bash test.sh --portable
       - name: Compile production AppKit target (macOS 13)
         run: bash test.sh --native
       - name: AppKit layout smoke tests

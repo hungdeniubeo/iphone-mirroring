@@ -1,3 +1,10 @@
+# 1.6.0
+
+- Add Quick Install: drop an IPA, confirm the device and development team, then automatically select or request a profile, sign a temporary copy, verify and install it. Stable per-app/team development IDs avoid sharing an unrelated test project ID.
+- Discover valid Apple Development Keychain identities, remember the selected team locally and guide first-time Personal Team setup in Xcode. Use a fixed temporary Xcode project for automatic provisioning, never run or install it. No manual project, profile selection or save dialog in the normal flow.
+- Preserve Advanced manual signing and already-signed installation. Refuse unsupported or encrypted code, unauthorized capabilities by default, profile/team/device mismatches and changed USB devices. Do not collect passwords, export keys, perform background renewal or retry a mutation automatically.
+- Add regression tests and an unsigned generated-project build gate in macOS CI. Xcode and Apple account setup remain required for automatic profile issuance; real-device provisioning and installation still need validation.
+
 # 1.5.0
 
 - Add **Sign IPA…** to App Manager: sign a new local IPA copy using an existing Apple Development identity in macOS Keychain and an Xcode-issued development profile, including free Personal Team profiles.
