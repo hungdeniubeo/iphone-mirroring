@@ -156,7 +156,7 @@ class ErrorDetails(unittest.TestCase):
 
     def test_preserves_signature_error(self):
         detail=dt.describe_error(self.native('AppInstallError','ApplicationVerificationFailed: 0xe8008015'), 'install')
-        self.assertIn('0xe8008015',detail);self.assertIn('provisioning',detail);self.assertIn('cannot sign',detail)
+        self.assertIn('0xe8008015',detail);self.assertIn('provisioning',detail);self.assertIn('Sign IPA',detail)
 
     def test_does_not_misdiagnose_storage(self):
         detail=dt.describe_error(self.native('StreamingZipConduitError','NoSpace'), 'install')
@@ -335,7 +335,7 @@ class DeviceActions(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(dt.DeviceError) as result:
             await dt.run_action(self.args('install'))
         message=str(result.exception)
-        self.assertIn('USB transfer verified',message);self.assertIn('0xe8008001',message);self.assertIn('cannot sign',message)
+        self.assertIn('USB transfer verified',message);self.assertIn('0xe8008001',message);self.assertIn('Sign IPA',message)
         self.proxy.send_package.assert_awaited_once();self.streaming.install.assert_not_awaited()
         self.afc.rm_single.assert_awaited_once()
 

@@ -77,12 +77,12 @@ private struct ManagerEvent: Decodable {
     private let storageLabel=NSTextField(labelWithString:"—")
     private let modeLabel=NSTextField(labelWithString:"—")
     private let ipaLabel=NSTextField(labelWithString:"Drop an IPA here")
-    private let ipaDetail=NSTextField(labelWithString:"Install an IPA already signed for this iPhone.")
+    private let ipaDetail=NSTextField(labelWithString:"Install an already signed IPA, or sign a copy using a free Xcode profile.")
     private let status=NSTextField(labelWithString:"Ready")
     private let progress=NSProgressIndicator()
     private let drop=IPADropArea(frame:NSRect(x:20,y:60,width:224,height:180))
-    private let developer=NSButton(checkboxWithTitle:"Developer package",target:nil,action:nil)
-    private var chooseButton:NSButton!, installButton:NSButton!, removeButton:NSButton!, refreshButton:NSButton!, doneButton:NSButton!, errorButton:NSButton!
+    private let developer=NSButton(checkboxWithTitle:"Developer",target:nil,action:nil)
+    private var chooseButton:NSButton!, signButton:NSButton!, installButton:NSButton!, removeButton:NSButton!, refreshButton:NSButton!, doneButton:NSButton!, errorButton:NSButton!
     private var lastFailure:(action:String,message:String)?
     private var apps=[ManagerApp](), visibleApps=[ManagerApp](), device:ManagerDevice?, ipa:ManagerIPA?, ipaURL:URL?
     private var busy=false, receivedResult=false, receivedDone=false, lastError:String?
@@ -137,15 +137,17 @@ private struct ManagerEvent: Decodable {
         label(ipaLabel,NSRect(x:12,y:112,width:200,height:20),13,weight:.medium)
         label(ipaDetail,NSRect(x:12,y:67,width:200,height:40),11,secondary:true)
         ipaDetail.maximumNumberOfLines=3;ipaDetail.lineBreakMode = .byWordWrapping
-        developer.frame=NSRect(x:12,y:42,width:200,height:20);developer.state = .on
+        developer.frame=NSRect(x:12,y:12,width:96,height:20);developer.state = .on
         developer.font = .systemFont(ofSize:11)
         developer.toolTip="Use Developer package only when appropriate for the existing signature. An embedded profile alone does not prove a valid signature or that Developer package is needed. This does not sign the IPA."
-        chooseButton=button("Choose…",NSRect(x:8,y:8,width:104,height:28),#selector(chooseIPA(_:)),icon:"folder")
+        chooseButton=button("Choose IPA…",NSRect(x:8,y:38,width:104,height:28),#selector(chooseIPA(_:)))
+        signButton=button("Sign IPA…",NSRect(x:114,y:38,width:102,height:28),#selector(sign(_:)))
+        signButton.toolTip="Sign a local copy using a matching Xcode development profile and Keychain identity"
         installButton=button("Install",NSRect(x:114,y:8,width:102,height:28),#selector(install(_:)),icon:"arrow.down.to.line")
         installButton.bezelColor = .systemBlue
         installButton.toolTip="Install the selected, already-signed IPA on the connected iPhone"
         drop.accept={[weak self] url in self?.inspect(url)}
-        for v in [ipaLabel,ipaDetail,developer,chooseButton!,installButton!] as [NSView] {drop.addSubview(v)}
+        for v in [ipaLabel,ipaDetail,developer,chooseButton!,signButton!,installButton!] as [NSView] {drop.addSubview(v)}
 
         let listTitle=NSTextField(labelWithString:"Installed apps")
         label(listTitle,NSRect(x:260,y:425,width:260,height:23),17,weight:.semibold);root.addSubview(listTitle)
@@ -185,6 +187,7 @@ private struct ManagerEvent: Decodable {
         developer.isEnabled = !busy;drop.allowed = !busy;search.isEnabled = !busy
         errorButton.isHidden=lastFailure==nil;errorButton.isEnabled = !busy && lastFailure != nil
         installButton.isEnabled = !busy && device != nil && ipa != nil && ipaURL != nil
+        signButton.isEnabled = !busy && device != nil && ipa != nil && ipaURL != nil
         removeButton.isEnabled = !busy && device != nil && selectedApp != nil
         removeButton.toolTip=selectedApp.map{"Remove \($0.name) (\($0.bundleID)) after confirmation"} ?? "Select an installed app first"
     }
@@ -250,8 +253,50 @@ private struct ManagerEvent: Decodable {
             if ok,let metadata=self.ipa {
                 self.ipaURL=url;self.developer.state=metadata.profile ? .on:.off
                 self.status.stringValue="IPA selected · signature not verified"
-                self.status.toolTip="iOS verifies the existing signature and provisioning during installation. App Manager does not sign IPAs."
+                self.status.toolTip="iOS verifies the existing signature and provisioning during installation. Use Sign IPA to sign a copy with an Apple Development profile."
             }else{self.ipa=nil;self.ipaDetail.stringValue="Choose a valid IPA archive."}
+        }
+    }
+    @objc private func sign(_ sender:Any?){
+        guard !busy,let target=device,let package=ipa,let url=ipaURL else{return}
+        let profilePicker=NSOpenPanel();profilePicker.allowedFileTypes=["mobileprovision"];profilePicker.canChooseFiles=true;profilePicker.canChooseDirectories=false;profilePicker.allowsMultipleSelection=false;profilePicker.prompt="Choose Profile"
+        profilePicker.message="Free Personal Team supported. Choose the iOS development profile created by Xcode for this iPhone. Its matching Apple Development private key must be in Keychain."
+        let home=FileManager.default.homeDirectoryForCurrentUser
+        for relative in ["Library/Developer/Xcode/UserData/Provisioning Profiles","Library/MobileDevice/Provisioning Profiles"] {
+            let directory=home.appendingPathComponent(relative,isDirectory:true)
+            var isDirectory:ObjCBool=false
+            if FileManager.default.fileExists(atPath:directory.path,isDirectory:&isDirectory),isDirectory.boolValue {
+                profilePicker.directoryURL=directory;break
+            }
+        }
+        guard profilePicker.runModal() == .OK,let profileURL=profilePicker.url else{return}
+        let alert=NSAlert();alert.messageText="Sign a copy of \(package.name)?"
+        alert.informativeText="Use the Apple Development identity matching the selected profile for \(target.name). Enter the exact bundle identifier authorized by the profile. A different identifier creates a separate app and may change access to app data. No Apple Account password is collected. Only unencrypted apps you are authorized to sign are supported."
+        let accessory=NSView(frame:NSRect(x:0,y:0,width:320,height:66))
+        let field=NSTextField(string:package.bundleID);field.frame=NSRect(x:0,y:36,width:320,height:24);field.setAccessibilityLabel("Bundle identifier authorized by profile")
+        let reduced=NSButton(checkboxWithTitle:"Allow removing unsupported capabilities",target:nil,action:nil);reduced.frame=NSRect(x:0,y:6,width:320,height:22);reduced.state = .off
+        reduced.toolTip="Unsupported capabilities and shared app data access may stop working. Only select if you accept those changes."
+        accessory.addSubview(field);accessory.addSubview(reduced);alert.accessoryView=accessory
+        alert.addButton(withTitle:"Continue");alert.addButton(withTitle:"Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else{return}
+        let identifier=field.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !identifier.isEmpty else{recordFailure("sign","Enter the bundle identifier authorized by the profile.");return}
+        let save=NSSavePanel();save.allowedFileTypes=["ipa"];save.nameFieldStringValue=url.deletingPathExtension().lastPathComponent+"-signed.ipa";save.prompt="Save Signed IPA";save.message="Choose a new file. The original IPA and any existing output are never overwritten."
+        guard save.runModal() == .OK,let output=save.url else{return}
+        var arguments=["--path",url.path,"--device",target.id,"--bundle",package.bundleID,"--new-bundle",identifier,"--profile",profileURL.path,"--output",output.path]
+        let reducedApproved=reduced.state == .on
+        if reducedApproved{arguments.append("--allow-reduced")}
+        run("sign",arguments:arguments){[weak self] ok in
+            guard let self=self else{return}
+            if ok,let signed=self.ipa,signed.bundleID==identifier {
+                self.ipaURL=output;self.developer.state = .on
+                self.status.stringValue="Signed copy saved · ready to install"
+                self.status.toolTip="The signed IPA was saved locally. iOS still verifies its signature and provisioning."+(reducedApproved ? " Unsupported capabilities may have been removed with your approval.":"")
+            }else{
+                self.ipa=package;self.ipaURL=url
+                self.ipaLabel.stringValue="\(package.name) · \(package.version)"
+                self.ipaDetail.stringValue="\(package.bundleID) · \(ByteCountFormatter.string(fromByteCount:package.size,countStyle:.file)) · \(package.profile ? "Profile present":"No embedded profile")"
+            }
         }
     }
     @objc private func install(_ sender:Any?){
@@ -314,6 +359,7 @@ private struct ManagerEvent: Decodable {
     }
     private func failureTitle(_ action:String)->String {
         switch action {
+        case "sign":return "IPA signing failed"
         case "install":return "IPA installation failed"
         case "inspect":return "Could not read IPA"
         case "uninstall":return "Could not remove app"
@@ -378,7 +424,7 @@ private struct ManagerEvent: Decodable {
             let exitCode=code,launchError=launchFailure
             DispatchQueue.main.async {[weak self] in
                 guard let self=self else{return}
-                let needsResult=action=="inspect" || action=="snapshot"
+                let needsResult=action=="inspect" || action=="snapshot" || action=="sign"
                 let ok=exitCode==0 && self.receivedDone && self.lastError==nil && (!needsResult || self.receivedResult)
                 self.busy=false;self.progress.stopAnimation(nil);self.progress.isHidden=true
                 if ok {
@@ -394,6 +440,7 @@ private struct ManagerEvent: Decodable {
     #if MIRROR_UI_TESTS
     func smokeChecks()->[(String,Bool)] {
         var checks=[("manager-no-device-no-install",!installButton.isEnabled),
+         ("manager-no-device-no-sign",!signButton.isEnabled),
          ("manager-no-device-no-remove",!removeButton.isEnabled),
          ("manager-offline-choose",chooseButton.isEnabled),
          ("manager-offline-refresh",refreshButton.isEnabled),
@@ -409,7 +456,7 @@ private struct ManagerEvent: Decodable {
         root.layoutSubtreeIfNeeded()
         for appearance in [NSAppearance.Name.aqua,.darkAqua] {
             root.appearance=NSAppearance(named:appearance);root.layoutSubtreeIfNeeded()
-            let views:[NSView]=[search,countLabel,drop,refreshButton!,chooseButton!,installButton!,developer,removeButton!,doneButton!,status,progress,errorButton!]
+            let views:[NSView]=[search,countLabel,drop,refreshButton!,chooseButton!,signButton!,installButton!,developer,removeButton!,doneButton!,status,progress,errorButton!]
             checks.append(("manager-\(appearance.rawValue)-controls-fit",views.allSatisfy{root.bounds.contains($0.convert($0.bounds,to:root))}))
             checks.append(("manager-\(appearance.rawValue)-separate-columns",drop.frame.maxX < search.frame.minX))
         }
@@ -426,7 +473,7 @@ private struct ManagerEvent: Decodable {
         search.stringValue="";updateFilteredApps()
         checks.append(("manager-filter-restores-all",table.numberOfRows==3 && emptyList.isHidden))
         busy=true;syncControls()
-        checks.append(("manager-busy-mutation-lock",!removeButton.isEnabled && !installButton.isEnabled && !search.isEnabled && !drop.allowed))
+        checks.append(("manager-busy-mutation-lock",!removeButton.isEnabled && !installButton.isEnabled && !signButton.isEnabled && !search.isEnabled && !drop.allowed))
         busy=false;invalidateDevice()
         let detail="ApplicationVerificationFailed: No valid provisioning profile."
         recordFailure("install",detail,present:false)

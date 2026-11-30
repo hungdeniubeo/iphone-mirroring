@@ -1,3 +1,11 @@
+# 1.5.0
+
+- Add **Sign IPA…** to App Manager: sign a new local IPA copy using an existing Apple Development identity in macOS Keychain and an Xcode-issued development profile, including free Personal Team profiles.
+- Validate the connected device, profile expiration, application identifier and authorized certificate; preserve supported entitlements and require explicit approval for dropping unsupported ones. Reject encrypted executables, unsupported nested apps/extensions and unsafe archive entries; verify local code signatures and preserve the original IPA.
+- Open the Xcode provisioning profile folder where available. Retain the verified USB installation workflow and original error details. No Apple Account credentials, automatic account login, profile issuance, DRM removal, or automatic renewal.
+
+**Scope:** local signing of compatible, authorized unencrypted apps using a pre-existing profile. Personal Team provisioning expires after 7 days. Native macOS and real-device signing/installation still require validation.
+
 # 1.4.3
 
 - Verify the original IPA staged over USB using a bounded AFC upload and SHA-256 readback before requesting installation. Check byte count, source changes and USB identity again; abort on mismatch and clean up the staged package where possible.

@@ -78,3 +78,13 @@ A release is not considered hardware-validated until these results are recorded.
 - [ ] Disconnect during upload or readback: no install request, no automatic retry. Refresh before proceeding.
 - [ ] Try a rejected signature: after successful byte verification, error details retain the actual iOS rejection (including 0xe8008001 if reported).
 - [ ] Verify missing-profile/CodeResources warning, cancellation and correct device identity.
+
+
+## v1.5.0 — Local development signing (macOS and a real iPhone)
+
+- [ ] With a free Xcode Personal Team, build a basic iOS test app to a registered phone. Choose its development profile and confirm the associated identity is available in Keychain.
+- [ ] Choose an authorized, unencrypted test IPA and use Sign IPA with the matching profile, device and bundle ID; save to a new filename. Confirm the original SHA-256 stays unchanged and Apple codesign verification succeeds.
+- [ ] Try expired/wrong-device/wrong-bundle profiles and missing private keys; confirm no output or automatic credential prompts. Reject encrypted apps, unsafe archives and nested app extensions.
+- [ ] Confirm unsupported entitlements fail by default; only explicitly approved reduced-capability signing can remove them. Verify the user sees the limitation.
+- [ ] Confirm Sign IPA is disabled when no ready device/package is selected and while another operation is busy; test layout and picker in Light/Dark mode.
+- [ ] Install the signed copy over verified USB and launch the authorized test app; check behavior after provisioning expiry, Xcode renewal and re-signing with the same identity. Confirm original data is not assumed to survive an identity change.

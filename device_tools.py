@@ -2,7 +2,7 @@
 # requires-python = ">=3.13,<3.14"
 # dependencies = ["pymobiledevice3==11.64.0"]
 # ///
-"""Local device/IPA operations. No signing, accounts, cloud uploads or shell commands.
+"""Local device/IPA operations. Local Apple Development signing; no account passwords or cloud uploads.
 The iOS installation service remains the authority on signatures and provisioning.
 """
 from __future__ import annotations
@@ -17,6 +17,11 @@ import os
 import plistlib
 import re
 import sys
+import stat
+import struct
+import tempfile
+import unicodedata
+from datetime import datetime, timezone
 import uuid
 import zipfile
 from pathlib import Path
@@ -93,6 +98,344 @@ def inspect_ipa(path):
         if isinstance(exc, DeviceError):
             raise
         raise DeviceError('Could not read a valid IPA archive.') from exc
+
+
+# Local development signing uses Apple-issued profiles and existing Keychain keys.
+MAX_PROFILE = 4 * 1024**2
+SECURITY = '/usr/bin/security'
+CODESIGN = '/usr/bin/codesign'
+
+
+def entitlement_allowed(value, allowed):
+    if type(value) is not type(allowed):
+        return False
+    if isinstance(value, str):
+        return '*' not in value and (value == allowed or (allowed.endswith('*') and '*' not in allowed[:-1] and value.startswith(allowed[:-1])))
+    if isinstance(value, list):
+        return all(any(entitlement_allowed(item, option) for option in allowed) for item in value)
+    if isinstance(value, dict):
+        return all(key in allowed and entitlement_allowed(item, allowed[key]) for key, item in value.items())
+    return value == allowed
+
+
+def signing_profile(profile, bundle, serial, now=None):
+    """Check profile metadata; iOS still verifies Apple's actual signature."""
+    validate_bundle_id(bundle)
+    if not isinstance(profile, dict):
+        raise DeviceError('Invalid provisioning profile.')
+    expiry = profile.get('ExpirationDate')
+    if not isinstance(expiry, datetime):
+        raise DeviceError('Provisioning profile has no valid expiration date.')
+    expiry = expiry.replace(tzinfo=timezone.utc) if expiry.tzinfo is None else expiry.astimezone(timezone.utc)
+    if expiry <= (now or datetime.now(timezone.utc)):
+        raise DeviceError('Provisioning profile expired. Refresh it in Xcode.')
+    platforms = profile.get('Platform')
+    if not isinstance(platforms, list) or 'iOS' not in platforms:
+        raise DeviceError('Choose an iOS development provisioning profile.')
+    devices = profile.get('ProvisionedDevices')
+    if not isinstance(devices, list) or not any(isinstance(d, str) and d.casefold() == serial.casefold() for d in devices):
+        raise DeviceError('The provisioning profile does not authorize the connected iPhone. Register it in Xcode.')
+    grants = profile.get('Entitlements')
+    if not isinstance(grants, dict) or grants.get('get-task-allow') is not True:
+        raise DeviceError('This signing workflow requires an iOS development profile, not a distribution or enterprise profile.')
+    team = grants.get('com.apple.developer.team-identifier')
+    teams = profile.get('TeamIdentifier')
+    prefixes = profile.get('ApplicationIdentifierPrefix')
+    app_grant = grants.get('application-identifier')
+    if (not isinstance(team, str) or not re.fullmatch(r'[A-Za-z0-9]+', team)
+            or not isinstance(teams, list) or team not in teams or not isinstance(prefixes, list)
+            or not isinstance(app_grant, str) or '.' not in app_grant):
+        raise DeviceError('Provisioning profile has invalid team or app identifier metadata.')
+    prefix = app_grant.split('.', 1)[0]
+    if not re.fullmatch(r'[A-Za-z0-9]+', prefix) or prefix not in prefixes:
+        raise DeviceError('Provisioning profile has an invalid application identifier prefix.')
+    identifier = prefix + '.' + bundle
+    if not entitlement_allowed(identifier, app_grant):
+        raise DeviceError('The selected profile does not authorize that bundle ID. Enter the exact bundle identifier used in Xcode.')
+    certs = profile.get('DeveloperCertificates')
+    if not isinstance(certs, list) or not certs or not all(isinstance(c, bytes) and c for c in certs):
+        raise DeviceError('Provisioning profile contains no usable signing certificate.')
+    return identifier, team, grants, {hashlib.sha1(c).hexdigest().upper() for c in certs}
+
+
+def select_signing_identity(output, authorized):
+    matches = set(re.findall(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"(?:Apple Development|iPhone Developer):', output, flags=re.MULTILINE))
+    matches = sorted({m.upper() for m in matches} & authorized)
+    if not matches:
+        raise DeviceError('No matching Apple Development identity with a private key was found in Keychain. Sign in to Xcode and create or import the certificate for this profile.')
+    return matches[0]
+
+
+def make_entitlements(original, identifier, team, grants, allow_reduced=False):
+    """Keep only profile-authorized claims; never copy all profile capabilities."""
+    if not isinstance(original, dict):
+        raise DeviceError('Invalid existing entitlements.')
+    result = {'application-identifier': identifier, 'com.apple.developer.team-identifier': team}
+    old_id = original.get('application-identifier')
+    omitted = []
+    for key, value in original.items():
+        if key in result:
+            continue
+        if key == 'keychain-access-groups' and isinstance(value, list):
+            groups = [identifier if group == old_id else group for group in value]
+            allowed = grants.get(key, [])
+            if not isinstance(allowed, list):
+                allowed = []
+            kept = [group for group in groups if isinstance(group, str) and any(entitlement_allowed(group, grant) for grant in allowed)]
+            if len(kept) != len(groups):
+                omitted.append(key)
+            if kept:
+                result[key] = list(dict.fromkeys(kept))
+        elif key in grants and entitlement_allowed(value, grants[key]):
+            result[key] = value
+        else:
+            omitted.append(key)
+    if omitted and not allow_reduced:
+        raise DeviceError('Profile does not authorize these existing capabilities: ' + ', '.join(sorted(omitted))[:900] + '. Choose a matching profile, or explicitly allow dropping unsupported capabilities (features or app data access may break).')
+    for key, value in result.items():
+        if key not in grants or not entitlement_allowed(value, grants[key]):
+            raise DeviceError('Cannot produce profile-authorized entitlements.')
+    return result, omitted
+
+
+async def apple_tool(tool, *arguments, unsigned_ok=False):
+    """Invoke fixed Apple tools, no shell, no passwords, bounded lifetime."""
+    process = await asyncio.create_subprocess_exec(tool, *map(str, arguments),
+                                                    stdin=asyncio.subprocess.DEVNULL,
+                                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                                                    cwd=str(Path.home()))
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(), 300)
+    except BaseException:
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+        raise
+    if process.returncode:
+        detail = stderr.decode('utf-8', errors='replace')
+        if unsigned_ok and 'code object is not signed at all' in detail.casefold():
+            return b''
+        raise DeviceError(Path(tool).name + ' failed: ' + ' '.join(detail.split())[:700])
+    return stdout
+
+
+async def existing_entitlements(path):
+    raw = await apple_tool(CODESIGN, '--display', '--entitlements', '-', '--xml', path, unsigned_ok=True)
+    if not raw.strip():
+        return {}
+    try:
+        value = plistlib.loads(raw)
+    except Exception as exc:
+        raise DeviceError('Could not read existing code-signing entitlements.') from exc
+    if not isinstance(value, dict):
+        raise DeviceError('Invalid existing code-signing entitlements.')
+    return value
+
+# Read load commands solely to reject encrypted or malformed Mach-O files.
+THIN_MAGICS = {b'\xce\xfa\xed\xfe': ('<', 28), b'\xcf\xfa\xed\xfe': ('<', 32),
+               b'\xfe\xed\xfa\xce': ('>', 28), b'\xfe\xed\xfa\xcf': ('>', 32)}
+FAT_MAGICS = {b'\xca\xfe\xba\xbe': ('>', 20), b'\xca\xfe\xba\xbf': ('>', 32),
+              b'\xbe\xba\xfe\xca': ('<', 20), b'\xbf\xba\xfe\xca': ('<', 32)}
+
+
+def check_macho(path):
+    size = path.stat().st_size
+    with path.open('rb') as f:
+        magic = f.read(4)
+        if magic in FAT_MAGICS:
+            endian, width = FAT_MAGICS[magic]
+            count_data = f.read(4)
+            if len(count_data) != 4:
+                raise DeviceError('Malformed universal Mach-O.')
+            count = struct.unpack(endian + 'I', count_data)[0]
+            if not 1 <= count <= 32 or 8 + width * count > size:
+                raise DeviceError('Malformed universal Mach-O.')
+            slices = []
+            for _ in range(count):
+                entry = f.read(width)
+                offset, length = struct.unpack_from(endian + ('QQ' if width == 32 else 'II'), entry, 8)
+                if offset < 8 + width * count or length < 28 or offset + length > size:
+                    raise DeviceError('Malformed universal Mach-O slice.')
+                slices.append((offset, length))
+        elif magic in THIN_MAGICS:
+            slices = [(0, size)]
+        else:
+            raise DeviceError('Expected a Mach-O executable in the app bundle.')
+        for offset, length in slices:
+            f.seek(offset)
+            header = f.read(32)
+            kind = THIN_MAGICS.get(header[:4])
+            if kind is None:
+                raise DeviceError('Malformed Mach-O slice.')
+            endian, header_size = kind
+            if len(header) < header_size or length < header_size:
+                raise DeviceError('Truncated Mach-O header.')
+            count, commands_size = struct.unpack_from(endian + 'II', header, 16)
+            if count > 65536 or commands_size > min(length - header_size, 16 * 1024**2) or count * 8 > commands_size:
+                raise DeviceError('Malformed Mach-O load commands.')
+            f.seek(offset + header_size)
+            commands = f.read(commands_size)
+            cursor = 0
+            for _ in range(count):
+                if cursor + 8 > len(commands):
+                    raise DeviceError('Truncated Mach-O load command.')
+                command, length_cmd = struct.unpack_from(endian + 'II', commands, cursor)
+                if length_cmd < 8 or cursor + length_cmd > len(commands):
+                    raise DeviceError('Malformed Mach-O load command.')
+                if command in (0x21, 0x2c):
+                    if length_cmd < 20:
+                        raise DeviceError('Malformed Mach-O encryption metadata.')
+                    if struct.unpack_from(endian + 'I', commands, cursor + 16)[0]:
+                        raise DeviceError('This IPA contains an encrypted executable. Use an authorized unencrypted development/export build; App Manager does not remove DRM.')
+                cursor += length_cmd
+            if cursor != commands_size:
+                raise DeviceError('Malformed Mach-O load command size.')
+
+
+async def extract_for_signing(path, work, bundle):
+    inspect_ipa(path)
+    with zipfile.ZipFile(path) as archive:
+        entries = archive.infolist()
+        if len(entries) > MAX_ENTRIES or sum(i.file_size for i in entries) > MAX_EXPANDED:
+            raise DeviceError('IPA exceeds signing expansion limits.')
+        mains = [i.filename.rsplit('/', 1)[0] for i in entries if re.fullmatch(r'Payload/[^/]+\.app/Info\.plist', i.filename)]
+        if len(mains) != 1:
+            raise DeviceError('Signing requires exactly one main application bundle.')
+        prefix = mains[0]
+        seen = set()
+        # Reject special paths even in a changed archive. Only extract the main bundle.
+        for entry in entries:
+            name = entry.filename.rstrip('/')
+            if name != prefix and not name.startswith(prefix + '/'):
+                continue
+            parts = name.split('/')
+            key = unicodedata.normalize('NFD', name).casefold()
+            mode = entry.external_attr >> 16
+            if (key in seen or any(p in ('', '.', '..') for p in parts) or '\\' in name or '\x00' in name or entry.flag_bits & 1
+                    or stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFDIR)
+                    or (stat.S_ISDIR(mode) and not entry.is_dir())):
+                raise DeviceError('Signing refuses unsafe, conflicting or linked archive entries.')
+            seen.add(key)
+            destination = work.joinpath(*parts)
+            if entry.is_dir():
+                destination.mkdir(parents=True, exist_ok=True)
+                continue
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(entry) as source, destination.open('xb') as out:
+                while chunk := source.read(TRANSFER_CHUNK):
+                    out.write(chunk)
+                    await asyncio.sleep(0)
+            destination.chmod(0o755 if mode & 0o111 else 0o644)
+    app = work.joinpath(*prefix.split('/'))
+    info = plistlib.loads((app / 'Info.plist').read_bytes())
+    if not isinstance(info, dict) or info.get('CFBundleIdentifier') != bundle:
+        raise DeviceError('IPA changed since selection. Choose it again.')
+    return app, info
+
+
+def executable_path(bundle, info):
+    name = info.get('CFBundleExecutable') if isinstance(info, dict) else None
+    if not isinstance(name, str) or not name or name in ('.', '..') or '/' in name or '\\' in name:
+        raise DeviceError('Invalid bundle executable name.')
+    path = bundle / name
+    if not path.is_file() or path.is_symlink():
+        raise DeviceError('Bundle executable not found.')
+    check_macho(path)
+    path.chmod(0o755)
+    return path
+
+
+def code_to_sign(app, info):
+    main = executable_path(app, info)
+    expected = {main}
+    nested = []
+    for path in app.rglob('*'):
+        suffix = path.suffix.casefold()
+        if path.is_dir() and suffix in ('.app', '.appex', '.xpc', '.plugin', '.systemextension'):
+            raise DeviceError('Nested apps and extensions require their own profiles and are not supported by this version.')
+        if path.is_dir() and suffix == '.framework':
+            plist = path / 'Info.plist'
+            if not plist.is_file() or plist.stat().st_size > MAX_PLIST:
+                raise DeviceError('Unsupported framework bundle layout.')
+            data = plistlib.loads(plist.read_bytes())
+            expected.add(executable_path(path, data))
+            nested.append(path)
+        elif path.is_file() and suffix == '.dylib':
+            check_macho(path);path.chmod(0o755);expected.add(path);nested.append(path)
+    for path in app.rglob('*'):
+        if path.is_file() and path not in expected:
+            with path.open('rb') as f:
+                magic = f.read(4)
+            if magic in THIN_MAGICS or magic in FAT_MAGICS:
+                raise DeviceError('Unsupported additional executable in the app bundle. Sign it with its own build workflow.')
+    return sorted(nested, key=lambda p: (-len(p.parts), str(p)))
+
+
+async def sign_ipa(args, serial):
+    if sys.platform != 'darwin':
+        raise DeviceError('IPA signing requires macOS security and codesign tools.')
+    source, profile_path, output = Path(args.path), Path(args.profile), Path(args.output)
+    new_bundle = validate_bundle_id(args.new_bundle)
+    if not profile_path.is_file() or profile_path.suffix.lower() != '.mobileprovision' or not 0 < profile_path.stat().st_size <= MAX_PROFILE:
+        raise DeviceError('Choose a valid .mobileprovision file from Xcode.')
+    if output.suffix.lower() != '.ipa' or output.exists() or output.is_symlink() or output.resolve() == source.resolve() or not output.parent.is_dir():
+        raise DeviceError('Choose a new .ipa output filename in an existing folder. The original is never overwritten.')
+    with tempfile.TemporaryDirectory(prefix='iphonemirror-sign-') as temporary:
+        work = Path(temporary)
+        profile_copy = work / 'selected.mobileprovision'
+        with profile_path.open('rb') as f:
+            profile_data = f.read(MAX_PROFILE + 1)
+        if not 0 < len(profile_data) <= MAX_PROFILE:
+            raise DeviceError('Provisioning profile exceeds size limit.')
+        profile_copy.write_bytes(profile_data)
+        emit('progress', text='Checking provisioning profile and Keychain…')
+        try:
+            profile = plistlib.loads(await apple_tool(SECURITY, 'cms', '-D', '-i', profile_copy))
+        except plistlib.InvalidFileException as exc:
+            raise DeviceError('Could not decode the provisioning profile.') from exc
+        identifier, team, grants, certificates = signing_profile(profile, new_bundle, serial)
+        identities = (await apple_tool(SECURITY, 'find-identity', '-v', '-p', 'codesigning')).decode('utf-8', errors='replace')
+        identity = select_signing_identity(identities, certificates)
+        emit('progress', text='Preparing a private copy of the IPA…')
+        app, info = await extract_for_signing(source, work, args.bundle)
+        nested = code_to_sign(app, info)
+        original = await existing_entitlements(app)
+        entitlements, omitted = make_entitlements(original, identifier, team, grants, args.allow_reduced)
+        for path in nested:
+            if await existing_entitlements(path):
+                raise DeviceError('An embedded library or framework has its own entitlements; this signing workflow does not change them.')
+        info['CFBundleIdentifier'] = new_bundle
+        (app / 'Info.plist').write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
+        (app / 'embedded.mobileprovision').write_bytes(profile_data)
+        entitlements_path = work / 'entitlements.plist'
+        entitlements_path.write_bytes(plistlib.dumps(entitlements))
+        emit('progress', text='Signing frameworks and application with Apple Development…')
+        for path in nested:
+            await apple_tool(CODESIGN, '--force', '--sign', identity, '--timestamp=none', path)
+        await apple_tool(CODESIGN, '--force', '--sign', identity, '--timestamp=none', '--generate-entitlement-der', '--entitlements', entitlements_path, app)
+        await apple_tool(CODESIGN, '--verify', '--deep', '--strict', app)
+        if await existing_entitlements(app) != entitlements:
+            raise DeviceError('Signed entitlements differ from the approved set. No IPA was saved.')
+        emit('progress', text='Saving signed IPA copy…')
+        fd, filename = tempfile.mkstemp(prefix='.iphonemirror-', suffix='.ipa', dir=output.parent)
+        os.close(fd)
+        staged = Path(filename)
+        try:
+            with zipfile.ZipFile(staged, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+                for path in sorted(app.rglob('*')):
+                    if path.is_dir():
+                        continue
+                    archive.write(path, path.relative_to(work).as_posix())
+                    await asyncio.sleep(0)
+            metadata = inspect_ipa(staged)
+            if metadata['bundleID'] != new_bundle or not metadata['profile'] or not metadata['resources']:
+                raise DeviceError('Signed archive validation failed. No IPA was saved.')
+            os.link(staged, output)  # Atomic publication, no overwrite.
+        finally:
+            staged.unlink(missing_ok=True)
+        emit('ipa', ipa=metadata)
+        emit('progress', text='Signed copy saved locally.' + (' Some unsupported capabilities were removed with your approval.' if omitted else ''))
 
 
 def choose_usb(devices, expected=None):
@@ -221,7 +564,7 @@ async def run_action(args):
     from pymobiledevice3.lockdown import create_using_usbmux
     from pymobiledevice3.services.installation_proxy import InstallationProxyService
     from pymobiledevice3.services.streaming_zip_conduit import StreamingZipConduitService
-    if args.action in ('install', 'uninstall') and not args.device:
+    if args.action in ('install', 'uninstall', 'sign') and not args.device:
         raise DeviceError('Refresh device information before changing installed apps.')
     serial = choose_usb(await asyncio.wait_for(list_devices(), 5), args.device)
     candidate = inspect_ipa(args.path) if args.action == 'install' else None
@@ -244,7 +587,9 @@ async def run_action(args):
         def progress(percent):
             if isinstance(percent, (int, float)) and 0 <= percent <= 100:
                 emit('progress', text='Installing on iPhone…' if args.action == 'install' else 'Removing app…', percent=float(percent))
-        if args.action == 'install':
+        if args.action == 'sign':
+            await sign_ipa(args, serial)
+        elif args.action == 'install':
             if args.streaming:
                 # Explicit advanced CLI mode only: streaming is not byte-for-byte
                 # verification of the original archive. Never fall back automatically.
@@ -266,7 +611,7 @@ async def run_action(args):
 
 async def with_parent(args):
     task = asyncio.create_task(run_action(args))
-    limit = 1800 if args.action == 'install' else 120
+    limit = 1800 if args.action in ('install', 'sign') else 120
     deadline = asyncio.get_running_loop().time() + limit
     try:
         while not task.done():
@@ -303,7 +648,7 @@ def describe_error(exc, action):
     if kind in ('AppInstallError', 'StreamingZipConduitError', 'InstallCoordinationError'):
         if any(code in lower for code in ('applicationverificationfailed', '0xe8008001', '0xe8008015', '0xe8008018', 'provisioning profile', 'signature', 'code signing', 'entitlement')):
             hint = ('iOS could not verify the existing signature, provisioning profile or entitlements. '
-                    'Use an IPA legitimately signed for this iPhone. App Manager cannot sign or renew it.')
+                    'Use an IPA legitimately signed for this iPhone. Choose Sign IPA with a matching development profile and Keychain identity; automatic renewal is not supported.')
         elif any(code in lower for code in ('nospace', 'notenoughspace', 'not enough space', 'disk space', 'out of space')):
             hint = 'Free storage on the iPhone before installing again.'
         elif any(code in lower for code in ('minimumosversion', 'minimum os', 'incompatible', 'unsupported architecture', 'not supported')):
@@ -313,6 +658,8 @@ def describe_error(exc, action):
         else:
             hint = 'Check the original installer error below. Refresh the app list before retrying; the previous operation may have changed the device.'
         return hint + '\n\nDevice error: ' + detail
+    if action == 'sign':
+        return 'Could not sign the local IPA copy. Check the profile, Keychain identity and output folder.\n\nError: ' + detail
     if isinstance(exc, PermissionError):
         hint = 'The app cannot access the selected file or a required local directory. Choose a readable local IPA and check macOS Files and Folders permissions.'
     elif isinstance(exc, TimeoutError) or kind.endswith('TimeoutError'):
@@ -332,10 +679,14 @@ def describe_error(exc, action):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall'])
+    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign'])
     parser.add_argument('--path')
     parser.add_argument('--device')
     parser.add_argument('--bundle')
+    parser.add_argument('--profile')
+    parser.add_argument('--output')
+    parser.add_argument('--new-bundle')
+    parser.add_argument('--allow-reduced', action='store_true')
     parser.add_argument('--developer', action='store_true')
     parser.add_argument('--streaming', action='store_true')
     parser.add_argument('--parent', type=int, default=0)
@@ -355,10 +706,12 @@ def main(argv=None):
                                             AfcService.stat, AfcService.rm_single)):
                 raise DeviceError('Missing device-manager library entrypoints.')
         else:
-            if args.action in ('inspect', 'install') and not args.path:
+            if args.action in ('inspect', 'install', 'sign') and not args.path:
                 raise DeviceError('Choose an IPA file.')
-            if args.action in ('install', 'uninstall') and not args.bundle:
+            if args.action in ('install', 'uninstall', 'sign') and not args.bundle:
                 raise DeviceError('Missing application identifier.')
+            if args.action == 'sign' and not (args.profile and args.output and args.new_bundle):
+                raise DeviceError('Choose a profile, new IPA output and matching bundle identifier.')
             # Never inherit a remote device override from a shell environment.
             for key in tuple(os.environ):
                 if key.startswith('PYMOBILEDEVICE3_'):
