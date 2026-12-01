@@ -1,3 +1,9 @@
+# 1.6.1
+
+- Add a one-time Signing Setup access test using the exact Apple Development identity, on a disposable local executable. Explain the macOS Always Allow option for codesign before signing an IPA. Never collect passwords, export keys, change Keychain ACLs, or unlock the Keychain automatically.
+- Remember only the tested certificate fingerprint and team, after a successful signing test. Automatically test newly selected identities before Quick Install; prefer that key for compatible profiles and local signing. A profile may require a different key, and macOS or Xcode can still request authorization.
+- No changes to USB, mirroring, free signing limits or existing entitlement checks.
+
 # 1.6.0
 
 - Add Quick Install: drop an IPA, confirm the device and development team, then automatically select or request a profile, sign a temporary copy, verify and install it. Stable per-app/team development IDs avoid sharing an unrelated test project ID.

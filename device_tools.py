@@ -17,6 +17,7 @@ import os
 import plistlib
 import re
 import signal
+import shutil
 import sys
 import stat
 import struct
@@ -159,12 +160,12 @@ def signing_profile(profile, bundle, serial, now=None):
     return identifier, team, grants, {hashlib.sha1(c).hexdigest().upper() for c in certs}
 
 
-def select_signing_identity(output, authorized):
+def select_signing_identity(output, authorized, preferred=None):
     matches = set(re.findall(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"(?:Apple Development|iPhone Developer):', output, flags=re.MULTILINE))
     matches = sorted({m.upper() for m in matches} & authorized)
     if not matches:
         raise DeviceError('No matching Apple Development identity with a private key was found in Keychain. Sign in to Xcode and create or import the certificate for this profile.')
-    return matches[0]
+    return preferred if preferred in matches else matches[0]
 
 
 def make_entitlements(original, identifier, team, grants, allow_reduced=False):
@@ -395,7 +396,7 @@ def quick_bundle_id(bundle, team):
     return f'com.iphonemirror.personal.{team.lower()}.a{digest}'
 
 
-def certificate_teams(identities, pem_data):
+def certificate_teams(identities, pem_data, preferred=None):
     from cryptography import x509
     from cryptography.x509.oid import NameOID
     import ssl
@@ -412,20 +413,53 @@ def certificate_teams(identities, pem_data):
             if len(units) != 1 or not TEAM_ID.fullmatch(units[0].value):
                 continue
             team = units[0].value
-            teams[team] = dict(id=team, name=valid[fingerprint][:180])
+            if (team not in teams or fingerprint == preferred
+                    or (teams[team]['identity'] != preferred and fingerprint < teams[team]['identity'])):
+                teams[team] = dict(id=team, name=valid[fingerprint][:180], identity=fingerprint)
         except (ValueError, UnicodeError, TypeError):
             continue
     return [teams[key] for key in sorted(teams)]
 
 
-async def signing_teams():
+async def signing_teams(preferred=None):
     if sys.platform != 'darwin':
         raise DeviceError('Quick Install requires macOS and Apple Development signing.')
     identities = (await apple_tool(SECURITY, 'find-identity', '-v', '-p', 'codesigning')).decode('utf-8', errors='replace')
     if not IDENTITY_RE.search(identities):
         return []
     certs = await apple_tool(SECURITY, 'find-certificate', '-a', '-p')
-    return certificate_teams(identities, certs)
+    return certificate_teams(identities, certs, preferred)
+
+
+async def signing_probe(identity):
+    """Exercise the same codesign/private-key path on a disposable executable.
+
+    Do not run the probe, export keys, unlock a keychain, change any ACL, or
+    collect a password. Only the OS can grant or remember key access.
+    """
+    with tempfile.TemporaryDirectory(prefix='iphonemirror-signing-check-') as temporary:
+        probe = Path(temporary) / 'SigningCheck'
+        shutil.copyfile('/usr/bin/true', probe)
+        probe.chmod(0o700)
+        await apple_tool(CODESIGN, '--force', '--sign', identity, '--timestamp=none',
+                         '--identifier', 'local.iphonemirror.signing-check', probe)
+        await apple_tool(CODESIGN, '--verify', '--strict', probe)
+
+
+async def authorize_signing(team, identity):
+    # Use only the exact currently selected Apple Development identity. Do not
+    # allow arbitrary identities, ad-hoc signatures, or other Keychain items.
+    if (not isinstance(team, str) or not TEAM_ID.fullmatch(team)
+            or not isinstance(identity, str) or not re.fullmatch(r'[0-9A-F]{40}', identity)):
+        raise DeviceError('Invalid signing identity. Open Signing Setup again.')
+    if not any(row['id'] == team and row['identity'] == identity for row in await signing_teams(identity)):
+        raise DeviceError('The selected signing identity changed. Open Signing Setup again.')
+    emit('progress', text='Testing signing access. If macOS asks, choose Always Allow for codesign and this Apple Development key.')
+    try:
+        await signing_probe(identity)
+    except (DeviceError, OSError, TimeoutError) as exc:
+        raise DeviceError('Signing access test failed. Unlock your login Keychain if needed and allow codesign to use the selected Apple Development private key in the macOS dialog. Run Setup again. No IPA was signed or installed.\n\n' + str(exc)) from exc
+    emit('progress', text='Signing access test passed. macOS controls future authorization.')
 
 
 def profile_directories(home=None):
@@ -434,7 +468,7 @@ def profile_directories(home=None):
             home / 'Library/MobileDevice/Provisioning Profiles']
 
 
-async def matching_cached_profile(bundle, team, serial, directories=None):
+async def matching_cached_profile(bundle, team, serial, directories=None, preferred=None):
     # Only profiles authorizing this exact generated ID, this device and a
     # locally usable certificate qualify. Prefer exact and newest profiles.
     identities = (await apple_tool(SECURITY, 'find-identity', '-v', '-p', 'codesigning')).decode('utf-8', errors='replace')
@@ -453,7 +487,7 @@ async def matching_cached_profile(bundle, team, serial, directories=None):
                 select_signing_identity(identities, certs)
                 expiry = profile['ExpirationDate']
                 expiry = expiry.replace(tzinfo=timezone.utc) if expiry.tzinfo is None else expiry.astimezone(timezone.utc)
-                eligible.append((not grants['application-identifier'].endswith('*'), expiry, str(path), path))
+                eligible.append((not grants['application-identifier'].endswith('*'), preferred in certs, expiry, str(path), path))
             except (DeviceError, ValueError, OSError, TypeError, KeyError, plistlib.InvalidFileException):
                 continue
     return max(eligible)[-1] if eligible else None
@@ -514,10 +548,10 @@ def provision_command(work, project, bundle, team=None, serial=None):
     return args
 
 
-async def get_quick_profile(work, bundle, team, serial):
+async def get_quick_profile(work, bundle, team, serial, preferred=None):
     if not any(t['id'] == team for t in await signing_teams()):
         raise DeviceError('The selected development team no longer has a valid Keychain identity. Open Signing Setup.')
-    cached = await matching_cached_profile(bundle, team, serial)
+    cached = await matching_cached_profile(bundle, team, serial, preferred=preferred)
     if cached is not None:
         emit('progress', text='Using a matching, unexpired Xcode profile…')
         return cached
@@ -542,6 +576,12 @@ async def quick_install(args, serial, list_devices, connect, progress):
     target_bundle = quick_bundle_id(args.bundle, args.team)
     if not args.approve_provisioning:
         raise DeviceError('Confirm Quick Install and Apple provisioning before continuing.')
+    preferred = getattr(args, 'preferred_identity', None)
+    if preferred is not None:
+        if not isinstance(preferred, str) or not re.fullmatch(r'[0-9A-F]{40}', preferred):
+            raise DeviceError('Invalid signing identity. Open Signing Setup again.')
+        if not any(row['id'] == args.team and row['identity'] == preferred for row in await signing_teams(preferred)):
+            raise DeviceError('The selected signing identity changed. Open Signing Setup again.')
     if inspect_ipa(args.path)['bundleID'] != args.bundle:
         raise DeviceError('IPA changed since inspection. Choose it again.')
     with tempfile.TemporaryDirectory(prefix='iphonemirror-quick-') as temporary:
@@ -551,8 +591,8 @@ async def quick_install(args, serial, list_devices, connect, progress):
                                      new_bundle=target_bundle, allow_reduced=args.allow_reduced)
         async def provide_profile(work):
             choose_usb(await asyncio.wait_for(list_devices(), 5), serial)
-            return await get_quick_profile(work, target_bundle, args.team, serial)
-        candidate = await sign_ipa(signing, serial, profile_provider=provide_profile, required_team=args.team, report=False)
+            return await get_quick_profile(work, target_bundle, args.team, serial, preferred=preferred)
+        candidate = await sign_ipa(signing, serial, profile_provider=provide_profile, required_team=args.team, report=False, preferred_identity=preferred)
         if not candidate or candidate['bundleID'] != target_bundle or not candidate['profile'] or not candidate['resources']:
             raise DeviceError('Local signing did not produce the expected IPA. No install was requested.')
         choose_usb(await asyncio.wait_for(list_devices(), 5), serial)
@@ -565,7 +605,7 @@ async def quick_install(args, serial, list_devices, connect, progress):
             await verified_install(lockdown, signed, candidate, True, serial, list_devices, progress)
 
 
-async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, report=True):
+async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, report=True, preferred_identity=None):
     if sys.platform != 'darwin':
         raise DeviceError('IPA signing requires macOS security and codesign tools.')
     source, output = Path(args.path), Path(args.output)
@@ -599,8 +639,12 @@ async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, r
         if required_team is not None and team != required_team:
             raise DeviceError('Xcode returned a profile for another development team. No IPA was signed.')
         identities = (await apple_tool(SECURITY, 'find-identity', '-v', '-p', 'codesigning')).decode('utf-8', errors='replace')
-        identity = select_signing_identity(identities, certificates)
+        identity = select_signing_identity(identities, certificates, preferred_identity)
         entitlements, omitted = make_entitlements(original, identifier, team, grants, args.allow_reduced)
+        if preferred_identity is not None and identity != preferred_identity:
+            # Xcode may choose another valid certificate. Do not silently use an
+            # unauthorized key or claim that its Keychain approval was remembered.
+            emit('progress', text='The profile requires another signing key. macOS may ask for its access permission.')
         info['CFBundleIdentifier'] = new_bundle
         (app / 'Info.plist').write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
         (app / 'embedded.mobileprovision').write_bytes(profile_data)
@@ -759,7 +803,10 @@ async def run_action(args):
         emit('ipa', ipa=inspect_ipa(args.path))
         return
     if args.action == 'teams':
-        emit('teams', teams=await signing_teams())
+        emit('teams', teams=await signing_teams(getattr(args, 'preferred_identity', None)))
+        return
+    if args.action == 'authorize-signing':
+        await authorize_signing(args.team, args.preferred_identity)
         return
     from pymobiledevice3.usbmux import list_devices
     from pymobiledevice3.lockdown import create_using_usbmux
@@ -893,7 +940,7 @@ def describe_error(exc, action):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'quick-install'])
+    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'quick-install', 'authorize-signing'])
     parser.add_argument('--path')
     parser.add_argument('--device')
     parser.add_argument('--bundle')
@@ -901,6 +948,7 @@ def main(argv=None):
     parser.add_argument('--output')
     parser.add_argument('--new-bundle')
     parser.add_argument('--team')
+    parser.add_argument('--preferred-identity')
     parser.add_argument('--approve-provisioning', action='store_true')
     parser.add_argument('--allow-reduced', action='store_true')
     parser.add_argument('--developer', action='store_true')

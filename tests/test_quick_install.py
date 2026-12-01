@@ -20,7 +20,7 @@ from test_signing import profile, ipa, BUNDLE, TEAM, IDENTITY
 
 SERIAL = 'DEVICE-A'
 TARGET = dt.quick_bundle_id(BUNDLE, TEAM)
-TEAM_ROW = dict(id=TEAM, name='Apple Development: Test')
+TEAM_ROW = dict(id=TEAM, name='Apple Development: Test', identity=IDENTITY)
 IDENTITIES = f'  1) {IDENTITY} "Apple Development: Test"\n  1 valid identities found\n'
 
 
@@ -54,9 +54,22 @@ class QuickIdentity(unittest.TestCase):
         cert=types.SimpleNamespace(subject=types.SimpleNamespace(get_attributes_for_oid=lambda _: [types.SimpleNamespace(value=TEAM)]))
         mock_x509=types.SimpleNamespace(load_der_x509_certificate=lambda _:cert)
         with patch.dict(sys.modules,{'cryptography':types.SimpleNamespace(x509=mock_x509),'cryptography.x509':mock_x509,'cryptography.x509.oid':types.SimpleNamespace(NameOID=types.SimpleNamespace(ORGANIZATIONAL_UNIT_NAME='OU'))}):
-            self.assertEqual(dt.certificate_teams(f'1) {fp} "Apple Development: Test"',pem),[TEAM_ROW])
+            self.assertEqual(dt.certificate_teams(f'1) {fp} "Apple Development: Test"',pem),[dict(TEAM_ROW,identity=fp)])
             self.assertEqual(dt.certificate_teams(f'1) {fp} "Apple Distribution: Test"',pem),[])
             self.assertEqual(dt.certificate_teams(IDENTITIES,pem),[])
+    def test_remembered_certificate_survives_another_valid_identity(self):
+        ders=[b'first certificate',b'second certificate']
+        fingerprints=[hashlib.sha1(der).hexdigest().upper() for der in ders]
+        preferred=max(fingerprints)
+        pem=b'\n'.join(b'-----BEGIN CERTIFICATE-----\n'+base64.b64encode(der)+b'\n-----END CERTIFICATE-----' for der in ders)
+        identities='\n'.join(f'{i+1}) {fp} "Apple Development: Test"' for i,fp in enumerate(fingerprints))
+        cert=types.SimpleNamespace(subject=types.SimpleNamespace(get_attributes_for_oid=lambda _: [types.SimpleNamespace(value=TEAM)]))
+        mock_x509=types.SimpleNamespace(load_der_x509_certificate=lambda _:cert)
+        modules={'cryptography':types.SimpleNamespace(x509=mock_x509),'cryptography.x509':mock_x509,'cryptography.x509.oid':types.SimpleNamespace(NameOID=types.SimpleNamespace(ORGANIZATIONAL_UNIT_NAME='OU'))}
+        with patch.dict(sys.modules,modules):
+            self.assertEqual(dt.certificate_teams(identities,pem,preferred)[0]['identity'],preferred)
+            self.assertEqual(dt.certificate_teams(identities,pem)[0]['identity'],min(fingerprints))
+            self.assertEqual(dt.certificate_teams(identities,pem,'A'*40)[0]['identity'],min(fingerprints))
     def test_project_is_fixed_and_shared(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);p=dt.make_provision_project(root)
@@ -149,6 +162,16 @@ class QuickFlow(unittest.IsolatedAsyncioTestCase):
         await self.run_quick();self.sign.assert_awaited_once();self.verify.assert_awaited_once();self.connect.assert_awaited_once()
         self.assertEqual(self.verify.await_args.args[1],self.out);self.assertTrue(self.verify.await_args.args[3]);self.assertEqual(self.verify.await_args.args[4],SERIAL)
         self.assertFalse(self.out.exists());self.assertEqual(self.source.read_bytes(),self.before)
+    async def test_preferred_identity_is_passed_to_signing(self):
+        self.args.preferred_identity=IDENTITY
+        with patch.object(dt,'signing_teams',AsyncMock(return_value=[TEAM_ROW])):
+            await self.run_quick()
+        self.assertEqual(self.sign.await_args.kwargs['preferred_identity'],IDENTITY)
+    async def test_changed_preferred_identity_no_sign_or_install(self):
+        self.args.preferred_identity='A'*40
+        with patch.object(dt,'signing_teams',AsyncMock(return_value=[TEAM_ROW])):
+            with self.assertRaisesRegex(dt.DeviceError,'identity changed'):await self.run_quick()
+        self.sign.assert_not_awaited();self.verify.assert_not_awaited()
     async def test_no_confirmation_no_sign(self):
         self.args.approve_provisioning=False
         with self.assertRaisesRegex(dt.DeviceError,'Confirm'):await self.run_quick()

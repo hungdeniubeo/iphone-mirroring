@@ -27,7 +27,7 @@ private struct ManagerIPA: Decodable {
 }
 
 private struct ManagerTeam: Decodable {
-    let id:String, name:String
+    let id:String, name:String, identity:String
 }
 private struct ManagerEvent: Decodable {
     let event:String
@@ -89,6 +89,7 @@ private struct ManagerEvent: Decodable {
     private var chooseButton:NSButton!, quickButton:NSButton!, setupButton:NSButton!, advancedButton:NSButton!, removeButton:NSButton!, refreshButton:NSButton!, doneButton:NSButton!, errorButton:NSButton!
     private var teams=[ManagerTeam]()
     private let teamPreference="iPhoneMirror.quickSigningTeam.v1"
+    private let signingTestPreference="iPhoneMirror.signingTestIdentity.v1"
     private var canChangeIPA:Bool {!busy && device != nil && ipa != nil && ipaURL != nil}
     private var lastFailure:(action:String,message:String)?
     private var apps=[ManagerApp](), visibleApps=[ManagerApp](), device:ManagerDevice?, ipa:ManagerIPA?, ipaURL:URL?
@@ -149,7 +150,7 @@ private struct ManagerEvent: Decodable {
         quickButton.bezelColor = .systemBlue
         quickButton.toolTip="Automatically provision, sign and install the selected IPA on this iPhone"
         setupButton=button("Setup…",NSRect(x:8,y:8,width:104,height:28),#selector(setupSigning(_:)))
-        setupButton.toolTip="Set up or change your Apple Development signing team"
+        setupButton.toolTip="Test Keychain access once for your Apple Development signing team"
         advancedButton=button("Advanced…",NSRect(x:114,y:8,width:102,height:28),#selector(showAdvanced(_:)))
         advancedButton.toolTip="Manually sign with a profile or install an already-signed IPA"
         drop.accept={[weak self] url in self?.inspect(url,quick:true)}
@@ -270,9 +271,32 @@ private struct ManagerEvent: Decodable {
     @objc private func setupSigning(_ sender:Any?){
         withSigningTeam(force:true){[weak self] team in
             guard let self=self else{return}
+            let alert=NSAlert();alert.messageText="One-time signing setup"
+            alert.informativeText="iPhoneMirror will sign and verify a disposable local executable using the selected Apple Development key. If macOS asks for access, select Always Allow for codesign and this key only. Do not enter a password in iPhoneMirror. Keychain may ask again after a key or system change. No IPA will be installed during this test."
+            alert.addButton(withTitle:"Test Signing");alert.addButton(withTitle:"Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else{return}
+            self.authorizeSigning(team,force:true){[weak self] in
+                guard let self=self else{return}
+                self.status.stringValue="Signing access test passed"
+                self.status.toolTip="Your preferred signing identity is remembered. macOS manages future access; Xcode and device prompts may still appear."
+            }
+        }
+    }
+    private func signingTestNeeded(_ team:ManagerTeam)->Bool {
+        UserDefaults.standard.string(forKey:teamPreference) != team.id ||
+        UserDefaults.standard.string(forKey:signingTestPreference) != team.identity
+    }
+    private func authorizeSigning(_ team:ManagerTeam,force:Bool=false,completion:@escaping ()->Void){
+        guard !busy else{return}
+        if !force,!signingTestNeeded(team){completion();return}
+        // A prior test is not a permanent Keychain permission. Save only public
+        // identity metadata after the actual test succeeds; never save a password.
+        UserDefaults.standard.removeObject(forKey:signingTestPreference)
+        run("authorize-signing",arguments:["--team",team.id,"--preferred-identity",team.identity]){[weak self] ok in
+            guard let self=self,ok else{return}
             UserDefaults.standard.set(team.id,forKey:self.teamPreference)
-            self.status.stringValue="Signing team ready · \(team.id)"
-            self.status.toolTip="Quick Install uses this development team. Xcode can request a device profile when necessary."
+            UserDefaults.standard.set(team.identity,forKey:self.signingTestPreference)
+            completion()
         }
     }
     private func showSetupHelp(){
@@ -288,7 +312,9 @@ private struct ManagerEvent: Decodable {
     private func withSigningTeam(force:Bool=false,completion:@escaping (ManagerTeam)->Void){
         guard !busy else{return}
         teams=[]
-        run("teams",arguments:[]){[weak self] ok in
+        let preferred=UserDefaults.standard.string(forKey:signingTestPreference)
+        let arguments=preferred.map{["--preferred-identity",$0]} ?? []
+        run("teams",arguments:arguments){[weak self] ok in
             guard let self=self,ok else{return}
             guard !self.teams.isEmpty else{self.showSetupHelp();return}
             let remembered=UserDefaults.standard.string(forKey:self.teamPreference)
@@ -311,6 +337,9 @@ private struct ManagerEvent: Decodable {
             guard let self=self,self.canChangeIPA,self.device?.id==target.id,self.ipaURL==url else{return}
             let alert=NSAlert();alert.messageText="Install \(package.name)?"
             alert.informativeText="iPhone: \(target.name) · iOS \(target.ios)\nSigning team: \(team.id)\n\nQuick Install will use Xcode to create or update a development App ID and device profile if needed, sign a temporary copy, and install it. Each original bundle ID gets its own stable development ID; reinstalling the same app may replace it. Only use IPAs you are authorized to sign. Free Personal Team apps expire after 7 days and are subject to Apple limits."
+            if self.signingTestNeeded(team) {
+                alert.informativeText += "\n\nFirst-time signing access test: if macOS asks, choose Always Allow for codesign and your selected Apple Development key. iPhoneMirror never stores your password."
+            }
             let accessory=NSView(frame:NSRect(x:0,y:0,width:340,height:24))
             let reduced=NSButton(checkboxWithTitle:"Allow removing unsupported capabilities",target:nil,action:nil)
             reduced.frame=accessory.bounds;reduced.state = .off
@@ -318,12 +347,15 @@ private struct ManagerEvent: Decodable {
             accessory.addSubview(reduced);alert.accessoryView=accessory
             alert.addButton(withTitle:"Sign & Install");alert.addButton(withTitle:"Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else{return}
-            UserDefaults.standard.set(team.id,forKey:self.teamPreference)
-            var arguments=["--path",url.path,"--device",target.id,"--bundle",package.bundleID,"--team",team.id,"--approve-provisioning"]
+            var arguments=["--path",url.path,"--device",target.id,"--bundle",package.bundleID,"--team",team.id,"--preferred-identity",team.identity,"--approve-provisioning"]
             if reduced.state == .on {arguments.append("--allow-reduced")}
-            self.run("quick-install",arguments:arguments){[weak self] ok in
-                guard let self=self else{return}
-                if ok {self.refresh(note:"Quick Install complete")}else{self.invalidateDevice()}
+            let approvedArguments=arguments
+            self.authorizeSigning(team){[weak self] in
+                guard let self=self,self.canChangeIPA,self.device?.id==target.id,self.ipaURL==url else{return}
+                self.run("quick-install",arguments:approvedArguments){[weak self] ok in
+                    guard let self=self else{return}
+                    if ok {self.refresh(note:"Quick Install complete")}else{self.invalidateDevice()}
+                }
             }
         }
     }
@@ -446,6 +478,7 @@ private struct ManagerEvent: Decodable {
         switch action {
         case "quick-install":return "Quick Install failed"
         case "teams":return "Signing setup failed"
+        case "authorize-signing":return "Signing access test failed"
         case "sign":return "IPA signing failed"
         case "install":return "IPA installation failed"
         case "inspect":return "Could not read IPA"

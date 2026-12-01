@@ -98,3 +98,9 @@ A release is not considered hardware-validated until these results are recorded.
 - Cancel the confirmation: no profile issuance or installation. Switch/remove the phone during signing: installation must not proceed. Check wrong team, unavailable certificates, Xcode missing or license/setup incomplete, wrong iOS support, denied Keychain access and expired Apple Account session. Copy the original error and confirm no automatic retry.
 - Check encrypted or nested-extension IPA rejection and unsupported capability refusal. Test explicit capability reduction only with a package you control and confirm any affected features. Test Advanced manual signing and install-as-is; the main Install button must use a freshly manually signed selection without re-signing it.
 - On macOS CI the unsigned project smoke test must build successfully with no credentials or device; this does not establish account provisioning or real-device success.
+
+## One-time signing access (v1.6.1)
+
+- Use an authorized test Apple Development certificate on a clean Mac. Click Setup, choose the team, then Test Signing. Confirm the macOS dialog identifies codesign and the selected private key; choose Always Allow. Check that no IPA is installed and the test passes.
+- Drop a compatible test IPA with a framework. Confirm the same identity is used where profile-compatible; check whether macOS asks again. Drop a second test IPA. Confirm no password is requested by iPhoneMirror. Do not treat a successful access test as proof of permanent ACL approval.
+- Deny signing access or lock Keychain, then rerun Setup. Confirm failure stops Quick Install before any IPA installation, and no password is stored. Repeat after a certificate change; the new key must be tested again. Check Xcode account/device prompts and a profile that authorizes a different valid identity separately.
