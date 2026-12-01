@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 // The pinned server transports [BE32 length including type][type][payload].
 // Buffer only incomplete records, compact once per input chunk, never append

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 // Each case is independently counted, with its own failure context.
 // No device, decoder or AppKit is required for these protocol tests.
