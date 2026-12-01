@@ -229,15 +229,23 @@ test("phone-stage/tiny-bounds") {
 }
 // The compact default must not depend on the phone aspect or an old window frame.
 for (name,visible,expected) in [
-    ("large",CGSize(width:1920,height:1080),CGSize(width:420,height:640)),
-    ("standard",CGSize(width:900,height:900),CGSize(width:420,height:640)),
-    ("short",CGSize(width:1280,height:700),CGSize(width:420,height:626)),
-    ("narrow",CGSize(width:400,height:900),CGSize(width:376,height:640)),
+    ("large",CGSize(width:1920,height:1080),CGSize(width:360,height:640)),
+    ("standard",CGSize(width:900,height:900),CGSize(width:360,height:640)),
+    ("short",CGSize(width:1280,height:700),CGSize(width:360,height:626)),
+    ("narrow",CGSize(width:376,height:900),CGSize(width:352,height:640)),
     ("minimum",CGSize(width:320,height:400),CGSize(width:344,height:440)),
-    ("invalid",CGSize(width:CGFloat.nan,height:CGFloat.infinity),CGSize(width:420,height:640))
+    ("invalid",CGSize(width:CGFloat.nan,height:CGFloat.infinity),CGSize(width:360,height:640))
 ] {
     test("window-layout/\(name)") {
         try expect(MirrorWindowLayout.preferredSize(visible:visible)==expected,"incorrect compact window size")
+    }
+}
+// At the same stage height the narrower window must not shrink a portrait preview.
+test("window-layout/narrower-portrait-preserves-preview") {
+    for dimensions in [PhoneStageLayout.defaultSize,CGSize(width:1284,height:2778),CGSize(width:750,height:1334)] {
+        let old=PhoneStageLayout.screen(in:CGRect(x:0,y:0,width:412,height:540),size:dimensions)
+        let new=PhoneStageLayout.screen(in:CGRect(x:0,y:0,width:352,height:540),size:dimensions)
+        try expect(abs(old.width-new.width)<0.000001 && abs(old.height-new.height)<0.000001,"portrait preview shrank")
     }
 }
 print("Swift protocol: \(passed) passed, \(failed) failed")

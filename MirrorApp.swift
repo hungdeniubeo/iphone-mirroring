@@ -319,7 +319,7 @@ private final class MirrorPhoneStage:NSView {
         clipLabel.stringValue=text;clipLabel.toolTip=text
     }
     private func makeWindow(present: Bool = true) {
-        // Compact, wider window; preserve the phone's native aspect within it.
+        // Compact portrait window; preserve the phone's native aspect within it.
         let visible=NSScreen.main?.visibleFrame.size ?? NSSize(width:900,height:900)
         let size=MirrorWindowLayout.preferredSize(visible:visible)
         let w=size.width,h=size.height
@@ -409,8 +409,8 @@ private final class MirrorPhoneStage:NSView {
         ])
         setControls(false);setStatus("Starting USB bridge…");window.center()
         if present {
-            // Use a fresh frame key once so old tall saved frames do not defeat the new default.
-            window.setFrameAutosaveName("iPhoneMirrorUnified.main.v3")
+            // Use a fresh frame key once so the previous wide saved frame does not defeat the new default.
+            window.setFrameAutosaveName("iPhoneMirrorUnified.main.v4")
             window.makeKeyAndOrderFront(nil);window.makeFirstResponder(phone)
         }
     }

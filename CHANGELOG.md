@@ -1,3 +1,7 @@
+# 1.6.6
+
+- Narrow the default window from 420 to 360 points while retaining the 640-point height, compact controls and default size lock. Apply the new default on update with a fresh saved-frame slot. Preserve portrait preview scale and native aspect-fit geometry.
+
 # 1.6.5
 
 - Use a shorter, wider 420 × 640 point default window, constrained for smaller displays. Reduce vertical chrome spacing and widen the seven-button dock while keeping 34-point control targets. Start a fresh saved-frame slot to apply the new default after updating.
