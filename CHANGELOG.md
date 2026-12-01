@@ -1,3 +1,8 @@
+# 1.6.4
+
+- Lock the main window size by default on every launch. Native edge and corner resizing and full-screen entry require explicit opt-in through View → Allow Window Resizing. Moving the window, programmatic Fit Window, the centered phone stage and all device controls remain available.
+- Add native smoke checks for the default locked state, explicit resize opt-in, relocking and preservation of the content view. No changes to video, signing, IPA installation or updater.
+
 # 1.6.3
 
 - Add a centered, aspect-fit phone stage with a slim rounded exterior bezel and soft shadow. Use a portrait placeholder until geometry arrives, then follow the actual device aspect ratio and orientation. Keep live video rectangular and preserve the input mapping.

@@ -16,7 +16,7 @@ The packaged app includes its Python runtime and USB bridge. Mirroring and insta
 
 ## Controls
 
-The main window has a rounded outer window frame with the native macOS title bar and traffic lights. The iPhone preview sits inside a centered, aspect-fit phone stage with a slim rounded exterior bezel and a soft shadow. The live image remains rectangular without added rounded clipping; the same viewport is used for touch mapping. A compact standby screen inside the frame shows connection and recovery guidance, using a portrait aspect before device metadata arrives and retaining the last known aspect during reconnect. The seven-button toolbar groups navigation (Home, Lock), screen tools (Rotate, Screenshot, Clipboard), and Sound / More. The centered camera has neutral emphasis rather than a persistent accent color. Hover and press feedback and short animations respect Reduced Motion. Light/dark appearance, the USB status chip, Update, More (···), the connection screen and the saved window layout remain available. Full-screen mode uses a square outer backing.
+The main window has a rounded outer window frame with the native macOS title bar and traffic lights. The iPhone preview sits inside a centered, aspect-fit phone stage with a slim rounded exterior bezel and a soft shadow. The live image remains rectangular without added rounded clipping; the same viewport is used for touch mapping. A compact standby screen inside the frame shows connection and recovery guidance, using a portrait aspect before device metadata arrives and retaining the last known aspect during reconnect. The seven-button toolbar groups navigation (Home, Lock), screen tools (Rotate, Screenshot, Clipboard), and Sound / More. The centered camera has neutral emphasis rather than a persistent accent color. Hover and press feedback and short animations respect Reduced Motion. Light/dark appearance, the USB status chip, Update, More (···), the connection screen and the saved window layout remain available. The window size is locked by default on every launch, so dragging its edges cannot resize it. Moving the window and all iPhone controls remain available. To resize or enter full screen, explicitly enable **View → Allow Window Resizing**; toggle it off after leaving full screen to lock the current size. **Fit Window to iPhone** remains an intentional programmatic resize. Full-screen mode uses a square outer backing.
 
 | Action | Input |
 | --- | --- |
@@ -32,6 +32,7 @@ The main window has a rounded outer window frame with the native macOS title bar
 | Push / Pull / Type Unicode | Clipboard menu |
 | Keep above other windows | Pin or More (···) |
 | Retry a connection | Reconnect (header) |
+| Lock / unlock window size | View → Allow Window Resizing (off by default) |
 | Fit window | View → Fit Window to iPhone |
 | Stream metrics | View → Stream Diagnostics |
 | Update | Header button or application menu |

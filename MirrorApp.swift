@@ -232,6 +232,7 @@ private final class MirrorPhoneStage:NSView {
         edit.addItem(NSMenuItem(title:"Select All",action:#selector(NSText.selectAll(_:)),keyEquivalent:"a"));editItem.submenu=edit
         let viewItem=NSMenuItem();main.addItem(viewItem);let viewMenu=NSMenu(title:"View")
         let full=NSMenuItem(title:"Toggle Full Screen",action:#selector(NSWindow.toggleFullScreen(_:)),keyEquivalent:"f");full.keyEquivalentModifierMask=[.command,.control];viewMenu.addItem(full);viewItem.submenu=viewMenu
+        viewMenu.addItem(actionItem("Allow Window Resizing",#selector(toggleWindowResizing(_:))))
         let fit=NSMenuItem(title:"Fit Window to iPhone",action:#selector(fitWindow(_:)),keyEquivalent:"");fit.target=self;viewMenu.addItem(fit)
         viewMenu.addItem(actionItem("Keep Window on Top",#selector(togglePin(_:))))
         viewMenu.addItem(actionItem("Reconnect",#selector(reconnect(_:))))
@@ -322,9 +323,10 @@ private final class MirrorPhoneStage:NSView {
         let visible=NSScreen.main?.visibleFrame.size ?? NSSize(width:900,height:900)
         let h=min(820,max(440,visible.height-74))
         let w=min(max(344,(h-110)*CGFloat(1248.0/2704.0)+2*PhoneStageLayout.inset+8),max(344,visible.width-24))
-        window=NSWindow(contentRect:NSRect(x:0,y:0,width:w,height:h),styleMask:[.titled,.closable,.miniaturizable,.resizable,.fullSizeContentView],backing:.buffered,defer:false)
+        window=NSWindow(contentRect:NSRect(x:0,y:0,width:w,height:h),styleMask:[.titled,.closable,.miniaturizable,.fullSizeContentView],backing:.buffered,defer:false)
         window.title="iPhoneMirror";window.contentMinSize=NSSize(width:344,height:440)
-        window.collectionBehavior=[.fullScreenPrimary];window.isReleasedWhenClosed=false;window.delegate=self
+        // Lock the window size at launch. Deliberate opt-in restores native resizing.
+        window.collectionBehavior=[.fullScreenNone];window.isReleasedWhenClosed=false;window.delegate=self
         // The frame backing extends behind the native title bar; only the
         // outside corners are transparent. Keep all content below the title bar.
         window.isOpaque=false;window.backgroundColor = .clear;window.hasShadow=true
@@ -470,6 +472,11 @@ private final class MirrorPhoneStage:NSView {
         showMenu([actionItem("Paste from Mac (⌘V)",#selector(pasteText(_:))),actionItem("Type text…",#selector(typeText(_:))),.separator(),actionItem("Push Mac clipboard to iPhone",#selector(pushText(_:))),actionItem("Pull iPhone clipboard to Mac",#selector(pullText(_:))),.separator(),sync],from:sender)
     }
     func validateMenuItem(_ menuItem:NSMenuItem)->Bool {
+        if menuItem.action == #selector(toggleWindowResizing(_:)) {
+            guard let window=window else{return false}
+            menuItem.state=window.styleMask.contains(.resizable) ? .on:.off
+            return !window.styleMask.contains(.fullScreen) && window.attachedSheet==nil
+        }
         if menuItem.action == #selector(hardwareMenu(_:)) {return connected && window?.attachedSheet==nil}
         if menuItem.action == #selector(captureScreenshot(_:)) {return connected && !captureBusy && window?.attachedSheet==nil}
         if menuItem.action == #selector(copyScreenshot(_:)) || menuItem.action == #selector(revealScreenshot(_:)) {return lastScreenshot != nil}
@@ -507,6 +514,19 @@ private final class MirrorPhoneStage:NSView {
     @objc private func openScreenshots(_ sender:Any?) {
         do {try FileManager.default.createDirectory(at:screenshotFolder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700]);NSWorkspace.shared.open(screenshotFolder)}
         catch {setClipStatus("Cannot open screenshots folder")}
+    }
+    @objc private func toggleWindowResizing(_ sender:NSMenuItem) {
+        guard let window=window,!window.styleMask.contains(.fullScreen),window.attachedSheet==nil else{return}
+        if window.styleMask.contains(.resizable) {
+            window.collectionBehavior=[.fullScreenNone]
+            window.styleMask.remove(.resizable)
+        } else {
+            window.styleMask.insert(.resizable)
+            window.collectionBehavior=[.fullScreenPrimary]
+        }
+        sender.state=window.styleMask.contains(.resizable) ? .on:.off
+        (window.contentView as? MirrorWindowFrame)?.refreshFrame()
+        window.invalidateShadow();window.makeFirstResponder(phone)
     }
     @objc private func fitWindow(_ sender:Any?) {
         guard !window.styleMask.contains(.fullScreen) else{return}
@@ -708,7 +728,15 @@ private final class MirrorPhoneStage:NSView {
         test("one-window",phone.window === window)
         test("outer-frame-only",(root as? MirrorWindowFrame) != nil && root.layer?.cornerRadius == MirrorWindowFrame.radius && root.layer?.masksToBounds == false && root.layer?.borderWidth == 1)
         test("transparent-window-edge",!window.isOpaque && window.backgroundColor == .clear && window.hasShadow)
-        test("native-window-controls",window.styleMask.contains(.titled) && window.styleMask.contains(.resizable) && window.standardWindowButton(.closeButton) != nil && window.standardWindowButton(.miniaturizeButton) != nil && window.standardWindowButton(.zoomButton) != nil)
+        test("native-window-controls",window.styleMask.contains(.titled) && window.styleMask.contains(.closable) && window.styleMask.contains(.miniaturizable) && window.standardWindowButton(.closeButton) != nil && window.standardWindowButton(.miniaturizeButton) != nil)
+        test("window-size-locked-by-default",!window.styleMask.contains(.resizable) && window.collectionBehavior.contains(.fullScreenNone))
+        let resizeItem=actionItem("Allow Window Resizing",#selector(toggleWindowResizing(_:)))
+        test("window-resize-menu-off",validateMenuItem(resizeItem) && resizeItem.state == .off)
+        toggleWindowResizing(resizeItem);root.layoutSubtreeIfNeeded()
+        test("window-resize-opt-in",window.styleMask.contains(.resizable) && window.collectionBehavior.contains(.fullScreenPrimary) && window.standardWindowButton(.zoomButton) != nil && resizeItem.state == .on)
+        toggleWindowResizing(resizeItem);root.layoutSubtreeIfNeeded()
+        test("window-resize-relocked",!window.styleMask.contains(.resizable) && window.collectionBehavior.contains(.fullScreenNone) && resizeItem.state == .off)
+        test("window-resize-preserves-content",window.contentView === root && phone.window === window)
         test("native-titlebar-layout-guide",window.titlebarAppearsTransparent && window.styleMask.contains(.fullSizeContentView) && (window.contentLayoutGuide as? NSLayoutGuide) != nil)
         if let frame=root as? MirrorWindowFrame {
             frame.refreshFrame(fullScreen:true)

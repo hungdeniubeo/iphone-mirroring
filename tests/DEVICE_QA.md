@@ -42,7 +42,9 @@ Automated regression tests exercise application logic, mocked device I/O, and (o
 | UI | Portrait and both landscape orientations | All four source-image corners visible; decorative bezel sits outside the rectangular video and touch mapping matches the image |
 | UI | Light/dark mode and minimum window size | Centered exterior phone bezel and window contour are rounded; live video remains rectangular and all controls stay below the title bar and outside the phone stage |
 | UI | Startup, disconnect, reconnect and rotate while resizing | Standby text remains inside the phone frame without a black layer covering it; the frame follows known device aspect and the live image returns without cropping |
-| UI | Enter and exit full screen | Square full-screen backing; rounded outer contour restored on exit; no change to video geometry |
+| UI | Start with window size locked; drag every edge and corner | Window size is unchanged; title-bar dragging, minimization and device input work |
+| UI | Enable Allow Window Resizing, resize, then disable it | Window can resize only while enabled; relocking keeps its current size; reopening starts locked |
+| UI | Enable Allow Window Resizing, enter and exit full screen | Square full-screen backing; rounded outer contour restored on exit; no change to video geometry |
 | UI | Apps & Device in light/dark mode | Two-column overview, IPA area and taller searchable list fit; drag/drop, version labels and selection remain usable |
 
 A release is not considered hardware-validated until these results are recorded. No fixed FPS, latency or source resolution is guaranteed.
