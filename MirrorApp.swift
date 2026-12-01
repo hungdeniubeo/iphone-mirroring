@@ -319,12 +319,12 @@ private final class MirrorPhoneStage:NSView {
         clipLabel.stringValue=text;clipLabel.toolTip=text
     }
     private func makeWindow(present: Bool = true) {
-        // Portrait-first window; keep a single point-based layout across Retina displays.
+        // Compact, wider window; preserve the phone's native aspect within it.
         let visible=NSScreen.main?.visibleFrame.size ?? NSSize(width:900,height:900)
-        let h=min(820,max(440,visible.height-74))
-        let w=min(max(344,(h-110)*CGFloat(1248.0/2704.0)+2*PhoneStageLayout.inset+8),max(344,visible.width-24))
+        let size=MirrorWindowLayout.preferredSize(visible:visible)
+        let w=size.width,h=size.height
         window=NSWindow(contentRect:NSRect(x:0,y:0,width:w,height:h),styleMask:[.titled,.closable,.miniaturizable,.fullSizeContentView],backing:.buffered,defer:false)
-        window.title="iPhoneMirror";window.contentMinSize=NSSize(width:344,height:440)
+        window.title="iPhoneMirror";window.contentMinSize=MirrorWindowLayout.minimumSize
         // Lock the window size at launch. Deliberate opt-in restores native resizing.
         window.collectionBehavior=[.fullScreenNone];window.isReleasedWhenClosed=false;window.delegate=self
         // The frame backing extends behind the native title bar; only the
@@ -370,7 +370,7 @@ private final class MirrorPhoneStage:NSView {
         let header=NSStackView(views:[chip,spacer,retry,pinButton,managerButton,updateButton])
         header.orientation = .horizontal;header.alignment = .centerY;header.spacing=4
         header.translatesAutoresizingMaskIntoConstraints=false
-        header.heightAnchor.constraint(equalToConstant:34).isActive=true
+        header.heightAnchor.constraint(equalToConstant:28).isActive=true
 
         let home=control("Home","home","house.fill")
         let lock=control("Lock","lock","lock.fill")
@@ -385,14 +385,15 @@ private final class MirrorPhoneStage:NSView {
         dockButtons=[home,lock,rotateButton,capture,clipboardButton,audio,more]
         let dock=NSStackView(views:[home,lock,dockSeparator(),rotateButton,capture,clipboardButton,dockSeparator(),audio,more])
         chromeButtons=dockButtons+[retry,pinButton!,managerButton!,updateButton!]
-        dock.orientation = .horizontal;dock.alignment = .centerY;dock.spacing=4
+        dock.orientation = .horizontal;dock.alignment = .centerY;dock.spacing=6
         dock.translatesAutoresizingMaskIntoConstraints=false
         let dockPanel=MirrorSurface();dockPanel.radius=11;dockPanel.outlined=false
         dockPanel.fill=NSColor.controlBackgroundColor.withAlphaComponent(0.55)
         dockPanel.translatesAutoresizingMaskIntoConstraints=false;dockPanel.addSubview(dock)
-        // Seven 34-point buttons, two 1-point dividers, eight 4-point gaps, 20-point insets.
-        NSLayoutConstraint.activate([dockPanel.widthAnchor.constraint(equalToConstant:292),dockPanel.heightAnchor.constraint(equalToConstant:44)])
-        NSLayoutConstraint.activate([dock.leadingAnchor.constraint(equalTo:dockPanel.leadingAnchor,constant:10),dock.trailingAnchor.constraint(equalTo:dockPanel.trailingAnchor,constant:-10),dock.topAnchor.constraint(equalTo:dockPanel.topAnchor,constant:5),dock.bottomAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:-5)])
+        // Keep all seven 34-point hit targets; distribute them across a wider, shorter dock.
+        // 7*34 + 2*1 + 8*6 + 2*10 = 308 points.
+        NSLayoutConstraint.activate([dockPanel.widthAnchor.constraint(equalToConstant:308),dockPanel.heightAnchor.constraint(equalToConstant:40)])
+        NSLayoutConstraint.activate([dock.leadingAnchor.constraint(equalTo:dockPanel.leadingAnchor,constant:10),dock.trailingAnchor.constraint(equalTo:dockPanel.trailingAnchor,constant:-10),dock.topAnchor.constraint(equalTo:dockPanel.topAnchor,constant:3),dock.bottomAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:-3)])
         clipLabel=label("⌘C / ⌘V · Text sync off",size:10);clipLabel.alignment = .center
         clipLabel.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
         clipLabel.translatesAutoresizingMaskIntoConstraints=false
@@ -400,15 +401,16 @@ private final class MirrorPhoneStage:NSView {
         statsLabel=label("Waiting for stream…",size:10,mono:true)
         root.addSubview(header);root.addSubview(phoneStage);root.addSubview(dockPanel);root.addSubview(clipLabel)
         NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo:contentTop,constant:7),header.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:12),header.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-12),
-            phoneStage.topAnchor.constraint(equalTo:header.bottomAnchor,constant:10),phoneStage.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:4),phoneStage.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-4),
-            dockPanel.topAnchor.constraint(equalTo:phoneStage.bottomAnchor,constant:8),dockPanel.centerXAnchor.constraint(equalTo:root.centerXAnchor),dockPanel.leadingAnchor.constraint(greaterThanOrEqualTo:root.leadingAnchor,constant:10),dockPanel.trailingAnchor.constraint(lessThanOrEqualTo:root.trailingAnchor,constant:-10),
-            clipLabel.topAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:5),clipLabel.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:12),clipLabel.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-12),clipLabel.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-9),
+            header.topAnchor.constraint(equalTo:contentTop,constant:3),header.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:12),header.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-12),
+            phoneStage.topAnchor.constraint(equalTo:header.bottomAnchor,constant:4),phoneStage.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:4),phoneStage.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-4),
+            dockPanel.topAnchor.constraint(equalTo:phoneStage.bottomAnchor,constant:3),dockPanel.centerXAnchor.constraint(equalTo:root.centerXAnchor),dockPanel.leadingAnchor.constraint(greaterThanOrEqualTo:root.leadingAnchor,constant:10),dockPanel.trailingAnchor.constraint(lessThanOrEqualTo:root.trailingAnchor,constant:-10),
+            clipLabel.topAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:3),clipLabel.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:12),clipLabel.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-12),clipLabel.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-4),
             phoneStage.heightAnchor.constraint(greaterThanOrEqualToConstant:150)
         ])
         setControls(false);setStatus("Starting USB bridge…");window.center()
         if present {
-            window.setFrameAutosaveName("iPhoneMirrorUnified.main.v2")
+            // Use a fresh frame key once so old tall saved frames do not defeat the new default.
+            window.setFrameAutosaveName("iPhoneMirrorUnified.main.v3")
             window.makeKeyAndOrderFront(nil);window.makeFirstResponder(phone)
         }
     }
@@ -726,6 +728,9 @@ private final class MirrorPhoneStage:NSView {
             else{failed+=1;print("FAIL ui/\(name)")}
         }
         test("one-window",phone.window === window)
+        let initialSize=MirrorWindowLayout.preferredSize(visible:NSScreen.main?.visibleFrame.size ?? NSSize(width:900,height:900))
+        let actualSize=window.contentRect(forFrameRect:window.frame).size
+        test("compact-default-size",abs(actualSize.width-initialSize.width)<1 && abs(actualSize.height-initialSize.height)<1)
         test("outer-frame-only",(root as? MirrorWindowFrame) != nil && root.layer?.cornerRadius == MirrorWindowFrame.radius && root.layer?.masksToBounds == false && root.layer?.borderWidth == 1)
         test("transparent-window-edge",!window.isOpaque && window.backgroundColor == .clear && window.hasShadow)
         test("native-window-controls",window.styleMask.contains(.titled) && window.styleMask.contains(.closable) && window.styleMask.contains(.miniaturizable) && window.standardWindowButton(.closeButton) != nil && window.standardWindowButton(.miniaturizeButton) != nil)
@@ -786,7 +791,7 @@ private final class MirrorPhoneStage:NSView {
         test("recovering-shows-standby",!phoneStage.standby.isHidden && !phone.showsVideo && phone.displayLayer.superlayer?.isHidden==true)
         test("recovering-disables-device-controls",controlButtons.allSatisfy{!$0.isEnabled})
         test("recovering-cancels-capture",!captureButton.isEnabled && !captureBusy && captureTask==nil)
-        let sizes=[NSSize(width:344,height:440),NSSize(width:420,height:740),NSSize(width:800,height:600)]
+        let sizes=[MirrorWindowLayout.minimumSize,MirrorWindowLayout.defaultSize,NSSize(width:420,height:740),NSSize(width:800,height:600)]
         for appearance in [NSAppearance.Name.aqua,.darkAqua] {
             root.appearance=NSAppearance(named:appearance)
             for size in sizes {
@@ -812,6 +817,7 @@ private final class MirrorPhoneStage:NSView {
                 let ordered=zip(dockRects,dockRects.dropFirst()).allSatisfy{$0.0.maxX <= $0.1.minX+0.5}
                 test("\(label)-dock-spacing",ordered && dockRects.allSatisfy{abs($0.width-34)<0.5 && abs($0.height-34)<0.5})
                 test("\(label)-camera-centered",abs(captureButton.convert(captureButton.bounds,to:root).midX-root.bounds.midX)<1)
+                test("\(label)-wider-dock",abs(dockRects.last!.maxX-dockRects.first!.minX-288)<0.5)
             }
         }
         for r in [0,90,180,270] {

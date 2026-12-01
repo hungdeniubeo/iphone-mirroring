@@ -1,3 +1,8 @@
+# 1.6.5
+
+- Use a shorter, wider 420 × 640 point default window, constrained for smaller displays. Reduce vertical chrome spacing and widen the seven-button dock while keeping 34-point control targets. Start a fresh saved-frame slot to apply the new default after updating.
+- Preserve native video aspect, exterior phone bezel, standby and touch mapping. Keep the default size lock and intentional resize opt-in from v1.6.4. Add portable size-policy and native layout checks.
+
 # 1.6.4
 
 - Lock the main window size by default on every launch. Native edge and corner resizing and full-screen entry require explicit opt-in through View → Allow Window Resizing. Moving the window, programmatic Fit Window, the centered phone stage and all device controls remain available.

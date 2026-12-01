@@ -42,6 +42,7 @@ Automated regression tests exercise application logic, mocked device I/O, and (o
 | UI | Portrait and both landscape orientations | All four source-image corners visible; decorative bezel sits outside the rectangular video and touch mapping matches the image |
 | UI | Light/dark mode and minimum window size | Centered exterior phone bezel and window contour are rounded; live video remains rectangular and all controls stay below the title bar and outside the phone stage |
 | UI | Startup, disconnect, reconnect and rotate while resizing | Standby text remains inside the phone frame without a black layer covering it; the frame follows known device aspect and the live image returns without cropping |
+| UI | Update from v1.6.4 with an old tall saved frame; reopen on a display with adequate visible space | First launch uses the 420 × 640 point compact default; title bar, dock, footer and complete aspect-fit image are visible; subsequent deliberate resizing can be saved under the new frame key |
 | UI | Start with window size locked; drag every edge and corner | Window size is unchanged; title-bar dragging, minimization and device input work |
 | UI | Enable Allow Window Resizing, resize, then disable it | Window can resize only while enabled; relocking keeps its current size; reopening starts locked |
 | UI | Enable Allow Window Resizing, enter and exit full screen | Square full-screen backing; rounded outer contour restored on exit; no change to video geometry |

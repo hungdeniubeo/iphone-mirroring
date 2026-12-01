@@ -227,5 +227,18 @@ for size in [CGSize.zero,CGSize(width:-1,height:10),CGSize(width:CGFloat.infinit
 test("phone-stage/tiny-bounds") {
     try expect(PhoneStageLayout.screen(in:CGRect(x:0,y:0,width:20,height:20)).isEmpty,"screen outside tiny stage")
 }
+// The compact default must not depend on the phone aspect or an old window frame.
+for (name,visible,expected) in [
+    ("large",CGSize(width:1920,height:1080),CGSize(width:420,height:640)),
+    ("standard",CGSize(width:900,height:900),CGSize(width:420,height:640)),
+    ("short",CGSize(width:1280,height:700),CGSize(width:420,height:626)),
+    ("narrow",CGSize(width:400,height:900),CGSize(width:376,height:640)),
+    ("minimum",CGSize(width:320,height:400),CGSize(width:344,height:440)),
+    ("invalid",CGSize(width:CGFloat.nan,height:CGFloat.infinity),CGSize(width:420,height:640))
+] {
+    test("window-layout/\(name)") {
+        try expect(MirrorWindowLayout.preferredSize(visible:visible)==expected,"incorrect compact window size")
+    }
+}
 print("Swift protocol: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }
