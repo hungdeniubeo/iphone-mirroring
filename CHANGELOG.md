@@ -1,3 +1,7 @@
+# 1.6.2
+
+- Center the Update button's icon and title together using AppKit's native imageHugsTitle layout, including checking and updating states. Retain the button size, accent, actions and all other UI and signing behavior.
+
 # 1.6.1
 
 - Add a one-time Signing Setup access test using the exact Apple Development identity, on a disposable local executable. Explain the macOS Always Allow option for codesign before signing an IPA. Never collect passwords, export keys, change Keychain ACLs, or unlock the Keychain automatically.

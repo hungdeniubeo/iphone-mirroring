@@ -254,7 +254,10 @@ private final class MirrorToolButton: MirrorFrameButton {
         updateButton.bezelStyle = .regularSquare;updateButton.controlSize = .small;updateButton.refusesFirstResponder=true
         updateButton.font = .systemFont(ofSize:11,weight:.medium)
         updateButton.image=NSImage(systemSymbolName:"arrow.down.circle",accessibilityDescription:"Check for updates")
-        updateButton.imagePosition = .imageLeading;updateButton.toolTip="Check GitHub for a new version"
+        updateButton.imagePosition = .imageLeading
+        // Keep the icon and title centered as a single unit, including while checking/updating.
+        updateButton.imageHugsTitle=true;updateButton.alignment = .center
+        updateButton.toolTip="Check GitHub for a new version"
         updateButton.translatesAutoresizingMaskIntoConstraints=false
         NSLayoutConstraint.activate([updateButton.widthAnchor.constraint(equalToConstant:92),updateButton.heightAnchor.constraint(equalToConstant:26)])
         let spacer=NSView();spacer.setContentHuggingPriority(.defaultLow,for:.horizontal)
@@ -624,6 +627,13 @@ private final class MirrorToolButton: MirrorFrameButton {
         test("first-connection-placeholder",!emptyState.isHidden)
         test("offline-device-controls",controlButtons.allSatisfy{!$0.isEnabled})
         test("offline-update-available",updateButton.isEnabled)
+        test("update-centered-icon-and-title",updateButton.image != nil && updateButton.imagePosition == .imageLeading && updateButton.imageHugsTitle && updateButton.alignment == .center)
+        let originalUpdateTitle=updateButton.title
+        for title in ["Checking…","Updating…"] {
+            updateButton.title=title
+            test("update-centered-\(title)",updateButton.imageHugsTitle && updateButton.alignment == .center && updateButton.imagePosition == .imageLeading)
+        }
+        updateButton.title=originalUpdateTitle
         test("offline-camera-disabled",!captureButton.isEnabled)
         test("offline-manager-available",managerButton.isEnabled)
         test("camera-and-rotate-accessible",captureButton.identifier?.rawValue == "capture" && rotateButton.identifier?.rawValue == "rotate")
