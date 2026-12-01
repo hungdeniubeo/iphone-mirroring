@@ -1,3 +1,8 @@
+# 1.6.7
+
+- Preserve the current window aspect ratio when resizing is enabled: dragging an edge or corner scales width and height together without Shift. Keep the default size lock, minimum size, native full-screen option and explicit Fit Window behavior; fitting recalculates the resize ratio.
+- Add an AppKit smoke check for the aspect-ratio lock. No changes to streaming, device controls, signing or the updater.
+
 # 1.6.6
 
 - Narrow the default window from 420 to 360 points while retaining the 640-point height, compact controls and default size lock. Apply the new default on update with a fresh saved-frame slot. Preserve portrait preview scale and native aspect-fit geometry.
