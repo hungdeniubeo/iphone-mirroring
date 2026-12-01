@@ -522,13 +522,21 @@ private final class MirrorPhoneStage:NSView {
         if window.styleMask.contains(.resizable) {
             window.collectionBehavior=[.fullScreenNone]
             window.styleMask.remove(.resizable)
+            window.aspectRatio = .zero
         } else {
             window.styleMask.insert(.resizable)
+            lockResizeAspectRatio()
             window.collectionBehavior=[.fullScreenPrimary]
         }
         sender.state=window.styleMask.contains(.resizable) ? .on:.off
         (window.contentView as? MirrorWindowFrame)?.refreshFrame()
         window.invalidateShadow();window.makeFirstResponder(phone)
+    }
+    // Preserve the current outer window proportions during native edge/corner dragging.
+    private func lockResizeAspectRatio() {
+        let size=window.frame.size
+        guard size.width>0,size.height>0 else{return}
+        window.aspectRatio=size
     }
     @objc private func fitWindow(_ sender:Any?) {
         guard !window.styleMask.contains(.fullScreen) else{return}
@@ -540,7 +548,10 @@ private final class MirrorPhoneStage:NSView {
         let h=min(phone.bounds.height,max(150,available.height-chrome-20))
         let w=min(available.width-20,max(window.contentMinSize.width,(h-2*PhoneStageLayout.inset)*CGFloat(ratio)+2*PhoneStageLayout.inset+8))
         guard let root=window.contentView else{return}
+        let resizing=window.styleMask.contains(.resizable)
+        if resizing {window.aspectRatio = .zero}
         window.setContentSize(NSSize(width:w,height:root.bounds.height))
+        if resizing {lockResizeAspectRatio()}
         var frame=window.frame
         frame.origin.x=max(available.minX,min(frame.origin.x,available.maxX-frame.width))
         frame.origin.y=max(available.minY,min(frame.origin.y,available.maxY-frame.height))
@@ -739,6 +750,8 @@ private final class MirrorPhoneStage:NSView {
         test("window-resize-menu-off",validateMenuItem(resizeItem) && resizeItem.state == .off)
         toggleWindowResizing(resizeItem);root.layoutSubtreeIfNeeded()
         test("window-resize-opt-in",window.styleMask.contains(.resizable) && window.collectionBehavior.contains(.fullScreenPrimary) && window.standardWindowButton(.zoomButton) != nil && resizeItem.state == .on)
+        let lockedRatio=window.aspectRatio,frameSize=window.frame.size
+        test("window-resize-preserves-aspect-ratio",lockedRatio.height>0 && abs(lockedRatio.width/lockedRatio.height-frameSize.width/frameSize.height)<0.0001)
         toggleWindowResizing(resizeItem);root.layoutSubtreeIfNeeded()
         test("window-resize-relocked",!window.styleMask.contains(.resizable) && window.collectionBehavior.contains(.fullScreenNone) && resizeItem.state == .off)
         test("window-resize-preserves-content",window.contentView === root && phone.window === window)
