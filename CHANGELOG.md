@@ -1,3 +1,9 @@
+# 1.6.3
+
+- Add a centered, aspect-fit phone stage with a slim rounded exterior bezel and soft shadow. Use a portrait placeholder until geometry arrives, then follow the actual device aspect ratio and orientation. Keep live video rectangular and preserve the input mapping.
+- Place a compact, high-contrast standby screen inside the phone frame, with clear waiting, setup and recovery guidance. Hide the video clip while not ready so the black layer cannot cover the status message. Keep the last known geometry during reconnect; show standby instead of a stale image.
+- Add shared portable viewport tests and macOS smoke checks for stage containment, rotation, resizing, light/dark appearance and standby/live transitions. Keep Quick Install, signing, HEVC transport, screenshots, hardware controls and the updater unchanged.
+
 # 1.6.2
 
 - Center the Update button's icon and title together using AppKit's native imageHugsTitle layout, including checking and updating states. Retain the button size, accent, actions and all other UI and signing behavior.

@@ -165,7 +165,15 @@ final class PhoneView:NSView {
     private let clipLayer=CALayer()
     var pump:InputPump?, clipboard:ClipboardSync?
     var geometry:VideoGeometry? {didSet{if geometry != oldValue {cancelInput();needsLayout=true}}}
-    private var contentRect=CGRect.zero
+    private(set) var contentRect=CGRect.zero
+    // Keep the display layer attached and receiving HEVC while the standby
+    // view is visible. Only the visual clip is hidden, never the input view.
+    var showsVideo=false {didSet{updateVideoVisibility()}}
+    private func updateVideoVisibility(){
+        CATransaction.begin();CATransaction.setDisableActions(true)
+        clipLayer.isHidden = !showsVideo || contentRect.isEmpty
+        CATransaction.commit()
+    }
     private var pressed=Set<Int>(),mods=Set<Int>()
     private var down=false,gesture=0,lastTouch:(Int,Int)?
     private var wheelTimer:Timer?,wheelStop:Timer?,wheelPoint:CGPoint?,wheelAxis=0,wheelAccum:Double=0
@@ -173,26 +181,26 @@ final class PhoneView:NSView {
     private var lastWheelTime:TimeInterval = -100,wheelDirection:Double=0
     override var acceptsFirstResponder:Bool {true}
     override init(frame frameRect:NSRect) {
-        super.init(frame:frameRect);wantsLayer=true;layer=CALayer();layer?.backgroundColor=NSColor.black.cgColor
-        clipLayer.masksToBounds=true;clipLayer.backgroundColor=NSColor.black.cgColor
+        super.init(frame:frameRect);wantsLayer=true;layer=CALayer();layer?.backgroundColor=NSColor.clear.cgColor
+        clipLayer.masksToBounds=true;clipLayer.backgroundColor=NSColor.black.cgColor;clipLayer.isHidden=true
         displayLayer.videoGravity = .resize
         clipLayer.addSublayer(displayLayer);layer?.addSublayer(clipLayer)
     }
     required init?(coder:NSCoder){fatalError("init(coder:) not supported")}
     override func layout() {
         super.layout()
-        guard let g=geometry else{return}
+        guard let g=geometry else{contentRect = .zero;updateVideoVisibility();return}
+        contentRect=PhoneStageLayout.screen(in:bounds,size:CGSize(width:g.contentW,height:g.contentH),rotation:g.rotation)
+        guard !contentRect.isEmpty else{updateVideoVisibility();return}
         let side=g.rotation==90 || g.rotation==270
-        let w=side ? g.contentH:g.contentW,h=side ? g.contentW:g.contentH
-        let scale=max(0.001,min(Double(max(1,bounds.width-16))/w,Double(max(1,bounds.height-16))/h))
-        let size=CGSize(width:w*scale,height:h*scale)
-        contentRect=CGRect(x:bounds.midX-size.width/2,y:bounds.midY-size.height/2,width:size.width,height:size.height)
+        let scale=Double(contentRect.width)/(side ? g.contentH:g.contentW)
         CATransaction.begin();CATransaction.setDisableActions(true)
         clipLayer.bounds=CGRect(x:0,y:0,width:g.contentW*scale,height:g.contentH*scale)
-        clipLayer.position=CGPoint(x:bounds.midX,y:bounds.midY)
+        clipLayer.position=CGPoint(x:contentRect.midX,y:contentRect.midY)
         // AppKit/layer geometry here is y-up, source orientation is clockwise.
         clipLayer.transform=CATransform3DMakeRotation(-CGFloat(g.rotation) * CGFloat.pi/180,0,0,1)
         displayLayer.frame=CGRect(x:0,y:(g.contentH-g.fullH)*scale,width:g.fullW*scale,height:g.fullH*scale)
+        clipLayer.isHidden = !showsVideo
         CATransaction.commit()
     }
     private func uv(_ p:CGPoint,clamp:Bool=true)->CGPoint? {

@@ -187,5 +187,42 @@ test("screenshot/no-file-for-invalid-data") {
     do {_ = try ScreenshotPNG.save(Data(),in:dir);throw TestFailure(description:"accepted invalid PNG")} catch is CocoaError {}
     try expect(!FileManager.default.fileExists(atPath:dir.path),"invalid file created")
 }
+// Phone stage, standby, live image and hit-testing share one viewport.
+// Compare edges with subpixel tolerance rather than CGRect.contains, whose
+// union/equality implementation can disagree on fractional edges on Linux.
+func stageContains(_ outer:CGRect,_ inner:CGRect)->Bool {
+    let e:CGFloat=0.000001
+    return outer.minX<=inner.minX+e && outer.minY<=inner.minY+e && outer.maxX>=inner.maxX-e && outer.maxY>=inner.maxY-e
+}
+for bounds in [CGRect(x:0,y:0,width:336,height:290),CGRect(x:0,y:0,width:412,height:600),CGRect(x:0,y:0,width:792,height:460),CGRect(x:30,y:70,width:1200,height:700)] {
+    for dimensions in [PhoneStageLayout.defaultSize,CGSize(width:1284,height:2778),CGSize(width:750,height:1334),CGSize(width:2048,height:1536)] {
+        for rotation in [0,90,180,270] {
+            test("phone-stage/\(bounds.width)x\(bounds.height)-\(dimensions.width)x\(dimensions.height)-\(rotation)") {
+                let rect=PhoneStageLayout.screen(in:bounds,size:dimensions,rotation:rotation)
+                let shell=PhoneStageLayout.shell(for:rect)
+                let sideways=rotation==90 || rotation==270
+                let ratio=sideways ? dimensions.height/dimensions.width:dimensions.width/dimensions.height
+                try expect(!rect.isEmpty && abs(rect.width/rect.height-ratio)<0.000001,"wrong aspect")
+                try expect(abs(rect.midX-bounds.midX)<0.000001 && abs(rect.midY-bounds.midY)<0.000001,"off-center screen")
+                try expect(stageContains(bounds,shell) && stageContains(shell,rect),"shell overflow")
+                try expect(abs(shell.width-rect.width-2*PhoneStageLayout.bezel)<0.000001,"wrong bezel")
+                try expect(abs(rect.width-(bounds.width-2*PhoneStageLayout.inset))<0.000001 || abs(rect.height-(bounds.height-2*PhoneStageLayout.inset))<0.000001,"unused fit space")
+            }
+        }
+    }
+}
+test("phone-stage/default-portrait") {
+    let rect=PhoneStageLayout.screen(in:CGRect(x:0,y:0,width:400,height:600))
+    try expect(abs(rect.width/rect.height-390.0/844.0)<0.000001,"wrong standby ratio")
+}
+for size in [CGSize.zero,CGSize(width:-1,height:10),CGSize(width:CGFloat.infinity,height:1),CGSize(width:1,height:CGFloat.nan)] {
+    test("phone-stage/invalid-size-\(size)") {
+        let rect=PhoneStageLayout.screen(in:CGRect(x:0,y:0,width:400,height:600),size:size)
+        try expect(rect.isEmpty && PhoneStageLayout.shell(for:rect).isEmpty,"invalid viewport")
+    }
+}
+test("phone-stage/tiny-bounds") {
+    try expect(PhoneStageLayout.screen(in:CGRect(x:0,y:0,width:20,height:20)).isEmpty,"screen outside tiny stage")
+}
 print("Swift protocol: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }

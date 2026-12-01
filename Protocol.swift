@@ -50,6 +50,30 @@ struct HEVCConfig {
     }
 }
 func normalizedRotation(_ degrees: Int) -> Int { let d = (degrees%360+360)%360; return [0,90,180,270].contains(d) ? d : 0 }
+// Shared point-based viewport for the live image, exterior phone shell and
+// disconnected placeholder. The bezel is outside the rectangular image.
+struct PhoneStageLayout {
+    static let inset:CGFloat = 14
+    static let bezel:CGFloat = 6
+    static let defaultSize=CGSize(width:390,height:844)
+    static func screen(in bounds:CGRect, size:CGSize=defaultSize, rotation:Int=0)->CGRect {
+        guard bounds.origin.x.isFinite,bounds.origin.y.isFinite,
+              bounds.width.isFinite,bounds.height.isFinite,
+              bounds.width>2*inset,bounds.height>2*inset,
+              size.width.isFinite,size.height.isFinite,size.width>0,size.height>0 else{return .zero}
+        let r=normalizedRotation(rotation),side=r==90 || r==270
+        let w=side ? size.height:size.width,h=side ? size.width:size.height
+        let scale=min((bounds.width-2*inset)/w,(bounds.height-2*inset)/h)
+        guard scale.isFinite,scale>0 else{return .zero}
+        let width=w*scale,height=h*scale
+        guard width.isFinite,height.isFinite,width>0,height>0 else{return .zero}
+        return CGRect(x:bounds.midX-width/2,y:bounds.midY-height/2,width:width,height:height)
+    }
+    static func shell(for screen:CGRect)->CGRect {
+        screen.isEmpty ? .zero:screen.insetBy(dx:-bezel,dy:-bezel)
+    }
+}
+
 func inverseTouch(_ u: Double, _ v: Double, rotation: Int) -> (Int,Int) {
     let x: Double, y: Double
     switch normalizedRotation(rotation) {

@@ -39,8 +39,9 @@ Automated regression tests exercise application logic, mocked device I/O, and (o
 | Update | Valid newer release | Consent, verified install, relaunch and retained backup |
 | Performance | Compare 10-minute sessions with previous version | Report RX, enqueue, skipped frames, HID timings, CPU and memory |
 | Performance | Record finger action + phone/Mac display in high-speed video | Measure median and p95 end-to-end latency; do not equate submission time with actual display |
-| UI | Portrait and both landscape orientations | All four source-image corners visible; no added rounded clipping or outline on the video |
-| UI | Light/dark mode and minimum window size | Only the outer macOS window contour is rounded; all controls remain below the native title bar and outside the video |
+| UI | Portrait and both landscape orientations | All four source-image corners visible; decorative bezel sits outside the rectangular video and touch mapping matches the image |
+| UI | Light/dark mode and minimum window size | Centered exterior phone bezel and window contour are rounded; live video remains rectangular and all controls stay below the title bar and outside the phone stage |
+| UI | Startup, disconnect, reconnect and rotate while resizing | Standby text remains inside the phone frame without a black layer covering it; the frame follows known device aspect and the live image returns without cropping |
 | UI | Enter and exit full screen | Square full-screen backing; rounded outer contour restored on exit; no change to video geometry |
 | UI | Apps & Device in light/dark mode | Two-column overview, IPA area and taller searchable list fit; drag/drop, version labels and selection remain usable |
 

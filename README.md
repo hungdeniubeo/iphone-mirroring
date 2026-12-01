@@ -16,7 +16,7 @@ The packaged app includes its Python runtime and USB bridge. Mirroring and insta
 
 ## Controls
 
-The main window has a rounded outer window frame with the native macOS title bar and traffic lights. The iPhone preview remains rectangular, with no additional rounded clipping, border, scaling or change to touch mapping. The seven-button toolbar groups navigation (Home, Lock), screen tools (Rotate, Screenshot, Clipboard), and Sound / More. The centered camera has neutral emphasis rather than a persistent accent color. Hover and press feedback and short animations respect Reduced Motion. Light/dark appearance, the USB status chip, Update, More (···), the connection screen and the saved window layout remain available. Full-screen mode uses a square outer backing.
+The main window has a rounded outer window frame with the native macOS title bar and traffic lights. The iPhone preview sits inside a centered, aspect-fit phone stage with a slim rounded exterior bezel and a soft shadow. The live image remains rectangular without added rounded clipping; the same viewport is used for touch mapping. A compact standby screen inside the frame shows connection and recovery guidance, using a portrait aspect before device metadata arrives and retaining the last known aspect during reconnect. The seven-button toolbar groups navigation (Home, Lock), screen tools (Rotate, Screenshot, Clipboard), and Sound / More. The centered camera has neutral emphasis rather than a persistent accent color. Hover and press feedback and short animations respect Reduced Motion. Light/dark appearance, the USB status chip, Update, More (···), the connection screen and the saved window layout remain available. Full-screen mode uses a square outer backing.
 
 | Action | Input |
 | --- | --- |
@@ -92,7 +92,7 @@ Mouse / keyboard → independent HID channel → iPhone
 Clipboard        → separate pasteboard channel → iPhone
 ```
 
-The display path does not transcode video to JPEG or send BGRA framebuffers through VNC. The app aims to avoid accumulated latency by limiting pending frames, recovering at valid HEVC keyframes, requesting keyframes at a bounded rate, and retaining the previous image during reconnect. An idle heartbeat is separate from video frames; upstream RTCP liveness determines whether the device is actually silent. USB bridge restarts are capped and backed off. No zero-latency or 60 FPS guarantee is made: iOS capture resolution, bitrate, frame cadence and USB performance are device-controlled. The status bar reports received and submitted frames, not measured glass-to-glass latency.
+The display path does not transcode video to JPEG or send BGRA framebuffers through VNC. The app aims to avoid accumulated latency by limiting pending frames, recovering at valid HEVC keyframes, requesting keyframes at a bounded rate, and presenting a stable, aspect-correct standby screen during reconnect. An idle heartbeat is separate from video frames; upstream RTCP liveness determines whether the device is actually silent. USB bridge restarts are capped and backed off. No zero-latency or 60 FPS guarantee is made: iOS capture resolution, bitrate, frame cadence and USB performance are device-controlled. The status bar reports received and submitted frames, not measured glass-to-glass latency.
 
 ## Build from source
 

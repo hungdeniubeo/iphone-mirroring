@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import QuartzCore
 
-// Round only the outer macOS window backing. Do not clip the view hierarchy:
+// Round the outer macOS window backing without clipping the view hierarchy:
 // the display layer must retain its original rectangular frame and hit testing.
 // Keep AppKit's title bar, traffic lights, resizing, sheets and full-screen support.
 private final class MirrorWindowFrame:NSView {
@@ -93,11 +93,108 @@ private final class MirrorToolButton: MirrorFrameButton {
     }
 }
 
+// Standby is a separate native view: its rounded corners never mask the video.
+private final class MirrorStandbyView:NSView {
+    private let symbol=NSImageView()
+    private let headline=NSTextField(labelWithString:"Waiting for iPhone")
+    private let hint=NSTextField(labelWithString:"Connect via USB. Unlock and trust this Mac.")
+    override init(frame:NSRect) {
+        super.init(frame:frame);wantsLayer=true
+        layer?.cornerRadius=12;layer?.cornerCurve = .continuous;layer?.masksToBounds=true
+        layer?.backgroundColor=NSColor(calibratedWhite:0.075,alpha:1).cgColor
+        symbol.image=NSImage(systemSymbolName:"iphone",accessibilityDescription:"iPhone")?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:38,weight:.light))
+        symbol.contentTintColor=NSColor.white.withAlphaComponent(0.62);symbol.imageScaling = .scaleProportionallyDown
+        for field in [headline,hint] {
+            field.alignment = .center;field.lineBreakMode = .byWordWrapping;field.isSelectable=false
+            addSubview(field)
+        }
+        headline.textColor=NSColor.white.withAlphaComponent(0.94);headline.maximumNumberOfLines=2
+        hint.textColor=NSColor.white.withAlphaComponent(0.64);hint.maximumNumberOfLines=3
+        addSubview(symbol)
+    }
+    required init?(coder:NSCoder){fatalError("init(coder:) not supported")}
+    func update(title:String,subtitle:String,detail:String){
+        headline.stringValue=title;hint.stringValue=subtitle
+        toolTip=detail;headline.toolTip=detail;hint.toolTip=detail
+        needsLayout=true
+    }
+    override func layout(){
+        super.layout()
+        // Compact text at minimum window size and in landscape. All frames
+        // remain inside this screen rather than spanning the whole window.
+        let compact=bounds.width<148 || bounds.height<170
+        let width=max(0,min(248,bounds.width-20))
+        let icon:CGFloat=compact ? 28:40,titleH:CGFloat=compact ? 32:38
+        let hintH:CGFloat=compact ? 36:44
+        headline.font = .systemFont(ofSize:compact ? 12:15,weight:.semibold)
+        hint.font = .systemFont(ofSize:compact ? 10:11)
+        let showText=bounds.height>=icon+titleH+12 && width>=54
+        let showHint=showText && bounds.height>=icon+titleH+hintH+22
+        headline.isHidden = !showText;hint.isHidden = !showHint
+        let height=icon+(showText ? titleH+6:0)+(showHint ? hintH+4:0)
+        var top=bounds.midY+height/2
+        let iconSize=max(0,min(icon,min(bounds.width,bounds.height)))
+        symbol.frame=CGRect(x:bounds.midX-iconSize/2,y:top-iconSize,width:iconSize,height:iconSize)
+        top-=icon+6
+        headline.frame=showText ? CGRect(x:bounds.midX-width/2,y:top-titleH,width:width,height:titleH):.zero
+        top-=titleH+4
+        hint.frame=showHint ? CGRect(x:bounds.midX-width/2,y:top-hintH,width:width,height:hintH):.zero
+    }
+    #if MIRROR_UI_TESTS
+    var contentFits:Bool {subviews.filter{!$0.isHidden}.allSatisfy{bounds.insetBy(dx:-0.5,dy:-0.5).contains($0.frame)}}
+    #endif
+}
+
+// The shell is decorative and sits BEHIND the full input canvas. Only the
+// standby surface is rounded; live HEVC keeps all four source-image corners.
+private final class MirrorPhoneStage:NSView {
+    let phone:PhoneView
+    let shell=NSView(frame:.zero)
+    let standby=MirrorStandbyView(frame:.zero)
+    private(set) var screenRect=CGRect.zero
+    init(phone:PhoneView){
+        self.phone=phone
+        super.init(frame:.zero);wantsLayer=true
+        shell.wantsLayer=true;shell.layer?.cornerRadius=18;shell.layer?.cornerCurve = .continuous
+        shell.layer?.borderWidth=1;shell.layer?.masksToBounds=false
+        shell.layer?.shadowColor=NSColor.black.cgColor;shell.layer?.shadowOpacity=0.14
+        shell.layer?.shadowRadius=7;shell.layer?.shadowOffset=CGSize(width:0,height:-2)
+        phone.autoresizingMask=[.width,.height]
+        addSubview(shell);addSubview(phone);addSubview(standby)
+        refreshAppearance()
+    }
+    required init?(coder:NSCoder){fatalError("init(coder:) not supported")}
+    private func refreshAppearance(){
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            shell.layer?.backgroundColor=NSColor.controlBackgroundColor.cgColor
+            shell.layer?.borderColor=NSColor.separatorColor.cgColor
+        }
+    }
+    override func viewDidChangeEffectiveAppearance(){super.viewDidChangeEffectiveAppearance();refreshAppearance()}
+    override func viewDidMoveToWindow(){super.viewDidMoveToWindow();refreshAppearance()}
+    func updateGeometry(_ value:VideoGeometry){phone.geometry=value;needsLayout=true}
+    func setLive(_ live:Bool,title:String,subtitle:String,detail:String){
+        // Switching the overlay does not resize the screen or interrupt decoding.
+        phone.showsVideo=live;standby.isHidden=live
+        if !live {standby.update(title:title,subtitle:subtitle,detail:detail)}
+    }
+    override func layout(){
+        super.layout()
+        let g=phone.geometry
+        screenRect=PhoneStageLayout.screen(in:bounds,size:g.map{CGSize(width:$0.contentW,height:$0.contentH)} ?? PhoneStageLayout.defaultSize,rotation:g?.rotation ?? 0)
+        CATransaction.begin();CATransaction.setDisableActions(true)
+        shell.frame=PhoneStageLayout.shell(for:screenRect)
+        shell.layer?.shadowPath=CGPath(roundedRect:shell.bounds,cornerWidth:18,cornerHeight:18,transform:nil)
+        phone.frame=bounds;phone.needsLayout=true
+        standby.frame=screenRect;standby.needsLayout=true
+        CATransaction.commit()
+    }
+}
+
 @MainActor final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuItemValidation {
     private var window:NSWindow!, phone:PhoneView!
     private var statusDot:NSView!
-    private var emptyState:NSStackView!, emptyDetail:NSTextField!
-    private var hasLiveImage=false
+    private var phoneStage:MirrorPhoneStage!
     private var statusLabel:NSTextField!, statsLabel:NSTextField!, clipLabel:NSTextField!
     private var pinButton:NSButton!, clipboardButton:NSButton!, updateButton:NSButton!
     private var captureButton:MirrorToolButton!, rotateButton:NSButton!, managerButton:NSButton!
@@ -192,7 +289,6 @@ private final class MirrorToolButton: MirrorFrameButton {
         return line
     }
     private func setStatus(_ text:String,ready:Bool=false) {
-        if ready { hasLiveImage=true }
         let lower=text.lowercased()
         if ready {statusLabel.stringValue="Connected"}
         else if lower.contains("developer mode required") {statusLabel.stringValue="Developer Mode required"}
@@ -206,8 +302,17 @@ private final class MirrorToolButton: MirrorFrameButton {
         else {statusLabel.stringValue="Connection issue"}
         statusLabel.toolTip=text;statusDot.toolTip=text
         statusDot.layer?.backgroundColor=(ready ? NSColor.systemGreen : NSColor.systemOrange).cgColor
-        emptyState.isHidden=hasLiveImage || ready
-        emptyDetail.stringValue=ready ? "" : text
+        let hint:String
+        switch statusLabel.stringValue {
+        case "Waiting for iPhone":hint="Connect via USB. Unlock and trust this Mac."
+        case "Developer Mode required":hint="Enable Developer Mode, then reconnect."
+        case "Preparing iPhone":hint="Setting up developer services…"
+        case "Reconnecting", "Recovering":hint="Restoring the USB connection…"
+        case "Paused":hint="Unlock your iPhone to resume."
+        case "Connecting":hint="Unlock your iPhone and follow any prompts."
+        default:hint="Check USB and click Reconnect."
+        }
+        phoneStage.setLive(ready,title:statusLabel.stringValue,subtitle:hint,detail:text)
     }
     private func setClipStatus(_ text:String) {
         clipLabel.stringValue=text;clipLabel.toolTip=text
@@ -216,7 +321,7 @@ private final class MirrorToolButton: MirrorFrameButton {
         // Portrait-first window; keep a single point-based layout across Retina displays.
         let visible=NSScreen.main?.visibleFrame.size ?? NSSize(width:900,height:900)
         let h=min(820,max(440,visible.height-74))
-        let w=min(max(344,(h-110)*CGFloat(1248.0/2704.0)+24),max(344,visible.width-24))
+        let w=min(max(344,(h-110)*CGFloat(1248.0/2704.0)+2*PhoneStageLayout.inset+8),max(344,visible.width-24))
         window=NSWindow(contentRect:NSRect(x:0,y:0,width:w,height:h),styleMask:[.titled,.closable,.miniaturizable,.resizable,.fullSizeContentView],backing:.buffered,defer:false)
         window.title="iPhoneMirror";window.contentMinSize=NSSize(width:344,height:440)
         window.collectionBehavior=[.fullScreenPrimary];window.isReleasedWhenClosed=false;window.delegate=self
@@ -226,9 +331,8 @@ private final class MirrorToolButton: MirrorFrameButton {
         window.titleVisibility = .visible;window.titlebarAppearsTransparent=true;window.tabbingMode = .disallowed
         let root=MirrorWindowFrame(frame:.zero);window.contentView=root
         let contentTop=(window.contentLayoutGuide as? NSLayoutGuide)?.topAnchor ?? root.topAnchor
-        phone=PhoneView(frame:.zero);phone.translatesAutoresizingMaskIntoConstraints=false
-        // The video and hit-test geometry remain unchanged. Only the outer matte is clear.
-        phone.layer?.backgroundColor=NSColor.clear.cgColor
+        phone=PhoneView(frame:.zero)
+        phoneStage=MirrorPhoneStage(phone:phone);phoneStage.translatesAutoresizingMaskIntoConstraints=false
 
         statusDot=NSView();statusDot.wantsLayer=true;statusDot.layer?.cornerRadius=3.5
         statusDot.translatesAutoresizingMaskIntoConstraints=false
@@ -266,17 +370,6 @@ private final class MirrorToolButton: MirrorFrameButton {
         header.translatesAutoresizingMaskIntoConstraints=false
         header.heightAnchor.constraint(equalToConstant:34).isActive=true
 
-        // A proper empty state, visible only before the first live frame.
-        let deviceIcon=NSImageView();deviceIcon.image=NSImage(systemSymbolName:"iphone",accessibilityDescription:"iPhone")?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:38,weight:.light))
-        deviceIcon.contentTintColor = .secondaryLabelColor;deviceIcon.imageScaling = .scaleProportionallyDown
-        deviceIcon.translatesAutoresizingMaskIntoConstraints=false
-        NSLayoutConstraint.activate([deviceIcon.widthAnchor.constraint(equalToConstant:48),deviceIcon.heightAnchor.constraint(equalToConstant:48)])
-        let emptyTitle=label("Your iPhone, on Mac",size:16);emptyTitle.font = .systemFont(ofSize:16,weight:.semibold);emptyTitle.textColor = .labelColor
-        let emptyHint=label("Connect an unlocked iPhone using USB.",size:11);emptyHint.alignment = .center;emptyHint.maximumNumberOfLines=2;emptyHint.lineBreakMode = .byWordWrapping
-        emptyDetail=label("Starting USB bridge…",size:10);emptyDetail.alignment = .center;emptyDetail.maximumNumberOfLines=3;emptyDetail.lineBreakMode = .byWordWrapping
-        emptyState=NSStackView(views:[deviceIcon,emptyTitle,emptyHint,emptyDetail]);emptyState.orientation = .vertical;emptyState.alignment = .centerX;emptyState.spacing=8
-        emptyState.translatesAutoresizingMaskIntoConstraints=false
-
         let home=control("Home","home","house.fill")
         let lock=control("Lock","lock","lock.fill")
         rotateButton=iconButton("Rotate right","iphone.landscape",#selector(rotateRight(_:)),"rotate",size:34,fallback:"rotate.right")
@@ -303,14 +396,13 @@ private final class MirrorToolButton: MirrorFrameButton {
         clipLabel.translatesAutoresizingMaskIntoConstraints=false
         // Keep full telemetry in Diagnostics instead of constantly displaying debug numbers.
         statsLabel=label("Waiting for stream…",size:10,mono:true)
-        root.addSubview(header);root.addSubview(phone);root.addSubview(emptyState);root.addSubview(dockPanel);root.addSubview(clipLabel)
+        root.addSubview(header);root.addSubview(phoneStage);root.addSubview(dockPanel);root.addSubview(clipLabel)
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo:contentTop,constant:7),header.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:12),header.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-12),
-            phone.topAnchor.constraint(equalTo:header.bottomAnchor,constant:10),phone.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:4),phone.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-4),
-            emptyState.centerXAnchor.constraint(equalTo:phone.centerXAnchor),emptyState.centerYAnchor.constraint(equalTo:phone.centerYAnchor),emptyState.widthAnchor.constraint(lessThanOrEqualTo:phone.widthAnchor,constant:-36),emptyHint.widthAnchor.constraint(lessThanOrEqualTo:emptyState.widthAnchor),emptyDetail.widthAnchor.constraint(lessThanOrEqualTo:emptyState.widthAnchor),
-            dockPanel.topAnchor.constraint(equalTo:phone.bottomAnchor,constant:8),dockPanel.centerXAnchor.constraint(equalTo:root.centerXAnchor),dockPanel.leadingAnchor.constraint(greaterThanOrEqualTo:root.leadingAnchor,constant:10),dockPanel.trailingAnchor.constraint(lessThanOrEqualTo:root.trailingAnchor,constant:-10),
+            phoneStage.topAnchor.constraint(equalTo:header.bottomAnchor,constant:10),phoneStage.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:4),phoneStage.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-4),
+            dockPanel.topAnchor.constraint(equalTo:phoneStage.bottomAnchor,constant:8),dockPanel.centerXAnchor.constraint(equalTo:root.centerXAnchor),dockPanel.leadingAnchor.constraint(greaterThanOrEqualTo:root.leadingAnchor,constant:10),dockPanel.trailingAnchor.constraint(lessThanOrEqualTo:root.trailingAnchor,constant:-10),
             clipLabel.topAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:5),clipLabel.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:12),clipLabel.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-12),clipLabel.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-9),
-            phone.heightAnchor.constraint(greaterThanOrEqualToConstant:150)
+            phoneStage.heightAnchor.constraint(greaterThanOrEqualToConstant:150)
         ])
         setControls(false);setStatus("Starting USB bridge…");window.center()
         if present {
@@ -424,7 +516,7 @@ private final class MirrorToolButton: MirrorFrameButton {
         let available=(window.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x:0,y:0,width:900,height:900)
         let chrome=max(0,window.frame.height-phone.bounds.height)
         let h=min(phone.bounds.height,max(150,available.height-chrome-20))
-        let w=min(available.width-20,max(window.contentMinSize.width,(h-16)*CGFloat(ratio)+24))
+        let w=min(available.width-20,max(window.contentMinSize.width,(h-2*PhoneStageLayout.inset)*CGFloat(ratio)+2*PhoneStageLayout.inset+8))
         guard let root=window.contentView else{return}
         window.setContentSize(NSSize(width:w,height:root.bounds.height))
         var frame=window.frame
@@ -519,7 +611,7 @@ private final class MirrorToolButton: MirrorFrameButton {
             guard let self=self,self.bridgeGeneration==g,!self.closing else{return}
             let setup=self.readSetup() ?? self.lastSetup,requested=self.restartRequested
             self.restartRequested=false;self.clearSetup();self.bridgeGeneration+=1
-            self.connected=false;self.pump?.reset();self.phone.stopInputLocally();self.clipboard?.setConnected(false);self.setControls(false);self.stream?.stop();self.hasLiveImage=false;self.api?.stop();self.bridge=nil
+            self.connected=false;self.pump?.reset();self.phone.stopInputLocally();self.clipboard?.setConnected(false);self.setControls(false);self.stream?.stop();self.api?.stop();self.bridge=nil
             try? self.logHandle?.close();self.logHandle=nil
             if requested {self.launchBridge()}
             else if proc.terminationStatus==42 {self.setStatus(setup?.message ?? "Developer Disk Image setup failed. Click Reconnect after checking the iPhone.")}
@@ -535,7 +627,7 @@ private final class MirrorToolButton: MirrorFrameButton {
         pump.onTiming={[weak self] wait,ack,q in guard let self=self else{return};self.hidWait=wait;self.hidAck=ack;self.hidQ=q}
         clipboard.onStatus={[weak self] text in self?.setClipStatus(text)};clipboard.setEnabled(clipboardEnabled)
         stream=NativeStream(api:api,layer:phone.displayLayer)
-        stream.onGeometry={[weak self] geom in guard let self=self,self.bridgeGeneration==g else{return};self.phone.geometry=geom}
+        stream.onGeometry={[weak self] geom in guard let self=self,self.bridgeGeneration==g else{return};self.phoneStage.updateGeometry(geom)}
         stream.onStatus={[weak self] text,ready in
             guard let self=self,self.bridgeGeneration==g,!self.closing else{return}
             self.setStatus(text,ready:ready)
@@ -624,7 +716,9 @@ private final class MirrorToolButton: MirrorFrameButton {
             frame.refreshFrame(fullScreen:false)
             test("exit-fullscreen-restores-exterior",frame.layer?.cornerRadius == MirrorWindowFrame.radius && frame.layer?.borderWidth == 1)
         } else {test("fullscreen-frame-backing",false)}
-        test("first-connection-placeholder",!emptyState.isHidden)
+        test("first-connection-placeholder",!phoneStage.standby.isHidden && phone.displayLayer.superlayer?.isHidden==true)
+        test("standby-separate-from-video",phoneStage.standby.superview === phoneStage && phone.superview === phoneStage && phoneStage.standby.layer?.cornerRadius == 12)
+        test("standby-uses-default-portrait",abs(phoneStage.screenRect.width/phoneStage.screenRect.height-390.0/844.0)<0.0001)
         test("offline-device-controls",controlButtons.allSatisfy{!$0.isEnabled})
         test("offline-update-available",updateButton.isEnabled)
         test("update-centered-icon-and-title",updateButton.image != nil && updateButton.imagePosition == .imageLeading && updateButton.imageHugsTitle && updateButton.alignment == .center)
@@ -652,7 +746,7 @@ private final class MirrorToolButton: MirrorFrameButton {
         test("waiting-state",statusLabel.stringValue == "Waiting for iPhone")
         setStatus("Connected · native HEVC",ready:true);setControls(true)
         test("connected-state",statusLabel.stringValue == "Connected")
-        test("connected-placeholder-hidden",emptyState.isHidden)
+        test("connected-placeholder-hidden",phoneStage.standby.isHidden && phone.showsVideo)
         test("connected-device-controls",controlButtons.allSatisfy{$0.isEnabled})
         test("connected-camera-enabled",captureButton.isEnabled)
         connected=true
@@ -661,7 +755,7 @@ private final class MirrorToolButton: MirrorFrameButton {
         captureBusy=true;setControls(true);test("busy-camera-disabled",!captureButton.isEnabled)
         captureBusy=false;setControls(true)
         setStatus("Reconnecting…",ready:false);setControls(false)
-        test("recovering-keeps-previous-image",emptyState.isHidden)
+        test("recovering-shows-standby",!phoneStage.standby.isHidden && !phone.showsVideo && phone.displayLayer.superlayer?.isHidden==true)
         test("recovering-disables-device-controls",controlButtons.allSatisfy{!$0.isEnabled})
         test("recovering-cancels-capture",!captureButton.isEnabled && !captureBusy && captureTask==nil)
         let sizes=[NSSize(width:344,height:440),NSSize(width:420,height:740),NSSize(width:800,height:600)]
@@ -669,10 +763,15 @@ private final class MirrorToolButton: MirrorFrameButton {
             root.appearance=NSAppearance(named:appearance)
             for size in sizes {
                 window.setContentSize(size);root.layoutSubtreeIfNeeded()
+                phoneStage.layoutSubtreeIfNeeded();phone.layoutSubtreeIfNeeded();phoneStage.standby.layoutSubtreeIfNeeded()
                 let label="\(appearance.rawValue)-\(Int(size.width))x\(Int(size.height))"
                 let allowed=root.convert(window.contentLayoutRect,from:nil).insetBy(dx:-1,dy:-1)
                 test("\(label)-rounded-exterior",root.layer?.cornerRadius == MirrorWindowFrame.radius && root.layer?.masksToBounds == false)
                 test("\(label)-video-fits",phone.bounds.width>0 && phone.bounds.height>=149 && allowed.contains(phone.convert(phone.bounds,to:root)))
+                let screen=phoneStage.screenRect,shell=phoneStage.shell.frame
+                test("\(label)-shell-centered",abs(screen.midX-phoneStage.bounds.midX)<0.5 && abs(screen.midY-phoneStage.bounds.midY)<0.5 && shell.insetBy(dx:-0.5,dy:-0.5).contains(screen) && phoneStage.bounds.insetBy(dx:-0.5,dy:-0.5).contains(shell))
+                test("\(label)-standby-contained",phoneStage.standby.frame==screen && phoneStage.standby.contentFits)
+                test("\(label)-standby-layer-visibility",!phoneStage.standby.isHidden && phone.displayLayer.superlayer?.isHidden==true)
                 let buttons=chromeButtons
                 let videoRect=phone.convert(phone.bounds,to:root)
                 test("\(label)-buttons-fit",buttons.allSatisfy{ $0.window === window && $0.bounds.width>0 && $0.bounds.height>0 && allowed.contains($0.convert($0.bounds,to:root)) })
@@ -688,9 +787,14 @@ private final class MirrorToolButton: MirrorFrameButton {
             }
         }
         for r in [0,90,180,270] {
-            phone.geometry=VideoGeometry(fullW:1248,fullH:2704,contentW:1248,contentH:2704,rotation:r)
-            root.layoutSubtreeIfNeeded()
-            phone.layoutSubtreeIfNeeded()
+            phoneStage.updateGeometry(VideoGeometry(fullW:1248,fullH:2704,contentW:1248,contentH:2704,rotation:r))
+            root.layoutSubtreeIfNeeded();phoneStage.layoutSubtreeIfNeeded();phone.layoutSubtreeIfNeeded();phoneStage.standby.layoutSubtreeIfNeeded()
+            let rect=phoneStage.screenRect
+            test("rotation-\(r)-aligned-stage",rect==phone.contentRect && phoneStage.standby.frame==rect && phoneStage.shell.frame.insetBy(dx:-0.5,dy:-0.5).contains(rect) && phoneStage.standby.contentFits)
+            setStatus("Connected · native HEVC",ready:true)
+            test("rotation-\(r)-live-visible",phoneStage.standby.isHidden && phone.displayLayer.superlayer?.isHidden==false)
+            setStatus("Reconnecting…",ready:false)
+            test("rotation-\(r)-stable-recovery",phoneStage.screenRect==rect && !phoneStage.standby.isHidden && phone.displayLayer.superlayer?.isHidden==true)
             let frame=phone.displayLayer.frame
             test("rotation-\(r)-renderer-bounds",frame.width>0 && frame.height>0 && frame.width.isFinite && frame.height.isFinite)
             if let clip=phone.displayLayer.superlayer {
