@@ -197,6 +197,31 @@ class QuickFlow(unittest.IsolatedAsyncioTestCase):
         self.sign.side_effect=fake_sign
         await self.run_quick()
         self.verify.assert_awaited_once()
+    async def test_custom_bundle_flow_checks_existing_identity_before_install(self):
+        custom='com.example.custom'
+        self.args.new_bundle=custom
+        self.args.version_override='6.33.1'
+        async def fake_sign(args,serial,**kwargs):
+            self.assertEqual(args.new_bundle,custom)
+            self.assertEqual(args.version_override,'6.33.1')
+            self.out=Path(args.output);self.out.write_bytes(b'signed fixture')
+            return dict(bundleID=custom,profile=True,resources=True,size=self.out.stat().st_size,
+                        version='6.33.1',signingIdentity=IDENTITY,signingIdentifier=TEAM+'.'+custom)
+        self.sign.side_effect=fake_sign
+        class Proxy:
+            def __init__(self,**kwargs):pass
+            async def __aenter__(self):return self
+            async def __aexit__(self,*args):pass
+            async def get_apps(self,**kwargs):return {custom:{'ApplicationIdentifier':TEAM+'.'+custom}}
+        modules={'pymobiledevice3.services.installation_proxy':types.SimpleNamespace(InstallationProxyService=Proxy)}
+        with patch.dict(sys.modules,modules),patch.object(dt,'read_device_profiles',AsyncMock(return_value=[])):
+            with self.assertRaisesRegex(dt.DeviceError,'unambiguous'):await self.run_quick()
+            self.verify.assert_not_awaited()
+        with patch.dict(sys.modules,modules),patch.object(dt,'read_device_profiles',AsyncMock(return_value=[dev_profile(custom)])):
+            await self.run_quick()
+            self.verify.assert_awaited_once()
+        self.assertEqual(self.source.read_bytes(),self.before)
+
     async def test_mismatched_version_never_installs(self):
         self.args.version_override='6.33.1'
         with self.assertRaisesRegex(dt.DeviceError,'expected IPA'):await self.run_quick()

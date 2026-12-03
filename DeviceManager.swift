@@ -598,7 +598,7 @@ private struct ManagerEvent: Decodable {
         copyBundleButton.isEnabled = !busy && selected != nil
         deviceToolsButton.isEnabled = !busy && device != nil
         quickButton.isEnabled=canChangeIPA
-        quickButton.title=preparedForManualInstall ? "Install Signed":"Install"
+        quickButton.title=preparedForManualInstall ? "Install Signed":"Sign & Install"
         quickButton.toolTip=preparedForManualInstall ? "Install the signed copy you just saved":"Automatically provision, sign and install the selected IPA on this iPhone"
         filter.isEnabled = !busy && appsVisible;libraryButton.isEnabled = !busy && appsVisible
         renewButton.isEnabled = !busy && appsVisible && device != nil && selectedApp?.canRenew==true
@@ -1118,6 +1118,7 @@ private struct ManagerEvent: Decodable {
                 self.displayNameField.placeholderString=metadata.name
                 self.versionField.placeholderString=metadata.version
                 self.buildField.placeholderString=metadata.buildVersion ?? "Keep original build"
+                self.bundleField.toolTip="Original: "+metadata.bundleID+"\nLeave blank for automatic signing ID; enter the exact destination ID to customize."
                 self.status.stringValue="IPA selected · signature not verified"
                 self.status.toolTip="Quick Install signs a temporary copy. Use Advanced to install an already-signed IPA or choose a profile manually."
                 if quick {
@@ -1589,7 +1590,10 @@ private struct ManagerEvent: Decodable {
         ipaURL=URL(fileURLWithPath:"/tmp/fixture.ipa");syncControls()
         checks.append(("manager-quick-ready-with-ipa",quickButton.isEnabled && canChangeIPA))
         checks.append(("installer-rename-ready",renameIPAButton.isEnabled && renameIPAButton.title=="Rename IPA…"))
-        checks.append(("installer-metadata-ready",bundleField.isEnabled && versionField.isEnabled && buildField.isEnabled && accountButton.isEnabled))
+        checks.append(("installer-metadata-ready",bundleField.isEnabled && versionField.isEnabled && buildField.isEnabled && accountButton.isEnabled && quickButton.title=="Sign & Install"))
+        let fixtureDevice=device;device=nil;syncControls()
+        checks.append(("installer-offline-rename-and-edit",renameIPAButton.isEnabled && bundleField.isEnabled && versionField.isEnabled && !quickButton.isEnabled))
+        device=fixtureDevice;syncControls()
         let previousURL=ipaURL;ipaURL=libraryURL.appendingPathComponent("fixture.ipa");syncControls()
         checks.append(("installer-managed-rename-disabled",!renameIPAButton.isEnabled));ipaURL=previousURL;syncControls()
         busy=true;syncControls()
