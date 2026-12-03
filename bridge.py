@@ -123,10 +123,13 @@ async def dispatch_job(server, body):
         except Exception as exc:
             LOG.warning('Clipboard write failed (%s)', type(exc).__name__)
             return 503, b'clipboard write failed'
+    # Capture the session before waiting for the lock: a delayed job from
+    # the old session must never execute against a newly recovered phone.
+    session = getattr(server, '_active_session_id', None)
     async with server._native_lock:
-        if server._device_disconnected.is_set() or server._active_service is None:
-            return 503, b'device not ready'
-        session = getattr(server, '_active_session_id', None)
+        if (session is None or server._device_disconnected.is_set() or server._active_service is None
+                or getattr(server, '_active_session_id', None) != session):
+            return 503, b'device session changed'
         if getattr(server, '_native_session', None) != session:
             server._native_session = session
             server._native_touch = None
@@ -137,6 +140,8 @@ async def dispatch_job(server, body):
             if not alive():
                 raise ConnectionError('session changed')
             code, _ = await handler(encode(payload))
+            if not alive():
+                raise ConnectionError('session changed during input')
             if code != 200:
                 raise RuntimeError('device rejected input')
         async def key(usages):
@@ -215,6 +220,8 @@ async def dispatch_job(server, body):
                     await asyncio.sleep(.05)
         try:
             result = await asyncio.wait_for(run(), timeout=12)
+            if not alive():
+                return 503, b'device session changed'
             return result if result is not None else (200, b'ok')
         except (Exception, asyncio.CancelledError) as exc:
             # No clipboard/key content in log. Never retry an ambiguous input.

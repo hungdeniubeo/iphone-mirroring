@@ -399,5 +399,28 @@ test("ipa-rename/preserves-bytes-and-library") {
     catch IPARename.Failure.managedArchive {}
     try expect((try? Data(contentsOf:managed))==data,"managed bytes unchanged")
 }
+test("usb-recovery/idle-heartbeats") {
+    try expect(!USBRecoveryBudget.transportExpired(lastRecord:nil,now:1000),"no active subscription")
+    try expect(!USBRecoveryBudget.transportExpired(lastRecord:100,now:119.99),"allow idle heartbeats")
+    try expect(USBRecoveryBudget.transportExpired(lastRecord:100,now:120),"missing heartbeat")
+    try expect(!USBRecoveryBudget.devicePauseExpired(since:100,now:144.99),"allow transient iPhone pause")
+    try expect(USBRecoveryBudget.devicePauseExpired(since:100,now:145),"bounded pause")
+}
+test("usb-recovery/startup-grace-and-backoff") {
+    var r=USBRecoveryBudget()
+    for i in 0..<10 {r.failed(at:Double(i));try expect(!r.shouldRestartBridge(at:Double(i)),"allow eager device startup")}
+    try expect(r.shouldRestartBridge(at:45),"persistent outage escalates")
+    try expect(r.streamDelay==8 && r.bridgeDelay==60,"bounded delay")
+}
+test("usb-recovery/short-lived-reconnect") {
+    var r=USBRecoveryBudget()
+    r.failed(at:0);r.ready(at:2);r.failed(at:4)
+    r.ready(at:8);r.ready(at:9);r.failed(at:10)
+    r.ready(at:20);r.failed(at:45)
+    try expect(r.failures==4 && r.shouldRestartBridge(at:45),"rapid HID failures must not reset recovery budget")
+    r.ready(at:50);r.ready(at:80);r.failed(at:110)
+    try expect(r.failures==1 && !r.shouldRestartBridge(at:110),"reset after one minute of continuous health")
+    try expect(r.streamDelay==0.6 && r.bridgeDelay==2,"fresh recovery")
+}
 print("Swift protocol: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }

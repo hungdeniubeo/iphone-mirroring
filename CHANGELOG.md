@@ -1,3 +1,8 @@
+# 2.1.2
+
+- Recover automatically from HID timeout/backlog and a stalled video transport; wait for a fresh keyframe after device pause and acknowledge release-all before enabling the toolbar. Detect missing complete-record heartbeats, not low FPS. Bound keyframe requests, preserve the recovery budget across short-lived reconnects, and escalate persistent failures to a backed-off bridge restart. Defer bridge restart during device operations and prevent overlapping bridge processes; reduce App Nap while connected without preventing sleep.
+- Fence queued and in-flight input to the exact media session, never replay failed commands, expose recovery diagnostics, and add portable recovery/session-race tests. Keep USB-only scope, existing HEVC quality, UI and IPA operations.
+
 # 2.1.1
 
 - Split IPA Installer and App Manager into separate native sheets with independent toolbar/menu entries and shared device-operation locking. Add selected-app details, Copy Bundle ID and More device tools to App Manager.

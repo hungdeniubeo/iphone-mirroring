@@ -33,7 +33,7 @@ final class InputPump {
             jobs[jobs.count-1]=item;last.completion?(false)
         } else {
             // A dead connection must not store a second of clicks to replay.
-            guard jobs.count<128 else{reset();completion?(false);onError?("Input backlog — reconnect before continuing");return}
+            guard jobs.count<128 else{reset();completion?(false);onError?("Input backlog");return}
             jobs.append(item)
         }
         pump()
@@ -56,7 +56,7 @@ final class InputPump {
                     if item.kind=="system",let refusal=e as? APIError,refusal.message=="HTTP 422" {
                         item.completion?(false);self.pump()
                     }else{
-                        self.reset();item.completion?(false);self.onError?("Input failed: \(e.localizedDescription). Reconnect to resume.")
+                        self.reset();item.completion?(false);self.onError?("Input failed: \(e.localizedDescription)")
                     }
                 }
             }

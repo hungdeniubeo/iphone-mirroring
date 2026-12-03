@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import QuartzCore
 import UserNotifications
+import Darwin
 
 // Round the outer macOS window backing without clipping the view hierarchy:
 // the display layer must retain its original rectangular frame and hit testing.
@@ -215,8 +216,11 @@ private final class MirrorPhoneStage:NSView {
     private var chromeViews=[NSView](), normalStageConstraints=[NSLayoutConstraint](), miniStageConstraints=[NSLayoutConstraint]()
     private struct SetupStatus:Decodable {let state:String;let message:String}
     private var setupDirectory:URL?, setupTimer:Timer?, lastSetup:SetupStatus?
-    private var restartRequested=false
-    private var restartCount=0, restartWork:DispatchWorkItem?, bridgeStarted=0.0
+    private var restartRequested=false,restartImmediate=false
+    private var bridgeRecovery=USBRecoveryBudget(),restartWork:DispatchWorkItem?
+    private var bridgeEmbedded=false
+    private var streamRecoveryCount=0,bridgeRestartCount=0,lastRecoveryReason="None"
+    private var liveActivity:NSObjectProtocol?
     private var controlButtons=[NSButton]()
     private var chromeButtons=[NSButton]()
     private var dockButtons=[NSButton](),quickButtons=[NSButton]()
@@ -827,7 +831,7 @@ private final class MirrorPhoneStage:NSView {
     }
     @objc private func showDiagnostics(_ sender:Any?) {
         let alert=NSAlert();alert.messageText="Stream diagnostics"
-        alert.informativeText=statsLabel.toolTip ?? statsLabel.stringValue
+        alert.informativeText=(statsLabel.toolTip ?? statsLabel.stringValue)+"\n\nStream recovery requests: \(streamRecoveryCount)\nBridge restarts: \(bridgeRestartCount)\nLast recovery: \(lastRecoveryReason)"
         alert.addButton(withTitle:"Done");alert.addButton(withTitle:"Open Log")
         alert.beginSheetModal(for:window){[weak self] result in if result == .alertSecondButtonReturn{self?.showLog(nil)}}
     }
@@ -870,14 +874,21 @@ private final class MirrorPhoneStage:NSView {
             setupTimer?.invalidate();setupTimer=nil;stream?.start()
         }
     }
+    private func setLiveActivity(_ on:Bool) {
+        if on,liveActivity==nil {
+            // Reduce App Nap while mirroring, but do not override intentional
+            // Mac sleep, display sleep or the user's power settings.
+            liveActivity=ProcessInfo.processInfo.beginActivity(options:.userInitiatedAllowingIdleSystemSleep,reason:"Live USB iPhone mirroring")
+        }else if !on,let activity=liveActivity {
+            ProcessInfo.processInfo.endActivity(activity);liveActivity=nil
+        }
+    }
     private func scheduleBridgeRestart() {
         guard !closing else{return}
         restartWork?.cancel()
-        if ProcessInfo.processInfo.systemUptime-bridgeStarted>60 {restartCount=0}
-        restartCount+=1
-        if restartCount>6 {setStatus("USB bridge stopped · Reconnect to retry");return}
-        let delay=min(30.0,2.0*pow(1.8,Double(restartCount-1)))
-        setStatus("USB bridge restarting…")
+        bridgeRecovery.failed(at:ProcessInfo.processInfo.systemUptime)
+        let delay=bridgeRecovery.bridgeDelay
+        setStatus("USB bridge restarting in \(Int(delay.rounded()))s…")
         let g=bridgeGeneration
         let work=DispatchWorkItem{[weak self] in
             guard let self=self,!self.closing,self.bridgeGeneration==g,self.bridge==nil else{return}
@@ -885,16 +896,62 @@ private final class MirrorPhoneStage:NSView {
         }
         restartWork=work;DispatchQueue.main.asyncAfter(deadline:.now()+delay,execute:work)
     }
+    private func finishBridgeRestartRequest(_ process:Process,generation:Int) {
+        guard !closing,restartRequested,bridgeGeneration==generation,bridge===process else{return}
+        if deviceManager?.isDeviceOperationRunning==true {
+            setStatus("Waiting for the device operation before reconnecting…")
+            let work=DispatchWorkItem{[weak self,weak process] in
+                guard let self=self,let process=process else{return}
+                self.finishBridgeRestartRequest(process,generation:generation)
+            }
+            restartWork?.cancel();restartWork=work;DispatchQueue.main.asyncAfter(deadline:.now()+2,execute:work)
+            return
+        }
+        if process.isRunning {process.interrupt()}
+        // Upstream has bounded graceful teardown, but a wedged device RPC
+        // may outlive it. Never create a replacement before this process
+        // has actually exited. Only hard-kill our own embedded runtime.
+        DispatchQueue.main.asyncAfter(deadline:.now()+35){[weak self,weak process] in
+            guard let self=self,let process=process,!self.closing,self.bridgeGeneration==generation,self.bridge===process,process.isRunning else{return}
+            process.terminate()
+            DispatchQueue.main.asyncAfter(deadline:.now()+15){[weak self,weak process] in
+                guard let self=self,let process=process,!self.closing,self.bridgeGeneration==generation,self.bridge===process,process.isRunning,self.bridgeEmbedded else{return}
+                Darwin.kill(process.processIdentifier,SIGKILL)
+            }
+        }
+    }
+    private func requestBridgeRestart(_ reason:String,manual:Bool=false) {
+        guard !closing,!restartRequested else{return}
+        lastRecoveryReason=reason;bridgeRestartCount+=1
+        if manual {bridgeRecovery=USBRecoveryBudget()}
+        restartWork?.cancel();restartWork=nil
+        bridgeRecovery.unavailable(at:ProcessInfo.processInfo.systemUptime)
+        setLiveActivity(false)
+        phone.stopInputLocally();pump?.reset();clipboard?.setConnected(false);connected=false;setControls(false);setStatus("Reconnecting…")
+        guard let process=bridge else{launchBridge();return}
+        restartRequested=true;restartImmediate=manual
+        setupTimer?.invalidate();setupTimer=nil;stream?.stop()
+        finishBridgeRestartRequest(process,generation:bridgeGeneration)
+    }
     private func launchBridge() {
         guard !closing,bridge==nil else{return}
-        restartRequested=false;clearSetup()
-        restartWork?.cancel();restartWork=nil;bridgeGeneration+=1;let g=bridgeGeneration
-        bridgeStarted=ProcessInfo.processInfo.systemUptime
+        restartWork?.cancel();restartWork=nil
+        if deviceManager?.isDeviceOperationRunning==true {
+            setStatus("Waiting for the device operation before reconnecting…")
+            let g=bridgeGeneration
+            let work=DispatchWorkItem{[weak self] in
+                guard let self=self,!self.closing,self.bridgeGeneration==g,self.bridge==nil else{return};self.launchBridge()
+            }
+            restartWork=work;DispatchQueue.main.asyncAfter(deadline:.now()+2,execute:work);return
+        }
+        restartRequested=false;restartImmediate=false;clearSetup()
+        bridgeGeneration+=1;let g=bridgeGeneration
         token=UUID().uuidString+UUID().uuidString
         guard let script=Bundle.main.url(forResource:"bridge",withExtension:"py"),let resources=Bundle.main.resourceURL else{setStatus("Missing bridge resources — reinstall app");return}
         let runtime=resources.appendingPathComponent("runtime",isDirectory:true)
         let python=runtime.appendingPathComponent("bin/python3.13")
         let embedded=FileManager.default.isExecutableFile(atPath:python.path)
+        bridgeEmbedded=embedded
         var executable=python
         if !embedded {
             guard let uvFile=Bundle.main.url(forResource:"uv-path",withExtension:"txt"),let raw=try? String(contentsOf:uvFile,encoding:.utf8) else{setStatus("Missing embedded runtime — reinstall app");return}
@@ -918,32 +975,56 @@ private final class MirrorPhoneStage:NSView {
         p.environment=environment;p.standardOutput=logHandle;p.standardError=logHandle
         p.terminationHandler={[weak self] proc in DispatchQueue.main.async {
             guard let self=self,self.bridgeGeneration==g,!self.closing else{return}
-            let setup=self.readSetup() ?? self.lastSetup,requested=self.restartRequested
-            self.restartRequested=false;self.clearSetup();self.bridgeGeneration+=1
+            let setup=self.readSetup() ?? self.lastSetup,requested=self.restartRequested,immediate=self.restartImmediate
+            self.restartRequested=false;self.restartImmediate=false;self.restartWork?.cancel();self.restartWork=nil;self.clearSetup();self.bridgeGeneration+=1
+            self.setLiveActivity(false);self.bridgeRecovery.unavailable(at:ProcessInfo.processInfo.systemUptime)
             self.connected=false;self.pump?.reset();self.phone.stopInputLocally();self.clipboard?.setConnected(false);self.setControls(false);self.stream?.stop();self.api?.stop();self.bridge=nil
             try? self.logHandle?.close();self.logHandle=nil
-            if requested {self.launchBridge()}
-            else if proc.terminationStatus==42 {self.setStatus(setup?.message ?? "Developer Disk Image setup failed. Click Reconnect after checking the iPhone.")}
-            else {self.setStatus("USB bridge exited (\(proc.terminationStatus))");self.scheduleBridgeRestart()}
+            if requested && immediate {self.launchBridge()}
+            else if proc.terminationStatus==42 && !requested {self.setStatus(setup?.message ?? "Developer Disk Image setup failed. Click Reconnect after checking the iPhone.")}
+            else {
+                if !requested {self.bridgeRestartCount+=1;self.lastRecoveryReason="USB bridge exited (\(proc.terminationStatus))"}
+                self.scheduleBridgeRestart()
+            }
         }}
         do {try p.run()}catch{clearSetup();setStatus("Cannot start USB bridge: \(error.localizedDescription)");try? logHandle?.close();logHandle=nil;return}
         bridge=p;setStatus("Starting USB bridge…")
         api=NativeAPI(port:port,token:token);pump=InputPump(api:api);clipboard=ClipboardSync(api:api,pump:pump)
         phone.pump=pump;phone.clipboard=clipboard
         pump.onError={[weak self] text in
-            guard let self=self,self.bridgeGeneration==g else{return};self.phone.stopInputLocally();self.clipboard.setConnected(false);self.connected=false;self.setControls(false);self.setStatus(text)
+            guard let self=self,self.bridgeGeneration==g,!self.closing,!self.restartRequested else{return}
+            self.streamRecoveryCount+=1;self.lastRecoveryReason=text
+            self.setLiveActivity(false);self.bridgeRecovery.unavailable(at:ProcessInfo.processInfo.systemUptime)
+            self.phone.stopInputLocally();self.clipboard.setConnected(false);self.connected=false;self.setControls(false);self.setStatus("Recovering input…")
+            self.stream.recoverInput(text)
         }
         pump.onTiming={[weak self] wait,ack,q in guard let self=self else{return};self.hidWait=wait;self.hidAck=ack;self.hidQ=q}
         clipboard.onStatus={[weak self] text in self?.setClipStatus(text)};clipboard.setEnabled(clipboardEnabled)
         stream=NativeStream(api:api,layer:phone.displayLayer);stream.setLowLatency(lowLatencyMode)
         stream.onGeometry={[weak self] geom in guard let self=self,self.bridgeGeneration==g else{return};self.phoneStage.updateGeometry(geom)}
+        stream.onBridgeRecovery={[weak self] reason in
+            guard let self=self,self.bridgeGeneration==g,!self.closing,!self.restartRequested else{return};self.requestBridgeRestart(reason)
+        }
         stream.onStatus={[weak self] text,ready in
-            guard let self=self,self.bridgeGeneration==g,!self.closing else{return}
+            guard let self=self,self.bridgeGeneration==g,!self.closing,!self.restartRequested else{return}
             self.setStatus(text,ready:ready)
             if self.connected != ready {
                 self.connected=ready
-                if ready {self.pump.ready=true;self.setControls(true);self.clipboard.setConnected(true);self.pump.enqueue(["op":"release-all"]);self.window.makeFirstResponder(self.phone);self.pollExpiryAlerts()}
-                else{self.pump.reset();self.phone.stopInputLocally();self.clipboard.setConnected(false);self.setControls(false)}
+                if ready {
+                    self.bridgeRecovery.ready(at:ProcessInfo.processInfo.systemUptime);self.setLiveActivity(true)
+                    // The first acknowledged operation releases stale HID state.
+                    // New user input stays disabled until that ACK arrives.
+                    self.pump.ready=true
+                    self.pump.enqueue(["op":"release-all"]){[weak self] ok in
+                        guard let self=self,ok,self.bridgeGeneration==g,self.connected,!self.restartRequested,!self.closing else{return}
+                        self.setControls(true);self.clipboard.setConnected(true)
+                        if self.window.attachedSheet==nil {self.window.makeFirstResponder(self.phone)}
+                        self.pollExpiryAlerts()
+                    }
+                }else{
+                    self.bridgeRecovery.unavailable(at:ProcessInfo.processInfo.systemUptime);self.setLiveActivity(false)
+                    self.pump.reset();self.phone.stopInputLocally();self.clipboard.setConnected(false);self.setControls(false)
+                }
             }
         }
         stream.onStats={[weak self] s in guard let self=self,self.bridgeGeneration==g else{return};self.stats=s;self.renderStats()}
@@ -957,14 +1038,7 @@ private final class MirrorPhoneStage:NSView {
         if showLiveStats && connected {clipLabel.stringValue=(recording ? "● REC · ":(phone.recordingTouches ? "● Touch REC · ":""))+String(format:"RX %.0f · %.1f Mb/s · Q %d · ACK %.0f ms",s.rx,s.mbps,s.wait,hidAck);clipLabel.toolTip=statsLabel.toolTip}
     }
     @objc private func reconnect(_ sender:Any?) {
-        phone.stopInputLocally();pump?.reset();clipboard?.setConnected(false);connected=false;setControls(false);setStatus("Reconnecting…")
-        restartCount=0;restartWork?.cancel();restartWork=nil
-        if let p=bridge {
-            restartRequested=true
-            setupTimer?.invalidate();setupTimer=nil
-            // Wait for the original process to exit before reusing its TCP port.
-            if p.isRunning {p.interrupt()}
-        } else {launchBridge()}
+        requestBridgeRestart("Manual reconnect",manual:true)
     }
     @objc private func hardware(_ sender:NSButton){if let id=sender.identifier?.rawValue{phone.button(id)};window.makeFirstResponder(phone)}
     @objc private func swipeMenu(_ sender:NSMenuItem){if connected,let id=sender.representedObject as? String{window.makeFirstResponder(phone);phone.swipe(id)}}
@@ -1175,7 +1249,7 @@ private final class MirrorPhoneStage:NSView {
         return .terminateLater
     }
     func applicationWillTerminate(_ notification:Notification) {
-        expiryTimer?.invalidate();expiryTimer=nil;stopNativeAudio()
+        expiryTimer?.invalidate();expiryTimer=nil;stopNativeAudio();setLiveActivity(false)
         closing=true;captureEpoch+=1;captureTask?.cancel();restartWork?.cancel();bridgeGeneration+=1;phone.stopInputLocally();clipboard?.setConnected(false);pump?.reset();stream?.stop();api?.stop()
         if let p=bridge,p.isRunning {p.interrupt()};clearSetup();try? logHandle?.close()
     }

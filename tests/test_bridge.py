@@ -100,6 +100,26 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     async def test_serialization(self):
         s=FakeServer();await asyncio.gather(bridge.dispatch_job(s,b'{"op":"paste","text":"abc"}'),bridge.dispatch_job(s,b'{"op":"button","name":"home"}'))
         self.assertEqual(s.calls[-1][0],'button');self.assertEqual(s.calls[-2],('key',[]))
+    async def test_queued_input_rejected_after_session_change(self):
+        s=FakeServer()
+        await s._native_lock.acquire()
+        job=asyncio.create_task(bridge.dispatch_job(s,b'{"op":"button","name":"home"}'))
+        await asyncio.sleep(0)
+        s._active_session_id=2;s._native_lock.release()
+        self.assertEqual((await job)[0],503)
+        self.assertEqual(s.calls,[])
+        self.assertEqual((await bridge.dispatch_job(s,b'{"op":"release-all"}'))[0],200)
+
+    async def test_inflight_input_cannot_ack_new_session(self):
+        s=FakeServer()
+        async def changed(body):
+            s.calls.append(('button',json.loads(body)))
+            s._active_session_id=2
+            return 200,b'ok'
+        s._handle_button=changed
+        self.assertEqual((await bridge.dispatch_job(s,b'{"op":"button","name":"home"}'))[0],503)
+        self.assertEqual(len(s.calls),1)  # no replay
+
     async def test_system_panel_points(self):
         for rotation in (0,90,180,270):
             s=FakeServer();s._display_rotation=rotation

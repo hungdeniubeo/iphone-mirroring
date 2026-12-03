@@ -195,6 +195,7 @@ private struct ManagerEvent: Decodable {
     private let perfCPU=NSTextField(labelWithString:"—"),perfRAM=NSTextField(labelWithString:"—"),perfCount=NSTextField(labelWithString:"—"),perfStatus=NSTextField(labelWithString:"Waiting for sample")
     private var performanceRows=[ManagerProcess]()
     var hasActiveRenewal:Bool {!renewingBundles.isEmpty}
+    var isDeviceOperationRunning:Bool {busy}
     private var remoteFiles=[ManagerRemoteFile](), remoteMore=false
     private var logWindow:NSPanel?, logText:NSTextView?, batteryTimer:Timer?
     private let emptyList=NSTextField(labelWithString:"Connect an iPhone to see its apps.")

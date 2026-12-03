@@ -227,3 +227,35 @@ struct RecordingAudioTimeline {
         return RecordingAudioPlacement(startFrame:position,skipFrames:trimmed,frameCount:count)
     }
 }
+
+
+// Recovery is based on complete wire records (including idle heartbeats),
+// not FPS. A short-lived reconnection does not erase the failure budget.
+struct USBRecoveryBudget {
+    private(set) var failures=0
+    private(set) var firstFailure:TimeInterval?
+    private(set) var readySince:TimeInterval?
+    mutating func ready(at now:TimeInterval) {
+        if readySince==nil {readySince=now}
+    }
+    mutating func unavailable(at now:TimeInterval) {
+        if let ready=readySince,now-ready>=60 {failures=0;firstFailure=nil}
+        readySince=nil
+    }
+    mutating func failed(at now:TimeInterval) {
+        unavailable(at:now)
+        if firstFailure==nil {firstFailure=now}
+        failures=min(failures+1,16)
+    }
+    func shouldRestartBridge(at now:TimeInterval)->Bool {
+        failures>=4 && firstFailure.map{now-$0>=45}==true
+    }
+    var streamDelay:TimeInterval {min(8,0.6*pow(1.6,Double(max(0,failures-1))))}
+    var bridgeDelay:TimeInterval {min(60,2*pow(1.8,Double(max(0,failures-1))))}
+    static func transportExpired(lastRecord:TimeInterval?,now:TimeInterval)->Bool {
+        lastRecord.map{now-$0>=20} ?? false
+    }
+    static func devicePauseExpired(since:TimeInterval?,now:TimeInterval)->Bool {
+        since.map{now-$0>=45} ?? false
+    }
+}
