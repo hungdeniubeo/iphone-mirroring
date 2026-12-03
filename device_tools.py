@@ -202,6 +202,19 @@ def make_entitlements(original, identifier, team, grants, allow_reduced=False):
     return result, omitted
 
 
+def xcode_failure_detail(stderr, stdout):
+    # Provisioning-cache warnings are often very long. Prefer actual compiler
+    # and account/provisioning errors; do not hide them behind repeated warnings.
+    lines=[line.strip() for line in (stderr+'\n'+stdout).splitlines() if line.strip()]
+    errors=[line for line in lines if re.search(r'(^|\s)error\s*:',line,re.I)]
+    useful=list(dict.fromkeys(errors))[-6:]
+    if not useful:
+        useful=list(dict.fromkeys(line for line in lines if not
+                    ('No provisioning profile provider found' in line or 'Failed to load profile' in line)))[-6:]
+    if not useful: useful=list(dict.fromkeys(lines))[-3:]
+    return '\n'.join(line[:400] for line in useful)[-1250:]
+
+
 async def apple_tool(tool, *arguments, unsigned_ok=False, timeout=300):
     """Invoke fixed Apple tools, no shell, no passwords, bounded lifetime."""
     environment = dict(os.environ)
@@ -221,7 +234,7 @@ async def apple_tool(tool, *arguments, unsigned_ok=False, timeout=300):
     if process.returncode:
         detail = stderr.decode('utf-8', errors='replace')
         if tool == '/usr/bin/xcodebuild':
-            detail = (detail + '\n' + stdout.decode('utf-8', errors='replace'))[-2500:]
+            raise DeviceError('xcodebuild failed:\n'+xcode_failure_detail(detail,stdout.decode('utf-8',errors='replace')))
         if unsigned_ok and 'code object is not signed at all' in detail.casefold():
             return b''
         raise DeviceError(Path(tool).name + ' failed: ' + ' '.join(detail.split())[:700])
@@ -473,6 +486,121 @@ def profile_directories(home=None):
             home / 'Library/MobileDevice/Provisioning Profiles']
 
 
+def misplaced_ipas(home=None):
+    files=[]
+    for root in profile_directories(home):
+        try:
+            if root.is_symlink() or not root.is_dir():continue
+            for path in sorted(root.iterdir())[:2048]:
+                if path.suffix.casefold()=='.ipa' and not path.is_symlink() and path.is_file():
+                    files.append(path)
+                    if len(files)>=32:return files
+        except OSError:
+            continue
+    return files
+
+
+def recovered_ipa_root(home=None):
+    home=Path.home() if home is None else Path(home)
+    return home/'Library/Application Support/iPhoneMirror Unified/Recovered IPAs'
+
+
+def repair_misplaced_ipas(home=None):
+    # Only explicit manual consent can enter this function. Keep every byte
+    # and original filename in a unique private directory; never touch profiles.
+    moved=[]
+    for source in misplaced_ipas(home):
+        try:
+            inspect_ipa(source)
+        except (DeviceError,OSError,ValueError):
+            continue
+        root=recovered_ipa_root(home)
+        root.mkdir(mode=0o700,parents=True,exist_ok=True)
+        if root.is_symlink() or root.parent.is_symlink():
+            raise DeviceError('Recovered IPA folder must not be a symbolic link.')
+        folder=root/uuid.uuid4().hex
+        folder.mkdir(mode=0o700)
+        target=folder/source.name
+        try:
+            # No overwrite; preserve the old file if the link or unlink fails.
+            os.link(source,target,follow_symlinks=False)
+            if target.is_symlink() or not target.is_file():
+                target.unlink(missing_ok=True)
+                raise DeviceError('IPA changed while preparing recovery.')
+            source.unlink()
+        except OSError as exc:
+            raise DeviceError('Could not move misplaced IPA safely. Original or recovered copy remains. '+str(exc)) from exc
+        moved.append(target)
+        emit('progress',text='Moved misplaced IPA to '+str(target))
+    return moved
+
+
+def cached_ipa_candidates(home=None):
+    # Read only IPA metadata in the two profile folders, recovered IPAs and
+    # Sideloadly-named cache directories. Never traverse unrelated app caches,
+    # follow symlinks, read account databases or execute an archive.
+    home=Path.home() if home is None else Path(home)
+    candidates=misplaced_ipas(home)
+    cache=home/'Library/Caches'
+    roots=[recovered_ipa_root(home)]
+    if cache.is_dir() and not cache.is_symlink():
+        try:
+            for path in sorted(cache.iterdir())[:2048]:
+                if path.is_symlink():continue
+                if path.is_dir() and 'sideloadly' in path.name.casefold():
+                    roots.append(path)
+                elif path.suffix.casefold()=='.ipa' and path.is_file():
+                    candidates.append(path)
+        except OSError:
+            pass
+    queue=[(p,0) for p in roots[:16]]
+    visited=0
+    while queue and visited<2048 and len(candidates)<128:
+        root,depth=queue.pop(0)
+        try:
+            if root.is_symlink() or not root.is_dir():continue
+            for path in root.iterdir():
+                visited+=1
+                if visited>2048 or len(candidates)>=128:break
+                if path.is_symlink():continue
+                if depth<4 and path.is_dir():queue.append((path,depth+1))
+                elif path.suffix.casefold()=='.ipa' and path.is_file():candidates.append(path)
+        except OSError:
+            continue
+    return list(dict.fromkeys(candidates))[:128]
+
+
+async def cached_archive_profile(work,bundle,compatible,home=None):
+    # Use only the Apple profile embedded in a matching cached IPA. Do not
+    # install or re-sign arbitrary third-party cached executables.
+    best=None
+    decoded=0
+    deadline=asyncio.get_running_loop().time()+25
+    for path in cached_ipa_candidates(home):
+        if decoded>=16 or asyncio.get_running_loop().time()>=deadline:break
+        try:
+            if inspect_ipa(path)['bundleID']!=bundle:continue
+            with zipfile.ZipFile(path) as archive:
+                entries=[i for i in archive.infolist() if re.fullmatch(r'Payload/[^/]+\.app/embedded\.mobileprovision',i.filename)]
+                if len(entries)!=1 or not 0<entries[0].file_size<=MAX_PROFILE:continue
+                data=archive.read(entries[0])
+            decoded+=1
+            probe=Path(work)/'cached-ipa-probe.mobileprovision'
+            probe.write_bytes(data)
+            profile=plistlib.loads(await apple_tool(SECURITY,'cms','-D','-i',probe,timeout=5))
+            if compatible(profile) and (best is None or profile_date(profile)>best[0]):
+                best=(profile_date(profile),data)
+        except (DeviceError,OSError,ValueError,TypeError,KeyError,RuntimeError,TimeoutError,zipfile.BadZipFile,plistlib.InvalidFileException):
+            continue
+        finally:
+            await asyncio.sleep(0)
+    if best is None:return None
+    path=Path(work)/'cached-ipa-renewal.mobileprovision'
+    path.write_bytes(best[1])
+    emit('progress',text='Found a newer matching profile in a local cached IPA…')
+    return path
+
+
 async def matching_cached_profile(bundle, team, serial, directories=None, preferred=None, newer_than=None, compatible=None):
     # Only profiles authorizing this exact generated ID, this device and a
     # locally usable certificate qualify. Prefer exact and newest profiles.
@@ -555,26 +683,54 @@ def provision_command(work, project, bundle, team=None, serial=None):
     return args
 
 
-async def get_quick_profile(work, bundle, team, serial, preferred=None, newer_than=None, compatible=None):
-    if not any(t['id'] == team for t in await signing_teams()):
+async def get_quick_profile(work, bundle, team, serial, preferred=None, newer_than=None, compatible=None,
+                            repair=False, cached_only=False):
+    if not any(t['id'] == team for t in await signing_teams(preferred)):
         raise DeviceError('The selected development team no longer has a valid Keychain identity. Open Signing Setup.')
-    cached = await matching_cached_profile(bundle, team, serial, preferred=preferred, newer_than=newer_than, compatible=compatible)
+    async def find_cached():
+        return await matching_cached_profile(bundle,team,serial,preferred=preferred,newer_than=newer_than,compatible=compatible)
+    cached=await find_cached()
     if cached is not None:
-        emit('progress', text='Using a matching, unexpired Xcode profile…')
+        emit('progress',text='Using a matching, unexpired Xcode profile…')
         return cached
-    emit('progress', text='Requesting a development profile through Xcode…')
-    project = make_provision_project(work)
+    if compatible is not None and newer_than is not None:
+        cached=await cached_archive_profile(work,bundle,compatible)
+        if cached is not None:return cached
+    if cached_only:
+        raise DeviceError('No newer compatible profile is in the local cache. Re-signing the IPA would still need one from Apple.')
+    if repair:
+        repair_misplaced_ipas()
+    emit('progress',text='Requesting a development profile through Xcode…')
+    project=make_provision_project(work)
+    profile=Path(work)/'DerivedData/Build/Products/Debug-iphoneos/QuickProvision.app/embedded.mobileprovision'
+    build_error=None
     try:
-        await apple_tool(XCODEBUILD, *provision_command(work, project, bundle, team, serial), timeout=600)
+        await apple_tool(XCODEBUILD,*provision_command(work,project,bundle,team,serial),timeout=600)
     except DeviceError as exc:
-        raise DeviceError('Xcode could not create a profile. Open Xcode, sign in under Settings > Accounts, '
-                          'ensure iOS support and the device are ready, and check Personal Team limits.\n\n' + str(exc)) from exc
-    profile = Path(work) / 'DerivedData/Build/Products/Debug-iphoneos/QuickProvision.app/embedded.mobileprovision'
-    if not profile.is_file():
-        raise DeviceError('Xcode did not produce a device provisioning profile. Check account and device settings.')
-    # sign_ipa validates the actual returned profile again, including team,
-    # device, bundle, expiry and certificate. No other cached ID is reused.
-    return profile
+        build_error=exc
+    # Xcode may obtain an Apple profile successfully and then fail another
+    # build step. Recover that valid profile instead of rebuilding blindly.
+    if newer_than is not None or build_error is not None or not profile.is_file():
+        cached=await find_cached()
+        if cached is not None:
+            emit('progress',text='Recovered a matching profile from the Xcode cache…')
+            return cached
+    if profile.is_file():
+        if build_error is None:return profile
+        # Even a failed build can leave an embedded profile; validate before use.
+        try:
+            if not profile.is_symlink() and 0<profile.stat().st_size<=MAX_PROFILE:
+                value=plistlib.loads(await apple_tool(SECURITY,'cms','-D','-i',profile))
+                _,actual_team,_,certs=signing_profile(value,bundle,serial)
+                if actual_team==team and (newer_than is None or (preferred in certs and profile_date(value).timestamp()>newer_than)) and (compatible is None or compatible(value)):
+                    return profile
+        except (DeviceError,OSError,ValueError,TypeError,KeyError,plistlib.InvalidFileException):
+            pass
+    if build_error is not None:
+        misplaced=misplaced_ipas()
+        hint=('\nIPA files are in the Xcode provisioning folders. For manual Renew, choose Move & Renew to keep them in Recovered IPAs. No existing profile will be deleted.' if misplaced else '')
+        raise DeviceError('Xcode did not issue a usable profile. Check the actual error below.'+hint+'\n\n'+str(build_error)) from build_error
+    raise DeviceError('Xcode did not produce a device provisioning profile. Check account and device settings.')
 
 
 async def quick_install(args, serial, list_devices, connect, progress):
@@ -601,7 +757,8 @@ async def quick_install(args, serial, list_devices, connect, progress):
                                      display_name=getattr(args,'display_name',None))
         async def provide_profile(work):
             choose_usb(await asyncio.wait_for(list_devices(), 5), serial)
-            return await get_quick_profile(work, target_bundle, args.team, serial, preferred=preferred, newer_than=signing.renew_after)
+            return await get_quick_profile(work, target_bundle, args.team, serial, preferred=preferred, newer_than=signing.renew_after,
+                                           cached_only=getattr(args,'cached_only',False))
         candidate = await sign_ipa(signing, serial, profile_provider=provide_profile, required_team=args.team, report=False, preferred_identity=preferred)
         if not candidate or candidate['bundleID'] != target_bundle or not candidate['profile'] or not candidate['resources']:
             raise DeviceError('Local signing did not produce the expected IPA. No install was requested.')
@@ -1196,7 +1353,7 @@ def validate_profile_replacement(old,new,bundle,serial):
         raise DeviceError('Replacement profile has no distinct valid UUID.')
 
 
-async def prepare_profile_refresh(old,team,identity,bundle,serial):
+async def prepare_profile_refresh(old,team,identity,bundle,serial,repair=False):
     def compatible(candidate):
         try:
             validate_profile_replacement(old,candidate,bundle,serial)
@@ -1206,7 +1363,7 @@ async def prepare_profile_refresh(old,team,identity,bundle,serial):
     with tempfile.TemporaryDirectory(prefix='iphonemirror-profile-') as directory:
         work=Path(directory)
         path=Path(await get_quick_profile(work,bundle,team,serial,preferred=identity,
-                                          newer_than=profile_date(old).timestamp(),compatible=compatible))
+                                          newer_than=profile_date(old).timestamp(),compatible=compatible,repair=repair))
         if not path.is_file() or not 0<path.stat().st_size<=MAX_PROFILE:
             raise DeviceError('Xcode did not return a usable profile.')
         with path.open('rb') as stream:
@@ -1284,15 +1441,18 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
             if getattr(args,'auto_renew',False) and row['profileExpiry']>datetime.now(timezone.utc).timestamp()+86400:
                 raise DeviceError('Profile is no longer due for automatic renewal. Nothing was installed.')
             emit('progress',text=f'Renewing {completed+1}/{len(targets)}: {row["name"]}…')
+            attempted_profile=False
             try:
                 old,team,identity=direct_profile_choice(bundle,metadata,profiles,serial,await local_renewal_identities())
-                data,new=await prepare_profile_refresh(old,team,identity,bundle,serial)
+                attempted_profile=True
+                data,new=await prepare_profile_refresh(old,team,identity,bundle,serial,
+                    repair=getattr(args,'repair_profile_folder',False) and not getattr(args,'auto_renew',False))
             except (DeviceError,OSError,ValueError,TimeoutError) as exc:
                 # Only pre-install failure may use the original archive.
                 # No fallback after any profile mutation, failed ACK or readback.
                 saved=library_entry(serial,bundle)
                 if not saved:
-                    raise DeviceError('Direct renewal unavailable: '+str(exc)+'\n\nNo matching cached IPA is available for fallback. Check your original Apple Development identity and Xcode account.') from exc
+                    raise DeviceError('Profile renewal could not finish. No app was reinstalled.\n\n'+str(exc)+'\n\nA newer Apple profile is required even when an IPA is available. No original IPA is required for direct profile renewal.') from exc
                 record,archive=saved
                 if row['version']!=record['version'] or file_digest(archive)!=record['sha256']:
                     raise DeviceError('Cached IPA version or integrity changed. Nothing was installed.')
@@ -1316,8 +1476,11 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
                                            preferred_identity=record['identity'],allow_reduced=record['allowReduced'],
                                            approve_provisioning=True,renew_after=row['profileExpiry'],
                                            renew_identifier=record['identifier'],clone=record.get('clone'),
-                                           display_name=record.get('displayName'))
-                await quick_install(renewal,serial,list_devices,connect,progress)
+                                           display_name=record.get('displayName'),cached_only=attempted_profile)
+                try:
+                    await quick_install(renewal,serial,list_devices,connect,progress)
+                except (DeviceError,OSError,ValueError,TimeoutError) as fallback:
+                    raise DeviceError(str(exc)+'\n\nCached IPA fallback: '+str(fallback)) from fallback
             else:
                 await install_profile_refresh(serial,bundle,row['version'],old,data,new,list_devices,connect,proxy_type)
             completed+=1
@@ -1882,7 +2045,7 @@ def describe_error(exc, action):
     """
     kind = type(exc).__name__
     if isinstance(exc, DeviceError):
-        return str(exc)[:2000]
+        return str(exc)[:4000]
     # Exception messages are shown locally only; never include the environment,
     # traceback, pairing records or raw exception attributes.
     raw = ' '.join(str(exc).split())[:1200]
@@ -1937,6 +2100,7 @@ def main(argv=None):
     parser.add_argument('--new-copy',action='store_true')
     parser.add_argument('--display-name')
     parser.add_argument('--auto-renew', action='store_true')
+    parser.add_argument('--repair-profile-folder',action='store_true')
     parser.add_argument('--app-version')
     parser.add_argument('--approve-restore',action='store_true')
     parser.add_argument('--icons', action='store_true')
@@ -1978,6 +2142,8 @@ def main(argv=None):
                 if args.action not in ('quick-install','sign'):raise DeviceError('Display name applies only when signing an IPA.')
                 args.display_name=validated_display_name(args.display_name)
             if args.new_copy and args.action!='quick-install':raise DeviceError('Separate copy requires Quick Install.')
+            if args.repair_profile_folder and (args.action not in ('renew','renew-all') or args.auto_renew or not args.approve_provisioning):
+                raise DeviceError('Moving misplaced IPA files requires an explicitly approved manual renewal.')
             if args.action == 'quick-install':
                 quick_bundle_id(args.bundle, args.team)
                 if not args.device or not args.approve_provisioning:

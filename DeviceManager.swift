@@ -702,16 +702,46 @@ private struct ManagerEvent: Decodable {
         guard alert.runModal() == .alertFirstButtonReturn else{return}
         startRenewal(selection,target:target)
     }
+    private func misplacedProfileIPAs()->[URL] {
+        let home=FileManager.default.homeDirectoryForCurrentUser
+        let fm=FileManager.default
+        var result=[URL]()
+        for relative in ["Library/Developer/Xcode/UserData/Provisioning Profiles","Library/MobileDevice/Provisioning Profiles"] {
+            let root=home.appendingPathComponent(relative,isDirectory:true)
+            guard (try? root.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink) != true,
+                  let files=try? fm.contentsOfDirectory(at:root,includingPropertiesForKeys:[.isRegularFileKey,.isSymbolicLinkKey],options:[.skipsHiddenFiles]) else{continue}
+            for file in files where file.pathExtension.lowercased()=="ipa" {
+                guard let values=try? file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey]),values.isRegularFile==true,values.isSymbolicLink != true else{continue}
+                result.append(file)
+                if result.count>=32{return result}
+            }
+        }
+        return result
+    }
     private func startRenewal(_ selection:[ManagerApp],target:ManagerDevice,automatic:Bool=false){
         guard !busy,device?.id==target.id,!selection.isEmpty,selection.count<=32,
               Set(selection.map(\.bundleID)).count==selection.count,
               selection.allSatisfy({chosen in
                   apps.contains{$0.bundleID==chosen.bundleID && $0.version==chosen.version && $0.canRenew}
               }) else{return}
+        var repair=false
+        if !automatic {
+            let misplaced=misplacedProfileIPAs()
+            if !misplaced.isEmpty {
+                let alert=NSAlert()
+                alert.messageText="Repair Xcode profile folder?"
+                alert.informativeText="Xcode may reject IPA archives stored in its provisioning-profile folder.\n\n"+misplaced.prefix(5).map(\.lastPathComponent).joined(separator:"\n")+(misplaced.count>5 ? "\n…and \(misplaced.count-5) more":"")+"\n\nIf Xcode needs a new profile, move valid misplaced IPAs to iPhoneMirror Unified/Recovered IPAs in Application Support. All files are kept, no profiles deleted. Continue without moving if you prefer."
+                alert.addButton(withTitle:"Move & Renew");alert.addButton(withTitle:"Renew Without Moving");alert.addButton(withTitle:"Cancel")
+                let choice=alert.runModal()
+                guard choice == .alertFirstButtonReturn || choice == .alertSecondButtonReturn else{return}
+                repair=choice == .alertFirstButtonReturn
+                guard !busy,device?.id==target.id else{return}
+            }
+        }
         renewingBundles=Set(selection.map(\.bundleID))
         let action=selection.count==1 ? "renew":"renew-all"
         let items=selection.flatMap{[action=="renew" ? "--bundle":"--renew-bundle",$0.bundleID]}
-        run(action,arguments:["--device",target.id,"--approve-provisioning"]+items+(automatic ? ["--auto-renew"]:[])){[weak self] ok in
+        run(action,arguments:["--device",target.id,"--approve-provisioning"]+items+(automatic ? ["--auto-renew"]:[])+(repair ? ["--repair-profile-folder"]:[])){[weak self] ok in
             guard let self=self else{return}
             self.renewingBundles.removeAll()
             if automatic {
@@ -1305,7 +1335,14 @@ private struct ManagerEvent: Decodable {
     @objc private func showError(_ sender:Any?){
         guard !busy,let failure=lastFailure else{return}
         let alert=NSAlert();alert.alertStyle = .warning;alert.messageText=failureTitle(failure.action)
-        alert.informativeText=failure.message
+        let detail=NSTextView(frame:NSRect(x:0,y:0,width:516,height:230))
+        detail.isEditable=false;detail.isSelectable=true;detail.font = .systemFont(ofSize:12);detail.string=failure.message
+        detail.isVerticallyResizable=true;detail.isHorizontallyResizable=false;detail.autoresizingMask=[.width]
+        detail.textContainer?.widthTracksTextView=true
+        let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:516,height:230))
+        scroll.hasVerticalScroller=true;scroll.borderType = .bezelBorder;scroll.documentView=detail
+        alert.informativeText="The full error is available below. Copy Error retains all details."
+        alert.accessoryView=scroll
         alert.addButton(withTitle:"Done");alert.addButton(withTitle:"Copy Error")
         if alert.runModal() == .alertSecondButtonReturn {
             let pb=NSPasteboard.general;pb.clearContents()

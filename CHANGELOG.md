@@ -1,3 +1,8 @@
+# 2.1.5
+
+- Smart Renew recovers newer compatible profiles from local cached signed IPAs and rechecks the Xcode profile cache after a failed build. Retains exact app identity, certificate family, capabilities, device authorization and newer-expiry checks; never silently reinstalls an unverified external cached executable. Existing managed IPA fallback is retained without a duplicate provisioning request.
+- Detect IPA archives misplaced in Xcode provisioning folders; offer explicit manual permission to move valid archives to a private Recovered IPAs folder without overwriting or deleting profiles. Improve actual Xcode diagnostic selection and make error details scrollable/copyable. Automatic renewal never moves files.
+
 # 2.1.4
 
 - Fix false Renew-disabled state for already installed development apps whose reported entitlements cannot be compared by the fresh-IPA signing validator. Profile-only refresh does not rewrite executable entitlements; keep exact App ID/team, device, original certificate set, equivalent grants, extension checks, newer expiry and readback. Improve distinct certificate/capability error messages. Fresh IPA signing is unchanged.
