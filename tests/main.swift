@@ -225,16 +225,16 @@ for size in [CGSize.zero,CGSize(width:-1,height:10),CGSize(width:CGFloat.infinit
     }
 }
 test("phone-stage/tiny-bounds") {
-    try expect(PhoneStageLayout.screen(in:CGRect(x:0,y:0,width:20,height:20)).isEmpty,"screen outside tiny stage")
+    try expect(PhoneStageLayout.screen(in:CGRect(x:0,y:0,width:10,height:10)).isEmpty,"screen outside tiny stage")
 }
 // The compact default must not depend on the phone aspect or an old window frame.
 for (name,visible,expected) in [
-    ("large",CGSize(width:1920,height:1080),CGSize(width:360,height:640)),
-    ("standard",CGSize(width:900,height:900),CGSize(width:360,height:640)),
-    ("short",CGSize(width:1280,height:700),CGSize(width:360,height:626)),
-    ("narrow",CGSize(width:376,height:900),CGSize(width:352,height:640)),
-    ("minimum",CGSize(width:320,height:400),CGSize(width:344,height:440)),
-    ("invalid",CGSize(width:CGFloat.nan,height:CGFloat.infinity),CGSize(width:360,height:640))
+    ("large",CGSize(width:1920,height:1080),CGSize(width:328,height:760)),
+    ("standard",CGSize(width:900,height:900),CGSize(width:328,height:760)),
+    ("short",CGSize(width:1280,height:700),CGSize(width:328,height:626)),
+    ("narrow",CGSize(width:376,height:900),CGSize(width:328,height:760)),
+    ("minimum",CGSize(width:320,height:400),CGSize(width:328,height:440)),
+    ("invalid",CGSize(width:CGFloat.nan,height:CGFloat.infinity),CGSize(width:328,height:760))
 ] {
     test("window-layout/\(name)") {
         try expect(MirrorWindowLayout.preferredSize(visible:visible)==expected,"incorrect compact window size")
@@ -247,6 +247,23 @@ test("window-layout/narrower-portrait-preserves-preview") {
         let new=PhoneStageLayout.screen(in:CGRect(x:0,y:0,width:352,height:540),size:dimensions)
         try expect(abs(old.width-new.width)<0.000001 && abs(old.height-new.height)<0.000001,"portrait preview shrank")
     }
+}
+test("installer-metadata-validation") {
+    let edits=InstallerEdits(name:"Demo",bundle:"com.example.copy",version:"6.33.1",build:"123")
+    try expect(edits.error==nil && edits.signingArguments==["--display-name=Demo","--version-override=6.33.1","--build-override=123"],"valid metadata")
+    try expect(InstallerEdits(name:"",bundle:"",version:"",build:"").signingArguments.isEmpty,"default overrides")
+    for bundle in ["com.example.*","com..example","example","com.example;bad"] {
+        try expect(InstallerEdits(name:"",bundle:bundle,version:"",build:"").error != nil,"invalid bundle")
+    }
+    for version in ["1.2.3.4","1..2","v1","1;bad"] {
+        try expect(InstallerEdits(name:"",bundle:"",version:version,build:"").error != nil,"invalid version")
+    }
+}
+test("phone-stage/slim-frame") {
+    try expect(PhoneStageLayout.bezel==3 && PhoneStageLayout.inset==6,"compact frame")
+    let stage=CGRect(x:0,y:0,width:324,height:610)
+    let screen=PhoneStageLayout.screen(in:stage)
+    try expect(screen.height>=598 && screen.width>270,"preview should use available height")
 }
 test("manager-expiry/countdown") {
     let now=Date(timeIntervalSince1970:2000000000)

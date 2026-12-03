@@ -1,3 +1,8 @@
+# 2.1.9
+
+- Reorganize IPA Installer into file, USB device/Apple Account, signing metadata, and install controls. Explicit Rename IPA button, Xcode account entry, Team / Key setup, editable display name, destination Bundle ID, version and build. Preserve overrides across managed renewals and duplicates; validate before signing, check custom-ID replacement identity, never alter the source archive except an explicit filename rename. No separate account-password storage or private login implementation.
+- Slim mirroring frame: 3-point bezel, 6-point inset, 328 × 760 default (display-height limited), smaller shadow, border and chrome gaps. New saved-frame slot for this layout; native aspect lock, full rectangular video/touch mapping, seven-button dock and quick system shortcuts retained.
+
 # 2.1.8
 
 - Fix false profile-only renewal rejection when Apple returns an expanded certificate authorization set. Require the installed signer(s) to remain authorized rather than requiring identical sets. If the device reports a full matching certificate fingerprint, use that exact signer; otherwise conservatively preserve all possible old signers, never guess from a certificate name or team. Apply the same directional compatibility to expiry display, stale local cache isolation, and provisioning validation; independently recheck device metadata before writing, and verify the exact replacement profile on readback. Reject truly missing signers with a specific explanation. Keep one-click Renew and existing managed IPA fallback without changing signing identity, deleting profiles or modifying app data.

@@ -8,7 +8,7 @@ import Darwin
 // the display layer must retain its original rectangular frame and hit testing.
 // Keep AppKit's title bar, traffic lights, resizing, sheets and full-screen support.
 private final class MirrorWindowFrame:NSView {
-    static let radius:CGFloat = 20
+    static let radius:CGFloat = 14
     override init(frame:NSRect) {
         super.init(frame:frame)
         wantsLayer=true
@@ -30,7 +30,7 @@ private final class MirrorWindowFrame:NSView {
             surface.borderColor=(window?.isKeyWindow == true ? NSColor.controlAccentColor.withAlphaComponent(0.42) : NSColor.separatorColor).cgColor
         }
         surface.cornerRadius=full ? 0 : Self.radius
-        surface.borderWidth=full ? 0 : 1
+        surface.borderWidth=full ? 0 : 0.5
         // This is a rounded BACKGROUND, not a mask applied to any content.
         surface.masksToBounds=false
     }
@@ -157,10 +157,10 @@ private final class MirrorPhoneStage:NSView {
     init(phone:PhoneView){
         self.phone=phone
         super.init(frame:.zero);wantsLayer=true
-        shell.wantsLayer=true;shell.layer?.cornerRadius=18;shell.layer?.cornerCurve = .continuous
-        shell.layer?.borderWidth=1;shell.layer?.masksToBounds=false
-        shell.layer?.shadowColor=NSColor.black.cgColor;shell.layer?.shadowOpacity=0.14
-        shell.layer?.shadowRadius=7;shell.layer?.shadowOffset=CGSize(width:0,height:-2)
+        shell.wantsLayer=true;shell.layer?.cornerRadius=8;shell.layer?.cornerCurve = .continuous
+        shell.layer?.borderWidth=0.5;shell.layer?.masksToBounds=false
+        shell.layer?.shadowColor=NSColor.black.cgColor;shell.layer?.shadowOpacity=0.10
+        shell.layer?.shadowRadius=3;shell.layer?.shadowOffset=CGSize(width:0,height:-1)
         phone.autoresizingMask=[.width,.height]
         addSubview(shell);addSubview(phone);addSubview(standby)
         refreshAppearance()
@@ -186,7 +186,7 @@ private final class MirrorPhoneStage:NSView {
         screenRect=PhoneStageLayout.screen(in:bounds,size:g.map{CGSize(width:$0.contentW,height:$0.contentH)} ?? PhoneStageLayout.defaultSize,rotation:g?.rotation ?? 0)
         CATransaction.begin();CATransaction.setDisableActions(true)
         shell.frame=PhoneStageLayout.shell(for:screenRect)
-        shell.layer?.shadowPath=CGPath(roundedRect:shell.bounds,cornerWidth:18,cornerHeight:18,transform:nil)
+        shell.layer?.shadowPath=CGPath(roundedRect:shell.bounds,cornerWidth:8,cornerHeight:8,transform:nil)
         phone.frame=bounds;phone.needsLayout=true
         standby.frame=screenRect;standby.needsLayout=true
         CATransaction.commit()
@@ -401,7 +401,7 @@ private final class MirrorPhoneStage:NSView {
         chip.translatesAutoresizingMaskIntoConstraints=false;chip.addSubview(statusStack)
         NSLayoutConstraint.activate([statusStack.leadingAnchor.constraint(equalTo:chip.leadingAnchor,constant:9),statusStack.trailingAnchor.constraint(equalTo:chip.trailingAnchor,constant:-9),statusStack.centerYAnchor.constraint(equalTo:chip.centerYAnchor),chip.heightAnchor.constraint(equalToConstant:24)])
         chip.setContentHuggingPriority(.defaultHigh,for:.horizontal)
-        NSLayoutConstraint.activate([chip.widthAnchor.constraint(equalToConstant:94)])
+        NSLayoutConstraint.activate([chip.widthAnchor.constraint(equalToConstant:88)])
         let retry=iconButton("Reconnect","arrow.clockwise",#selector(reconnect(_:)),size:28)
         managerButton=iconButton("App Manager (⌘⇧A)","square.grid.2x2",#selector(showDeviceManager(_:)),size:28)
         (managerButton as? MirrorToolButton)?.accent=true
@@ -419,10 +419,10 @@ private final class MirrorPhoneStage:NSView {
         updateButton.imageHugsTitle=true;updateButton.alignment = .center
         updateButton.toolTip="Check GitHub for a new version"
         updateButton.translatesAutoresizingMaskIntoConstraints=false
-        NSLayoutConstraint.activate([updateButton.widthAnchor.constraint(equalToConstant:86),updateButton.heightAnchor.constraint(equalToConstant:26)])
+        NSLayoutConstraint.activate([updateButton.widthAnchor.constraint(equalToConstant:84),updateButton.heightAnchor.constraint(equalToConstant:26)])
         let spacer=NSView();spacer.setContentHuggingPriority(.defaultLow,for:.horizontal)
         let header=NSStackView(views:[chip,spacer,retry,pinButton,ipaButton,managerButton,updateButton])
-        header.orientation = .horizontal;header.alignment = .centerY;header.spacing=4
+        header.orientation = .horizontal;header.alignment = .centerY;header.spacing=3
         header.translatesAutoresizingMaskIntoConstraints=false
         header.heightAnchor.constraint(equalToConstant:28).isActive=true
 
@@ -469,21 +469,21 @@ private final class MirrorPhoneStage:NSView {
         root.addSubview(header);root.addSubview(phoneStage);root.addSubview(dockPanel);root.addSubview(clipLabel)
         chromeViews=[header,dockPanel,clipLabel]
         normalStageConstraints=[
-            phoneStage.topAnchor.constraint(equalTo:header.bottomAnchor,constant:4),
-            dockPanel.topAnchor.constraint(equalTo:phoneStage.bottomAnchor,constant:3)
+            phoneStage.topAnchor.constraint(equalTo:header.bottomAnchor,constant:1),
+            dockPanel.topAnchor.constraint(equalTo:phoneStage.bottomAnchor,constant:1)
         ]
-        miniStageConstraints=[phoneStage.topAnchor.constraint(equalTo:contentTop,constant:3),phoneStage.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-4)]
+        miniStageConstraints=[phoneStage.topAnchor.constraint(equalTo:contentTop,constant:1),phoneStage.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-2)]
         NSLayoutConstraint.activate(normalStageConstraints+[
-            header.topAnchor.constraint(equalTo:contentTop,constant:3),header.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:12),header.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-12),
-            phoneStage.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:4),phoneStage.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-4),
+            header.topAnchor.constraint(equalTo:contentTop,constant:2),header.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:6),header.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-6),
+            phoneStage.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:2),phoneStage.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-2),
             dockPanel.centerXAnchor.constraint(equalTo:root.centerXAnchor),dockPanel.leadingAnchor.constraint(greaterThanOrEqualTo:root.leadingAnchor,constant:10),dockPanel.trailingAnchor.constraint(lessThanOrEqualTo:root.trailingAnchor,constant:-10),
-            clipLabel.topAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:3),clipLabel.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:12),clipLabel.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-12),clipLabel.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-4),
+            clipLabel.topAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:1),clipLabel.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:6),clipLabel.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-6),clipLabel.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-2),
             phoneStage.heightAnchor.constraint(greaterThanOrEqualToConstant:150)
         ])
         setControls(false);setStatus("Starting USB bridge…");window.center()
         if present {
             // Restore the saved frame before capturing the actual window proportions.
-            window.setFrameAutosaveName("iPhoneMirrorUnified.main.v4")
+            window.setFrameAutosaveName("iPhoneMirrorUnified.main.v5")
         }
         lockResizeAspectRatio()
         if present {
@@ -818,7 +818,7 @@ private final class MirrorPhoneStage:NSView {
         let available=(window.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x:0,y:0,width:900,height:900)
         let chrome=max(0,window.frame.height-phone.bounds.height)
         let h=min(phone.bounds.height,max(150,available.height-chrome-20))
-        let w=min(available.width-20,max(window.contentMinSize.width,(h-2*PhoneStageLayout.inset)*CGFloat(ratio)+2*PhoneStageLayout.inset+8))
+        let w=min(available.width-20,max(window.contentMinSize.width,(h-2*PhoneStageLayout.inset)*CGFloat(ratio)+2*PhoneStageLayout.inset+4))
         guard let root=window.contentView else{return}
         let resizing=window.styleMask.contains(.resizable)
         if resizing {window.aspectRatio = .zero}
@@ -1119,7 +1119,7 @@ private final class MirrorPhoneStage:NSView {
         let initialSize=MirrorWindowLayout.preferredSize(visible:NSScreen.main?.visibleFrame.size ?? NSSize(width:900,height:900))
         let actualSize=window.contentRect(forFrameRect:window.frame).size
         test("compact-default-size",abs(actualSize.width-initialSize.width)<1 && abs(actualSize.height-initialSize.height)<1)
-        test("outer-frame-only",(root as? MirrorWindowFrame) != nil && root.layer?.cornerRadius == MirrorWindowFrame.radius && root.layer?.masksToBounds == false && root.layer?.borderWidth == 1)
+        test("outer-frame-only",(root as? MirrorWindowFrame) != nil && root.layer?.cornerRadius == MirrorWindowFrame.radius && root.layer?.masksToBounds == false && root.layer?.borderWidth == 0.5)
         test("transparent-window-edge",!window.isOpaque && window.backgroundColor == .clear && window.hasShadow)
         test("native-window-controls",window.styleMask.contains(.titled) && window.styleMask.contains(.closable) && window.styleMask.contains(.miniaturizable) && window.standardWindowButton(.closeButton) != nil && window.standardWindowButton(.miniaturizeButton) != nil)
         test("window-resizable-by-default",window.styleMask.contains(.resizable) && window.collectionBehavior.contains(.fullScreenPrimary) && window.standardWindowButton(.zoomButton) != nil)
@@ -1143,7 +1143,7 @@ private final class MirrorPhoneStage:NSView {
             frame.refreshFrame(fullScreen:true)
             test("fullscreen-no-transparent-corners",frame.layer?.cornerRadius == 0 && frame.layer?.borderWidth == 0 && frame.layer?.masksToBounds == false)
             frame.refreshFrame(fullScreen:false)
-            test("exit-fullscreen-restores-exterior",frame.layer?.cornerRadius == MirrorWindowFrame.radius && frame.layer?.borderWidth == 1)
+            test("exit-fullscreen-restores-exterior",frame.layer?.cornerRadius == MirrorWindowFrame.radius && frame.layer?.borderWidth == 0.5)
         } else {test("fullscreen-frame-backing",false)}
         test("first-connection-placeholder",!phoneStage.standby.isHidden && phone.displayLayer.superlayer?.isHidden==true)
         test("standby-separate-from-video",phoneStage.standby.superview === phoneStage && phone.superview === phoneStage && phoneStage.standby.layer?.cornerRadius == 12)
