@@ -1,3 +1,8 @@
+# 2.0.2
+
+- Add a compact green Renew button beside each eligible installed app's profile expiry, aligned in the same row. One click starts the existing guarded signing/install operation directly; refresh expiry after success. Bind the action to the exact device, bundle and version, disable concurrent actions, and explain missing originals/unknown expiry. Keep batch confirmation and all existing signing protections.
+- Expand the installed-app list to make room without compressing the original name, version or date columns. Add portable identity/eligibility and native alignment/busy-state smoke checks. Includes v2.0.1 video recording with iPhone audio.
+
 # 2.0.1
 
 - Record iPhone audio by default with screen recording, even if Mac audio playback is off. Encode stereo 48 kHz AAC on an independent bounded writer, then combine with original HEVC without re-encoding video. Preserve the video and provide an explicit warning/separate audio file when audio fails; do not capture Mac microphone or system audio.

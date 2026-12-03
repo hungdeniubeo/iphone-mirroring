@@ -27,6 +27,9 @@ struct ManagerApp: Decodable {
         guard let expiry=profileExpiry,expiry.isFinite,abs(expiry)<253402300800 else{return nil}
         return expiry
     }
+    // An expiry alone does not make an externally installed app renewable.
+    var canRenew:Bool {librarySaved==true && renewable==true && knownExpiry != nil}
+    var showsRenew:Bool {knownExpiry != nil || librarySaved==true}
     static func arranged(_ apps:[ManagerApp],query:String,filter:Int,sortByExpiry:Bool,now:Date=Date())->[ManagerApp] {
         let time=now.timeIntervalSince1970
         let result=filtered(apps,query:query).filter { app in
@@ -53,6 +56,15 @@ struct ManagerApp: Decodable {
                 fields.contains { $0.range(of:term,options:[.caseInsensitive,.diacriticInsensitive],locale:.current) != nil }
             }
         }
+    }
+}
+// Bind row actions to the device and exact app identity, never the table's
+// selected row or a mutable row index. Re-resolve after filtering/refresh.
+struct ManagerRenewalTarget:Equatable {
+    let deviceID:String,bundleID:String,version:String
+    func resolve(in apps:[ManagerApp],deviceID current:String?,busy:Bool)->ManagerApp? {
+        guard !busy,current==deviceID else{return nil}
+        return apps.first{$0.bundleID==bundleID && $0.version==version && $0.canRenew}
     }
 }
 private struct ManagerIPA: Decodable {
@@ -104,11 +116,15 @@ private struct ManagerEvent: Decodable {
     }
 }
 
+@MainActor private final class ManagerRenewButton:NSButton {
+    var renewalTarget:ManagerRenewalTarget?
+}
+
 @MainActor final class DeviceManager:NSObject,NSTableViewDataSource,NSTableViewDelegate,NSSearchFieldDelegate {
-    private let panel=NSWindow(contentRect:NSRect(x:0,y:0,width:680,height:520),styleMask:[.titled],backing:.buffered,defer:false)
+    private let panel=NSWindow(contentRect:NSRect(x:0,y:0,width:768,height:520),styleMask:[.titled],backing:.buffered,defer:false)
     private weak var parent:NSWindow?
     private let table=NSTableView()
-    private let search=NSSearchField(frame:NSRect(x:260,y:394,width:400,height:27))
+    private let search=NSSearchField(frame:NSRect(x:260,y:394,width:488,height:27))
     private let countLabel=NSTextField(labelWithString:"0 apps")
     private let filter=NSPopUpButton(frame:NSRect(x:410,y:422,width:108,height:26),pullsDown:false)
     private var renewButton:NSButton!, renewAllButton:NSButton!, libraryButton:NSButton!
@@ -136,7 +152,8 @@ private struct ManagerEvent: Decodable {
     private var apps=[ManagerApp](), visibleApps=[ManagerApp](), device:ManagerDevice?, ipa:ManagerIPA?, ipaURL:URL?
     private var busy=false, receivedResult=false, receivedDone=false, lastError:String?
     private var selectedApp:ManagerApp? {visibleApps.indices.contains(table.selectedRow) ? visibleApps[table.selectedRow]:nil}
-    private var renewableApps:[ManagerApp] {apps.filter{$0.renewable==true && $0.knownExpiry != nil}}
+    private var renewableApps:[ManagerApp] {apps.filter(\.canRenew)}
+    private var renewingBundles=Set<String>()
 
     override init(){super.init();makePanel()}
     private func label(_ field:NSTextField,_ frame:NSRect,_ size:CGFloat,weight:NSFont.Weight = .regular,secondary:Bool=false){
@@ -162,11 +179,11 @@ private struct ManagerEvent: Decodable {
     }
     private func makePanel(){
         panel.title="iPhoneMirror — Apps & Device";panel.isReleasedWhenClosed=false
-        let root=NSView(frame:NSRect(x:0,y:0,width:680,height:520));panel.contentView=root
+        let root=NSView(frame:NSRect(x:0,y:0,width:768,height:520));panel.contentView=root
         let title=NSTextField(labelWithString:"App Manager")
         label(title,NSRect(x:20,y:478,width:360,height:29),24,weight:.semibold)
         root.addSubview(title);_ = caption("Manage your iPhone over USB",NSRect(x:20,y:458,width:400,height:17),in:root)
-        refreshButton=button("Refresh",NSRect(x:548,y:476,width:112,height:30),#selector(refreshAction(_:)),icon:"arrow.clockwise")
+        refreshButton=button("Refresh",NSRect(x:636,y:476,width:112,height:30),#selector(refreshAction(_:)),icon:"arrow.clockwise")
 
         let card=ManagerCard(frame:NSRect(x:20,y:252,width:224,height:196))
         root.addSubview(card)
@@ -201,32 +218,32 @@ private struct ManagerEvent: Decodable {
         let listTitle=NSTextField(labelWithString:"Installed apps")
         label(listTitle,NSRect(x:260,y:425,width:150,height:23),17,weight:.semibold);root.addSubview(listTitle)
         filter.addItems(withTitles:["All apps","Signed","Expiring","Expired","IPA library","Expiry order"]);filter.target=self;filter.action=#selector(searchChanged(_:));filter.toolTip="Filter apps or sort by expiry (earliest first)"
-        label(countLabel,NSRect(x:516,y:427,width:144,height:19),11,weight:.medium,secondary:true);countLabel.alignment = .right
+        label(countLabel,NSRect(x:604,y:427,width:144,height:19),11,weight:.medium,secondary:true);countLabel.alignment = .right
         search.placeholderString="Search apps, bundle IDs or versions";search.sendsSearchStringImmediately=true
         search.delegate=self;search.target=self;search.action=#selector(searchChanged(_:))
         search.setAccessibilityLabel("Search installed apps")
-        let scroll=NSScrollView(frame:NSRect(x:260,y:96,width:400,height:290))
+        let scroll=NSScrollView(frame:NSRect(x:260,y:96,width:488,height:290))
         renewButton=button("Renew",NSRect(x:260,y:60,width:100,height:30),#selector(renewSelected(_:)),icon:"arrow.clockwise")
         renewAllButton=button("Renew All",NSRect(x:364,y:60,width:112,height:30),#selector(renewAll(_:)))
-        libraryButton=button("IPA Library…",NSRect(x:480,y:60,width:180,height:30),#selector(openLibrary(_:)),icon:"folder")
+        libraryButton=button("IPA Library…",NSRect(x:480,y:60,width:268,height:30),#selector(openLibrary(_:)),icon:"folder")
         scroll.hasVerticalScroller=true;scroll.autohidesScrollers=true;scroll.borderType = .noBorder
         scroll.drawsBackground=false
         table.headerView=NSTableHeaderView();table.style = .inset;table.rowHeight=38;table.intercellSpacing=NSSize(width:6,height:2)
         table.backgroundColor = .clear;table.usesAlternatingRowBackgroundColors=false;table.allowsMultipleSelection=false
         table.allowsEmptySelection=true;table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
-        for (id,title,width) in [("app","Application",200.0),("version","Version",64.0),("expiry","Profile expiry",108.0)] {
-            let c=NSTableColumn(identifier:NSUserInterfaceItemIdentifier(id));c.title=title;c.width=CGFloat(width);c.minWidth=CGFloat(width)/2;table.addTableColumn(c)
+        for (id,title,width) in [("app","Application",200.0),("version","Version",64.0),("expiry","Profile expiry",196.0)] {
+            let c=NSTableColumn(identifier:NSUserInterfaceItemIdentifier(id));c.title=title;c.width=CGFloat(width);c.minWidth=id=="expiry" ? 184:CGFloat(width)/2;table.addTableColumn(c)
         }
         scroll.documentView=table
-        label(emptyList,NSRect(x:272,y:202,width:376,height:26),12,secondary:true);emptyList.alignment = .center
-        let footerDivider=NSBox(frame:NSRect(x:20,y:52,width:640,height:1));footerDivider.boxType = .separator;root.addSubview(footerDivider)
+        label(emptyList,NSRect(x:272,y:202,width:464,height:26),12,secondary:true);emptyList.alignment = .center
+        let footerDivider=NSBox(frame:NSRect(x:20,y:52,width:728,height:1));footerDivider.boxType = .separator;root.addSubview(footerDivider)
         label(status,NSRect(x:20,y:26,width:260,height:19),11,secondary:true)
         errorButton=button("Error Details…",NSRect(x:282,y:12,width:122,height:30),#selector(showError(_:)),icon:"exclamationmark.circle")
         errorButton.toolTip="Read or copy the original device error";errorButton.isHidden=true
         progress.frame=NSRect(x:20,y:12,width:380,height:9);progress.style = .bar;progress.minValue=0;progress.maxValue=100;progress.isIndeterminate=true;progress.isHidden=true
-        removeButton=button("Remove…",NSRect(x:424,y:12,width:136,height:30),#selector(remove(_:)),icon:"trash")
+        removeButton=button("Remove…",NSRect(x:512,y:12,width:136,height:30),#selector(remove(_:)),icon:"trash")
         removeButton.toolTip="Uninstall the selected application after confirmation"
-        doneButton=button("Done",NSRect(x:574,y:12,width:86,height:30),#selector(done(_:)))
+        doneButton=button("Done",NSRect(x:662,y:12,width:86,height:30),#selector(done(_:)))
         for v in [refreshButton!,drop,countLabel,filter,search,scroll,emptyList,renewButton!,renewAllButton!,libraryButton!,status,progress,errorButton!,removeButton!,doneButton!] as [NSView] {root.addSubview(v)}
         table.dataSource=self;table.delegate=self
         updateFilteredApps(preserveSelection:false)
@@ -245,11 +262,31 @@ private struct ManagerEvent: Decodable {
         quickButton.isEnabled=canChangeIPA
         quickButton.toolTip=preparedForManualInstall ? "Install the signed copy you just saved":"Automatically provision, sign and install the selected IPA on this iPhone"
         filter.isEnabled = !busy;libraryButton.isEnabled = !busy
-        renewButton.isEnabled = !busy && device != nil && selectedApp?.renewable==true
+        renewButton.isEnabled = !busy && device != nil && selectedApp?.canRenew==true
         renewButton.toolTip=renewButton.isEnabled ? "Renew using the saved original and original signing identity":"Save an original with Quick Install and refresh a known profile first"
         renewAllButton.isEnabled = !busy && device != nil && !renewableApps.isEmpty
         removeButton.isEnabled = !busy && device != nil && selectedApp != nil
         removeButton.toolTip=selectedApp.map{"Remove \($0.name) (\($0.bundleID)) after confirmation"} ?? "Select an installed app first"
+        syncRowRenewButtons()
+    }
+    private func configureRowRenew(_ button:ManagerRenewButton,app:ManagerApp){
+        let active=busy && renewingBundles.contains(app.bundleID)
+        button.title=active ? "Renewing…" : "Renew"
+        button.isEnabled=button.renewalTarget?.resolve(in:visibleApps,deviceID:device?.id,busy:busy) != nil
+        button.bezelColor=button.isEnabled ? .systemGreen:nil
+        button.toolTip=active ? "Renewal in progress":(busy ? "Another device operation is in progress":(app.canRenew ? "Sign and install \(app.name) again using the saved IPA and the same signing identity. No file selection.":(app.librarySaved==true ? "No unambiguous profile expiry; refresh the connected iPhone first.":"Original IPA not saved. Use Quick Install with Save original IPA enabled once.")))
+    }
+    private func syncRowRenewButtons(){
+        let column=table.column(withIdentifier:NSUserInterfaceItemIdentifier("expiry"))
+        guard column>=0 else{return}
+        let range=table.rows(in:table.visibleRect)
+        guard range.location != NSNotFound,range.length>0,range.location<visibleApps.count else{return}
+        for row in range.location..<min(visibleApps.count,NSMaxRange(range)){
+            guard let cell=table.view(atColumn:column,row:row,makeIfNecessary:false) else{continue}
+            for case let button as ManagerRenewButton in cell.subviews {
+                configureRowRenew(button,app:visibleApps[row])
+            }
+        }
     }
     @objc private func searchChanged(_ sender:Any?){updateFilteredApps()}
     func controlTextDidChange(_ notification:Notification){
@@ -278,10 +315,11 @@ private struct ManagerEvent: Decodable {
         let cell=NSTableCellView(frame:NSRect(x:0,y:0,width:width,height:table.rowHeight))
         if column.identifier.rawValue=="expiry" {
             let expiry=NSTextField(labelWithString:app.expiryLabel())
-            label(expiry,NSRect(x:3,y:19,width:max(0,width-8),height:17),12,weight:.medium,secondary:true)
+            let textWidth=max(0,width-(app.showsRenew ? 92:8))
+            label(expiry,NSRect(x:3,y:19,width:textWidth,height:17),12,weight:.medium,secondary:true)
             expiry.autoresizingMask = [.width]
             let detail=NSTextField(labelWithString:"")
-            label(detail,NSRect(x:3,y:3,width:max(0,width-8),height:14),10,secondary:true)
+            label(detail,NSRect(x:3,y:3,width:textWidth,height:14),10,secondary:true)
             detail.autoresizingMask = [.width]
             if let seconds=app.profileExpiry,expiry.stringValue != "Unknown" {
                 let date=Date(timeIntervalSince1970:seconds)
@@ -294,7 +332,19 @@ private struct ManagerEvent: Decodable {
                 expiry.toolTip="No unambiguous matching device profile available. Store apps, inaccessible profiles and ambiguous matches are not assigned an expiry."
             }
             detail.toolTip=expiry.toolTip;cell.toolTip=expiry.toolTip
-            cell.addSubview(expiry);cell.addSubview(detail);cell.textField=expiry;return cell
+            cell.addSubview(expiry);cell.addSubview(detail);cell.textField=expiry
+            if app.showsRenew {
+                let renew=ManagerRenewButton(frame:NSRect(x:width-82,y:7,width:78,height:24))
+                renew.setButtonType(.momentaryPushIn);renew.bezelStyle = .rounded;renew.controlSize = .small
+                renew.font = .systemFont(ofSize:11,weight:.semibold)
+                renew.autoresizingMask = [.minXMargin]
+                renew.target=self;renew.action=#selector(renewRow(_:))
+                renew.renewalTarget=device.map{ManagerRenewalTarget(deviceID:$0.id,bundleID:app.bundleID,version:app.version)}
+                renew.setAccessibilityLabel("Renew \(app.name) (\(app.bundleID))")
+                configureRowRenew(renew,app:app)
+                cell.addSubview(renew)
+            }
+            return cell
         }
         if column.identifier.rawValue=="version" {
             let version=NSTextField(labelWithString:app.version)
@@ -321,18 +371,35 @@ private struct ManagerEvent: Decodable {
             NSWorkspace.shared.open(url)
         }catch{recordFailure("library",error.localizedDescription)}
     }
-    @objc private func renewSelected(_ sender:Any?){if let app=selectedApp {confirmRenewal([app])}}
+    @objc private func renewRow(_ sender:ManagerRenewButton){
+        guard let target=device,let app=sender.renewalTarget?.resolve(in:visibleApps,deviceID:target.id,busy:busy) else{return}
+        startRenewal([app],target:target)
+    }
+    @objc private func renewSelected(_ sender:Any?){
+        guard let app=selectedApp,let target=device else{return}
+        startRenewal([app],target:target)
+    }
     @objc private func renewAll(_ sender:Any?){confirmRenewal(renewableApps)}
     private func confirmRenewal(_ selection:[ManagerApp]){
-        guard !busy,let target=device,!selection.isEmpty,selection.count<=32,selection.allSatisfy({$0.renewable==true}) else{return}
+        guard !busy,let target=device,!selection.isEmpty,selection.count<=32,selection.allSatisfy(\.canRenew) else{return}
         let alert=NSAlert();alert.messageText="Renew \(selection.count) app(s)?"
         alert.informativeText="iPhone: \(target.name)\n"+selection.map{"\($0.name) · \($0.expiryLabel())"}.joined(separator:"\n")+"\n\nUse the saved original IPA, same bundle and signing identity. Only install if Apple provides a newer profile. No uninstall or automatic retry. iOS controls data retention; back up important data first. The batch stops on the first failure."
         alert.addButton(withTitle:"Renew");alert.addButton(withTitle:"Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else{return}
+        startRenewal(selection,target:target)
+    }
+    private func startRenewal(_ selection:[ManagerApp],target:ManagerDevice){
+        guard !busy,device?.id==target.id,!selection.isEmpty,selection.count<=32,
+              Set(selection.map(\.bundleID)).count==selection.count,
+              selection.allSatisfy({chosen in
+                  apps.contains{$0.bundleID==chosen.bundleID && $0.version==chosen.version && $0.canRenew}
+              }) else{return}
+        renewingBundles=Set(selection.map(\.bundleID))
         let action=selection.count==1 ? "renew":"renew-all"
         let items=selection.flatMap{[action=="renew" ? "--bundle":"--renew-bundle",$0.bundleID]}
         run(action,arguments:["--device",target.id,"--approve-provisioning"]+items){[weak self] ok in
             guard let self=self else{return}
+            self.renewingBundles.removeAll()
             if ok{self.refresh(note:"Renewal complete")}else{self.invalidateDevice()}
         }
     }
@@ -798,7 +865,7 @@ private struct ManagerEvent: Decodable {
             checks.append(("manager-\(appearance.rawValue)-quick-buttons-disjoint",buttons.enumerated().allSatisfy{index,button in buttons.dropFirst(index+1).allSatisfy{!button.frame.intersects($0.frame)}}))
         }
         device=ManagerDevice(id:"fixture",name:"Test iPhone",model:"iPhone13,4",ios:"27.2.1",developerMode:true,battery:100,total:256000000000,free:198000000000)
-        apps=[ManagerApp(bundleID:"test.a",name:"Authenticator",version:"1",profileExpiry:Date().addingTimeInterval(5*86400+3600).timeIntervalSince1970),ManagerApp(bundleID:"test.b",name:"Authenticator",version:"2",profileExpiry:Date().addingTimeInterval(-3600).timeIntervalSince1970),ManagerApp(bundleID:"test.c",name:"Bách Hóa",version:"3")]
+        apps=[ManagerApp(bundleID:"test.a",name:"Authenticator",version:"1",profileExpiry:Date().addingTimeInterval(5*86400+3600).timeIntervalSince1970,librarySaved:true,renewable:true),ManagerApp(bundleID:"test.b",name:"Authenticator",version:"2",profileExpiry:Date().addingTimeInterval(-3600).timeIntervalSince1970),ManagerApp(bundleID:"test.c",name:"Bách Hóa",version:"3")]
         updateFilteredApps(preserveSelection:false)
         let expiryColumn=table.tableColumns[2]
         let expiryCell=tableView(table,viewFor:expiryColumn,row:0) as? NSTableCellView
@@ -806,6 +873,19 @@ private struct ManagerEvent: Decodable {
         let unknownCell=tableView(table,viewFor:expiryColumn,row:2) as? NSTableCellView
         checks.append(("manager-expiry-cells",expiryCell?.textField?.stringValue=="5 days" && expiredCell?.textField?.stringValue=="Expired" && unknownCell?.textField?.stringValue=="Unknown"))
         checks.append(("manager-expiry-details",expiryCell?.toolTip?.contains("Matching device profile:")==true && unknownCell?.toolTip?.contains("No unambiguous")==true))
+        let readyRenew=expiryCell?.subviews.compactMap{$0 as? ManagerRenewButton}.first
+        let blockedRenew=expiredCell?.subviews.compactMap{$0 as? ManagerRenewButton}.first
+        checks.append(("manager-row-renew-eligible",readyRenew?.isEnabled==true && readyRenew?.renewalTarget?.bundleID=="test.a"))
+        checks.append(("manager-row-renew-missing-archive",blockedRenew?.isEnabled==false && blockedRenew?.toolTip?.contains("Original IPA not saved")==true))
+        checks.append(("manager-row-renew-hide-unknown",unknownCell?.subviews.contains{$0 is ManagerRenewButton}==false))
+        if let b=readyRenew,let cell=expiryCell,let field=cell.textField {
+            checks.append(("manager-row-renew-fit",cell.bounds.contains(b.frame) && !b.frame.intersects(field.frame) && abs(b.frame.midY-cell.bounds.midY)<1))
+            checks.append(("manager-row-renew-aligned",blockedRenew?.frame==b.frame))
+            busy=true;renewingBundles=["test.a"];configureRowRenew(b,app:apps[0])
+            checks.append(("manager-row-renew-busy",!b.isEnabled && b.title=="Renewing…"))
+            busy=false;renewingBundles.removeAll();configureRowRenew(b,app:apps[0])
+            checks.append(("manager-row-renew-restored",b.isEnabled && b.title=="Renew"))
+        }else{checks.append(("manager-row-renew-layout",false))}
         table.selectRowIndexes(IndexSet(integer:1),byExtendingSelection:false)
         search.stringValue="test.b";updateFilteredApps()
         checks.append(("manager-filter-keeps-selected-bundle",visibleApps.count==1 && table.selectedRow==0 && selectedApp?.bundleID=="test.b" && removeButton.isEnabled))

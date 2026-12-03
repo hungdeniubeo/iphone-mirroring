@@ -335,5 +335,30 @@ test("recording-audio/bounds") {
     try expect(end?.frameCount==240 && timeline.nextFrame==RecordingAudioTimeline.limitFrames,"one-hour cap")
     try expect(timeline.place(frames:480,endingAt:3601)==nil,"no audio beyond cap")
 }
+test("manager-renew/identity-not-selection") {
+    let expiry=Date().addingTimeInterval(3600).timeIntervalSince1970
+    let a=ManagerApp(bundleID:"test.a",name:"Same name",version:"1",profileExpiry:expiry,librarySaved:true,renewable:true)
+    let b=ManagerApp(bundleID:"test.b",name:"Same name",version:"1",profileExpiry:expiry,librarySaved:true,renewable:true)
+    let target=ManagerRenewalTarget(deviceID:"phone-a",bundleID:"test.b",version:"1")
+    try expect(target.resolve(in:[a,b],deviceID:"phone-a",busy:false)?.bundleID=="test.b","must not use first or selected row")
+    try expect(target.resolve(in:[b,a],deviceID:"phone-a",busy:false)?.bundleID=="test.b","must survive reorder")
+    try expect(target.resolve(in:[a],deviceID:"phone-a",busy:false)==nil,"filtered-out target")
+    try expect(target.resolve(in:[a,b],deviceID:"phone-b",busy:false)==nil,"wrong phone")
+    try expect(target.resolve(in:[a,b],deviceID:"phone-a",busy:true)==nil,"busy lock")
+    try expect(target.resolve(in:[a,b],deviceID:nil,busy:false)==nil,"offline")
+    let updated=ManagerApp(bundleID:"test.b",name:"Same name",version:"2",profileExpiry:expiry,librarySaved:true,renewable:true)
+    try expect(target.resolve(in:[updated],deviceID:"phone-a",busy:false)==nil,"changed version")
+}
+test("manager-renew/eligibility") {
+    let now=Date().timeIntervalSince1970
+    let expired=ManagerApp(bundleID:"test.a",name:"Test",version:"1",profileExpiry:now-3600,librarySaved:true,renewable:true)
+    let missing=ManagerApp(bundleID:"test.b",name:"Test",version:"1",profileExpiry:now+3600)
+    let unknown=ManagerApp(bundleID:"test.c",name:"Test",version:"1",librarySaved:true,renewable:true)
+    let store=ManagerApp(bundleID:"test.d",name:"Store app",version:"1")
+    try expect(expired.canRenew && expired.showsRenew,"expired matching app can renew")
+    try expect(!missing.canRenew && missing.showsRenew,"show disabled when original is missing")
+    try expect(!unknown.canRenew && unknown.showsRenew,"unknown expiry must not enable renewal")
+    try expect(!store.canRenew && !store.showsRenew,"no action on unrelated store app")
+}
 print("Swift protocol: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }
