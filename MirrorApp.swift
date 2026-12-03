@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import QuartzCore
+import UserNotifications
 
 // Round the outer macOS window backing without clipping the view hierarchy:
 // the display layer must retain its original rectangular frame and hit testing.
@@ -202,6 +203,10 @@ private final class MirrorPhoneStage:NSView {
     private var lastScreenshot:URL?
     private var updater:ReleaseUpdater?
     private var deviceManager:DeviceManager?
+    private var expiryTimer:Timer?, lastExpiryCheck=0.0
+    private var expiryAlerts:Bool {UserDefaults.standard.bool(forKey:"iPhoneMirror.expiryAlerts.v1")}
+    private var miniMode=false, showLiveStats=false
+    private var chromeViews=[NSView](), normalStageConstraints=[NSLayoutConstraint](), miniStageConstraints=[NSLayoutConstraint]()
     private struct SetupStatus:Decodable {let state:String;let message:String}
     private var setupDirectory:URL?, setupTimer:Timer?, lastSetup:SetupStatus?
     private var restartRequested=false
@@ -218,6 +223,8 @@ private final class MirrorPhoneStage:NSView {
     private var clipboardEnabled=false
     func applicationDidFinishLaunching(_ notification:Notification) {
         NSApp.setActivationPolicy(.regular);makeMenu();makeWindow();launchBridge();NSApp.activate(ignoringOtherApps:true)
+        let timer=Timer(timeInterval:60,repeats:true){[weak self] _ in DispatchQueue.main.async {self?.pollExpiryAlerts()}}
+        expiryTimer=timer;RunLoop.main.add(timer,forMode:.common)
     }
     private func makeMenu() {
         let main=NSMenu();let appItem=NSMenuItem();main.addItem(appItem)
@@ -233,6 +240,8 @@ private final class MirrorPhoneStage:NSView {
         let viewItem=NSMenuItem();main.addItem(viewItem);let viewMenu=NSMenu(title:"View")
         let full=NSMenuItem(title:"Toggle Full Screen",action:#selector(NSWindow.toggleFullScreen(_:)),keyEquivalent:"f");full.keyEquivalentModifierMask=[.command,.control];viewMenu.addItem(full);viewItem.submenu=viewMenu
         viewMenu.addItem(actionItem("Allow Window Resizing",#selector(toggleWindowResizing(_:))))
+        viewMenu.addItem(actionItem("Mini Mode",#selector(toggleMiniMode(_:))))
+        viewMenu.addItem(actionItem("Live Performance Stats",#selector(toggleLiveStats(_:))))
         let fit=NSMenuItem(title:"Fit Window to iPhone",action:#selector(fitWindow(_:)),keyEquivalent:"");fit.target=self;viewMenu.addItem(fit)
         viewMenu.addItem(actionItem("Keep Window on Top",#selector(togglePin(_:))))
         viewMenu.addItem(actionItem("Reconnect",#selector(reconnect(_:))))
@@ -241,6 +250,7 @@ private final class MirrorPhoneStage:NSView {
         capture.keyEquivalent="s";capture.keyEquivalentModifierMask=[.command,.shift];viewMenu.addItem(capture)
         viewMenu.addItem(actionItem("Copy Last Screenshot",#selector(copyScreenshot(_:))))
         viewMenu.addItem(actionItem("Show Last Screenshot in Finder",#selector(revealScreenshot(_:))))
+        viewMenu.addItem(actionItem("Edit Last Screenshot in Preview",#selector(editScreenshot(_:))))
         viewMenu.addItem(actionItem("Open Screenshots Folder",#selector(openScreenshots(_:))))
         viewMenu.addItem(.separator())
         let diagnostics=NSMenuItem(title:"Stream Diagnostics…",action:#selector(showDiagnostics(_:)),keyEquivalent:"");diagnostics.target=self;viewMenu.addItem(diagnostics)
@@ -250,6 +260,7 @@ private final class MirrorPhoneStage:NSView {
         let manager=actionItem("Apps & Device…",#selector(showDeviceManager(_:)))
         manager.keyEquivalent="a";manager.keyEquivalentModifierMask=[.command,.shift]
         deviceMenu.addItem(manager)
+        deviceMenu.addItem(actionItem("IPA Expiry Notifications",#selector(toggleExpiryAlerts(_:))))
         deviceMenu.addItem(actionItem("Prepare / Reconnect iPhone",#selector(reconnect(_:))))
         deviceMenu.addItem(.separator())
         for item in audioMenuItems()+[siriMenuItem()] {deviceMenu.addItem(item)}
@@ -400,10 +411,16 @@ private final class MirrorPhoneStage:NSView {
         // Keep full telemetry in Diagnostics instead of constantly displaying debug numbers.
         statsLabel=label("Waiting for stream…",size:10,mono:true)
         root.addSubview(header);root.addSubview(phoneStage);root.addSubview(dockPanel);root.addSubview(clipLabel)
-        NSLayoutConstraint.activate([
+        chromeViews=[header,dockPanel,clipLabel]
+        normalStageConstraints=[
+            phoneStage.topAnchor.constraint(equalTo:header.bottomAnchor,constant:4),
+            dockPanel.topAnchor.constraint(equalTo:phoneStage.bottomAnchor,constant:3)
+        ]
+        miniStageConstraints=[phoneStage.topAnchor.constraint(equalTo:contentTop,constant:3),phoneStage.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-4)]
+        NSLayoutConstraint.activate(normalStageConstraints+[
             header.topAnchor.constraint(equalTo:contentTop,constant:3),header.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:12),header.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-12),
-            phoneStage.topAnchor.constraint(equalTo:header.bottomAnchor,constant:4),phoneStage.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:4),phoneStage.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-4),
-            dockPanel.topAnchor.constraint(equalTo:phoneStage.bottomAnchor,constant:3),dockPanel.centerXAnchor.constraint(equalTo:root.centerXAnchor),dockPanel.leadingAnchor.constraint(greaterThanOrEqualTo:root.leadingAnchor,constant:10),dockPanel.trailingAnchor.constraint(lessThanOrEqualTo:root.trailingAnchor,constant:-10),
+            phoneStage.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:4),phoneStage.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-4),
+            dockPanel.centerXAnchor.constraint(equalTo:root.centerXAnchor),dockPanel.leadingAnchor.constraint(greaterThanOrEqualTo:root.leadingAnchor,constant:10),dockPanel.trailingAnchor.constraint(lessThanOrEqualTo:root.trailingAnchor,constant:-10),
             clipLabel.topAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:3),clipLabel.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:12),clipLabel.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-12),clipLabel.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-4),
             phoneStage.heightAnchor.constraint(greaterThanOrEqualToConstant:150)
         ])
@@ -476,7 +493,64 @@ private final class MirrorPhoneStage:NSView {
         let sync=actionItem("Auto-sync text",#selector(toggleSync(_:)));sync.state=clipboardEnabled ? .on : .off
         showMenu([actionItem("Paste from Mac (⌘V)",#selector(pasteText(_:))),actionItem("Type text…",#selector(typeText(_:))),.separator(),actionItem("Push Mac clipboard to iPhone",#selector(pushText(_:))),actionItem("Pull iPhone clipboard to Mac",#selector(pullText(_:))),.separator(),sync],from:sender)
     }
+    @objc private func toggleMiniMode(_ sender:Any?) {
+        guard window.attachedSheet==nil else{return}
+        miniMode.toggle()
+        if miniMode {NSLayoutConstraint.deactivate(normalStageConstraints);NSLayoutConstraint.activate(miniStageConstraints)}
+        else {NSLayoutConstraint.deactivate(miniStageConstraints);NSLayoutConstraint.activate(normalStageConstraints)}
+        chromeViews.forEach{$0.isHidden=miniMode};window.contentView?.layoutSubtreeIfNeeded();window.makeFirstResponder(phone)
+    }
+    @objc private func toggleLiveStats(_ sender:Any?) {
+        showLiveStats.toggle()
+        if showLiveStats {renderStats()}
+        else {setClipStatus(clipboardEnabled ? "Text sync on":"⌘C / ⌘V · Text sync off")}
+    }
+    @objc private func editScreenshot(_ sender:Any?) {
+        guard let url=lastScreenshot,FileManager.default.fileExists(atPath:url.path),
+              let preview=NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.apple.Preview") else{return}
+        NSWorkspace.shared.open([url],withApplicationAt:preview,configuration:NSWorkspace.OpenConfiguration(),completionHandler:nil)
+    }
+    @objc private func toggleExpiryAlerts(_ sender:Any?) {
+        if expiryAlerts {UserDefaults.standard.set(false,forKey:"iPhoneMirror.expiryAlerts.v1");return}
+        UNUserNotificationCenter.current().requestAuthorization(options:[.alert,.sound]){[weak self] allowed,_ in
+            DispatchQueue.main.async {
+                UserDefaults.standard.set(allowed,forKey:"iPhoneMirror.expiryAlerts.v1")
+                self?.lastExpiryCheck=0
+                if allowed {self?.pollExpiryAlerts()}
+                else {self?.setClipStatus("Allow notifications in macOS System Settings to receive expiry alerts")}
+            }
+        }
+    }
+    private func pollExpiryAlerts() {
+        guard expiryAlerts,connected,!closing,window.attachedSheet==nil else{return}
+        let uptime=ProcessInfo.processInfo.systemUptime
+        guard lastExpiryCheck==0 || uptime-lastExpiryCheck>=900 else{return}
+        if deviceManager==nil {deviceManager=DeviceManager()}
+        if deviceManager?.checkExpiry(completion:{[weak self] values in
+            guard let self=self,self.expiryAlerts,self.connected,!self.closing else{return}
+            let now=Date().timeIntervalSince1970
+            let defaults=UserDefaults.standard,key="iPhoneMirror.expiryNotices.v1"
+            var seen=defaults.stringArray(forKey:key) ?? []
+            for (id,name,expiry) in values {
+                let remaining=expiry-now
+                guard remaining<=3*86400 else{continue}
+                let bucket=remaining<=0 ? "expired":remaining<=86400 ? "1 day or less":"3 days or less"
+                let token="\(id):\(expiry):\(bucket)"
+                guard !seen.contains(token) else{continue}
+                let note=UNMutableNotificationContent()
+                note.title="IPA profile expiry";note.body="\(name): \(bucket). Open Apps & Device to check or renew."
+                note.sound = .default
+                UNUserNotificationCenter.current().add(UNNotificationRequest(identifier:UUID().uuidString,content:note,trigger:nil)){_ in}
+                seen.append(token)
+            }
+            defaults.set(Array(seen.suffix(512)),forKey:key)
+        })==true {lastExpiryCheck=uptime}
+    }
     func validateMenuItem(_ menuItem:NSMenuItem)->Bool {
+        if menuItem.action == #selector(toggleMiniMode(_:)){menuItem.state=miniMode ? .on:.off;return window.attachedSheet==nil}
+        if menuItem.action == #selector(toggleLiveStats(_:)){menuItem.state=showLiveStats ? .on:.off;return true}
+        if menuItem.action == #selector(toggleExpiryAlerts(_:)){menuItem.state=expiryAlerts ? .on:.off;return true}
+        if menuItem.action == #selector(editScreenshot(_:)){return lastScreenshot != nil}
         if menuItem.action == #selector(toggleWindowResizing(_:)) {
             guard let window=window else{return false}
             menuItem.state=window.styleMask.contains(.resizable) ? .on:.off
@@ -669,7 +743,7 @@ private final class MirrorPhoneStage:NSView {
             self.setStatus(text,ready:ready)
             if self.connected != ready {
                 self.connected=ready
-                if ready {self.pump.ready=true;self.setControls(true);self.clipboard.setConnected(true);self.pump.enqueue(["op":"release-all"]);self.window.makeFirstResponder(self.phone)}
+                if ready {self.pump.ready=true;self.setControls(true);self.clipboard.setConnected(true);self.pump.enqueue(["op":"release-all"]);self.window.makeFirstResponder(self.phone);self.pollExpiryAlerts()}
                 else{self.pump.reset();self.phone.stopInputLocally();self.clipboard.setConnected(false);self.setControls(false)}
             }
         }
@@ -681,6 +755,7 @@ private final class MirrorPhoneStage:NSView {
         guard let s=stats else{return}
         statsLabel.stringValue=String(format:"%d×%d · RX %.0f · %.1f Mb/s",s.width,s.height,s.rx,s.mbps)
         statsLabel.toolTip=String(format:"%d × %d coded pixels\nRX %.0f AU/s · Enqueue %.0f samples/s\nHEVC %.1f Mb/s · Video Q %d · Skipped %d\nHID wait %.0f ms · ACK %.0f ms · Q %d",s.width,s.height,s.rx,s.enqueued,s.mbps,s.wait,s.skipped,hidWait,hidAck,hidQ)
+        if showLiveStats && connected {clipLabel.stringValue=String(format:"RX %.0f · %.1f Mb/s · Q %d · ACK %.0f ms",s.rx,s.mbps,s.wait,hidAck);clipLabel.toolTip=statsLabel.toolTip}
     }
     @objc private func reconnect(_ sender:Any?) {
         phone.stopInputLocally();pump?.reset();clipboard?.setConnected(false);connected=false;setControls(false);setStatus("Reconnecting…")
@@ -762,6 +837,8 @@ private final class MirrorPhoneStage:NSView {
         // The remaining layout cases intentionally test independent width/height combinations.
         toggleWindowResizing(resizeItem);root.layoutSubtreeIfNeeded()
         test("window-resize-preserves-content",window.contentView === root && phone.window === window)
+        toggleMiniMode(nil);test("mini-mode-hides-chrome",chromeViews.allSatisfy{$0.isHidden} && miniStageConstraints.allSatisfy{$0.isActive})
+        toggleMiniMode(nil);test("mini-mode-restores-chrome",chromeViews.allSatisfy{!$0.isHidden} && normalStageConstraints.allSatisfy{$0.isActive})
         test("native-titlebar-layout-guide",window.titlebarAppearsTransparent && window.styleMask.contains(.fullSizeContentView) && (window.contentLayoutGuide as? NSLayoutGuide) != nil)
         if let frame=root as? MirrorWindowFrame {
             frame.refreshFrame(fullScreen:true)
@@ -869,6 +946,7 @@ private final class MirrorPhoneStage:NSView {
     func windowWillClose(_ notification:Notification){NSApp.terminate(nil)}
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool {true}
     func applicationWillTerminate(_ notification:Notification) {
+        expiryTimer?.invalidate();expiryTimer=nil
         closing=true;captureEpoch+=1;captureTask?.cancel();restartWork?.cancel();bridgeGeneration+=1;phone.stopInputLocally();clipboard?.setConnected(false);pump?.reset();stream?.stop();api?.stop()
         if let p=bridge,p.isRunning {p.interrupt()};clearSetup();try? logHandle?.close()
     }

@@ -265,5 +265,18 @@ test("manager-expiry/backward-compatible-json") {
     let decoded=try JSONDecoder().decode(ManagerApp.self,from:known)
     try expect(decoded.profileExpiry==2000000000,"expiry should decode")
 }
+test("manager-expiry/filters-and-order") {
+    let now=Date(timeIntervalSince1970:2000000000)
+    let apps=[
+        ManagerApp(bundleID:"a",name:"Later",version:"1",profileExpiry:now.timeIntervalSince1970+864000),
+        ManagerApp(bundleID:"b",name:"Unknown",version:"1"),
+        ManagerApp(bundleID:"c",name:"Soon",version:"1",profileExpiry:now.timeIntervalSince1970+3600,librarySaved:true,renewable:true),
+        ManagerApp(bundleID:"d",name:"Expired",version:"1",profileExpiry:now.timeIntervalSince1970-3600)]
+    try expect(ManagerApp.arranged(apps,query:"",filter:1,sortByExpiry:false,now:now).map(\.bundleID)==["a","c","d"],"signed filter")
+    try expect(ManagerApp.arranged(apps,query:"",filter:2,sortByExpiry:false,now:now).map(\.bundleID)==["c"],"expiring filter")
+    try expect(ManagerApp.arranged(apps,query:"",filter:3,sortByExpiry:false,now:now).map(\.bundleID)==["d"],"expired filter")
+    try expect(ManagerApp.arranged(apps,query:"",filter:4,sortByExpiry:false,now:now).map(\.bundleID)==["c"],"library filter")
+    try expect(ManagerApp.arranged(apps,query:"",filter:0,sortByExpiry:true,now:now).map(\.bundleID)==["d","c","a","b"],"expiry order")
+}
 print("Swift protocol: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }

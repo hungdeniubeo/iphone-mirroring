@@ -1,3 +1,8 @@
+# 1.7.0
+
+- Add an opt-in local original IPA library, one-click Renew and Renew All for matching Quick Install apps. Recheck device, version, archive digest, signing identity and require a strictly later profile before installing. Stop batches at the first failure, without uninstall or automatic retry.
+- Add installed-app filters and expiry ordering, optional macOS expiry notifications, Mini Mode, live performance counters and Open in Preview screenshot editing. Preserve existing USB mirroring, proportional resize and signing workflows.
+
 # 1.6.9
 
 - Enable proportional window resizing by default on every launch. Drag edges or corners immediately, without toggling a menu or holding Shift. Preserve the existing saved frame and capture its actual aspect ratio on launch.

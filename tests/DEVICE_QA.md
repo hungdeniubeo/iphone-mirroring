@@ -114,3 +114,8 @@ A release is not considered hardware-validated until these results are recorded.
 - Connect a trusted unlocked iPhone containing a development-signed test app. Compare the date in Profile expiry with Xcode's device provisioning profile list. Check both the visible date and exact local date/time in the tooltip; verify the remaining full days.
 - Repeat with a Quick Install app, an app with one day left, an expired profile if still exposed, an App Store app and conflicting profiles. Confirm Unknown for an unavailable or ambiguous match, and verify Refresh after switching devices and after re-signing. The feature must never install, remove or renew a profile just by reading it.
 - Confirm the list is usable if the device refuses profile enumeration and that other App Manager actions and mirroring are unchanged. Verify the date/label fit in light and dark appearance.
+
+## v1.7.0 library and desktop tools
+
+- Quick Install with Save IPA on/off; verify only successful opted-in installs create a local record, the original is unchanged, and a replacement does not retain extra archives. Try renewing with a missing/modified source, wrong version, different phone, unavailable signing identity and same-expiry profile; no replacement should occur. Test successful renewal with a strictly newer matching profile. Verify batch stops at the first failure and reports completed count; do not assume app data survives.
+- Check filters and expiry ordering; enable notification permission and verify near-expiry notices, deduplication and disconnected behavior. Check Mini Mode, live stats and opening the latest screenshot in Preview. Verify proportional resizing and mirroring remain unchanged.

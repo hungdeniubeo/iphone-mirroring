@@ -1,0 +1,57 @@
+import argparse
+import hashlib
+import pathlib
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, patch
+import device_tools as dt
+from test_signing import ipa, BUNDLE, TEAM, IDENTITY
+
+SERIAL = 'DEVICE-A'
+TARGET = dt.quick_bundle_id(BUNDLE, TEAM)
+
+class LibraryTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
+        self.root=pathlib.Path(tmp.name)
+        self.original=ipa(self.root/'original.ipa')
+        self.args=argparse.Namespace(path=str(self.original),bundle=BUNDLE,team=TEAM,allow_reduced=False,remember=True)
+        root=patch.object(dt,'library_root',return_value=self.root/'library');root.start();self.addCleanup(root.stop)
+        self.install=AsyncMock(return_value=dict(signingIdentity=IDENTITY,signingIdentifier=TEAM+'.'+TARGET))
+        install=patch.object(dt,'quick_install',self.install);install.start();self.addCleanup(install.stop)
+        emit=patch.object(dt,'emit');emit.start();self.addCleanup(emit.stop)
+
+    async def run_install(self):
+        await dt.install_and_remember(self.args,SERIAL,None,None,None)
+
+    async def test_original_retained_only_after_success(self):
+        await self.run_install()
+        record,path=dt.library_entry(SERIAL,TARGET)
+        self.assertEqual(path.read_bytes(),self.original.read_bytes())
+        self.assertEqual(record['identity'],IDENTITY)
+        self.assertEqual(record['sha256'],hashlib.sha256(self.original.read_bytes()).hexdigest())
+        self.assertNotEqual(self.install.await_args.args[0].path,str(self.original))
+        self.assertIsNone(dt.library_entry('DEVICE-B',TARGET))
+        row=dict(bundleID=TARGET,version='1',profileExpiry=1)
+        # The original fixture has no explicit version; derive its real metadata.
+        row['version']=dt.inspect_ipa(self.original)['version']
+        self.assertTrue(dt.annotate_library([row],SERIAL)[0]['renewable'])
+        self.assertNotIn('renewable',dt.annotate_library([dict(bundleID=TARGET,version='other',profileExpiry=1)],SERIAL)[0])
+
+    async def test_failure_leaves_no_record(self):
+        self.install.side_effect=dt.DeviceError('rejected')
+        with self.assertRaisesRegex(dt.DeviceError,'rejected'):await self.run_install()
+        self.assertIsNone(dt.library_entry(SERIAL,TARGET))
+        self.assertEqual(list(dt.library_folder(SERIAL,TARGET).glob('*.ipa')),[])
+
+    async def test_replacement_does_not_accumulate_archives(self):
+        await self.run_install();before=dt.library_entry(SERIAL,TARGET)[1]
+        await self.run_install();after=dt.library_entry(SERIAL,TARGET)[1]
+        self.assertNotEqual(before,after);self.assertFalse(before.exists())
+        self.assertEqual(len(list(after.parent.glob('*.ipa'))),1)
+
+    async def test_opt_out_does_not_save(self):
+        self.args.remember=False
+        await self.run_install()
+        self.assertIsNone(dt.library_entry(SERIAL,TARGET))
+        self.assertEqual(self.install.await_args.args[0].path,str(self.original))

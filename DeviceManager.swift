@@ -11,6 +11,8 @@ private struct ManagerDevice: Decodable {
 struct ManagerApp: Decodable {
     let bundleID:String, name:String, version:String
     var profileExpiry:Double?
+    var librarySaved:Bool?
+    var renewable:Bool?
     func expiryLabel(now:Date = Date())->String {
         guard let seconds=profileExpiry,seconds.isFinite,abs(seconds)<253402300800 else{return "Unknown"}
         let remaining=seconds-now.timeIntervalSince1970
@@ -18,6 +20,27 @@ struct ManagerApp: Decodable {
         if remaining<86400{return "<1 day"}
         let days=Int(remaining/86400)
         return days==1 ? "1 day":"\(days) days"
+    }
+    var knownExpiry:Double? {
+        guard let expiry=profileExpiry,expiry.isFinite,abs(expiry)<253402300800 else{return nil}
+        return expiry
+    }
+    static func arranged(_ apps:[ManagerApp],query:String,filter:Int,sortByExpiry:Bool,now:Date=Date())->[ManagerApp] {
+        let time=now.timeIntervalSince1970
+        let result=filtered(apps,query:query).filter { app in
+            switch filter {
+            case 1:return app.knownExpiry != nil
+            case 2:return app.knownExpiry.map{$0<=time+3*86400 && $0>time} ?? false
+            case 3:return app.knownExpiry.map{$0<=time} ?? false
+            case 4:return app.librarySaved==true
+            default:return true
+            }
+        }
+        guard sortByExpiry else{return result}
+        return result.enumerated().sorted { a,b in
+            let left=a.element.knownExpiry ?? Double.infinity,right=b.element.knownExpiry ?? Double.infinity
+            return left==right ? a.offset<b.offset:left<right
+        }.map{$0.element}
     }
     static func filtered(_ apps:[ManagerApp], query:String)->[ManagerApp] {
         let terms=query.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -83,6 +106,9 @@ private struct ManagerEvent: Decodable {
     private let table=NSTableView()
     private let search=NSSearchField(frame:NSRect(x:260,y:394,width:400,height:27))
     private let countLabel=NSTextField(labelWithString:"0 apps")
+    private let filter=NSPopUpButton(frame:NSRect(x:410,y:422,width:108,height:26),pullsDown:false)
+    private var renewButton:NSButton!, renewAllButton:NSButton!, libraryButton:NSButton!
+    private var backgroundRefresh=false
     private let emptyList=NSTextField(labelWithString:"Connect an iPhone to see its apps.")
     private let deviceLabel=NSTextField(labelWithString:"No iPhone connected")
     private let detailLabel=NSTextField(labelWithString:"Connect one trusted iPhone via USB.")
@@ -104,6 +130,7 @@ private struct ManagerEvent: Decodable {
     private var apps=[ManagerApp](), visibleApps=[ManagerApp](), device:ManagerDevice?, ipa:ManagerIPA?, ipaURL:URL?
     private var busy=false, receivedResult=false, receivedDone=false, lastError:String?
     private var selectedApp:ManagerApp? {visibleApps.indices.contains(table.selectedRow) ? visibleApps[table.selectedRow]:nil}
+    private var renewableApps:[ManagerApp] {apps.filter{$0.renewable==true && $0.knownExpiry != nil}}
 
     override init(){super.init();makePanel()}
     private func label(_ field:NSTextField,_ frame:NSRect,_ size:CGFloat,weight:NSFont.Weight = .regular,secondary:Bool=false){
@@ -166,12 +193,16 @@ private struct ManagerEvent: Decodable {
         for v in [ipaLabel,ipaDetail,chooseButton!,quickButton!,setupButton!,advancedButton!] as [NSView] {drop.addSubview(v)}
 
         let listTitle=NSTextField(labelWithString:"Installed apps")
-        label(listTitle,NSRect(x:260,y:425,width:260,height:23),17,weight:.semibold);root.addSubview(listTitle)
+        label(listTitle,NSRect(x:260,y:425,width:150,height:23),17,weight:.semibold);root.addSubview(listTitle)
+        filter.addItems(withTitles:["All apps","Signed","Expiring","Expired","IPA library","Expiry order"]);filter.target=self;filter.action=#selector(searchChanged(_:));filter.toolTip="Filter apps or sort by expiry (earliest first)"
         label(countLabel,NSRect(x:516,y:427,width:144,height:19),11,weight:.medium,secondary:true);countLabel.alignment = .right
         search.placeholderString="Search apps, bundle IDs or versions";search.sendsSearchStringImmediately=true
         search.delegate=self;search.target=self;search.action=#selector(searchChanged(_:))
         search.setAccessibilityLabel("Search installed apps")
-        let scroll=NSScrollView(frame:NSRect(x:260,y:60,width:400,height:326))
+        let scroll=NSScrollView(frame:NSRect(x:260,y:96,width:400,height:290))
+        renewButton=button("Renew",NSRect(x:260,y:60,width:100,height:30),#selector(renewSelected(_:)),icon:"arrow.clockwise")
+        renewAllButton=button("Renew All",NSRect(x:364,y:60,width:112,height:30),#selector(renewAll(_:)))
+        libraryButton=button("IPA Library…",NSRect(x:480,y:60,width:180,height:30),#selector(openLibrary(_:)),icon:"folder")
         scroll.hasVerticalScroller=true;scroll.autohidesScrollers=true;scroll.borderType = .noBorder
         scroll.drawsBackground=false
         table.headerView=NSTableHeaderView();table.style = .inset;table.rowHeight=38;table.intercellSpacing=NSSize(width:6,height:2)
@@ -190,13 +221,13 @@ private struct ManagerEvent: Decodable {
         removeButton=button("Remove…",NSRect(x:424,y:12,width:136,height:30),#selector(remove(_:)),icon:"trash")
         removeButton.toolTip="Uninstall the selected application after confirmation"
         doneButton=button("Done",NSRect(x:574,y:12,width:86,height:30),#selector(done(_:)))
-        for v in [refreshButton!,drop,countLabel,search,scroll,emptyList,status,progress,errorButton!,removeButton!,doneButton!] as [NSView] {root.addSubview(v)}
+        for v in [refreshButton!,drop,countLabel,filter,search,scroll,emptyList,renewButton!,renewAllButton!,libraryButton!,status,progress,errorButton!,removeButton!,doneButton!] as [NSView] {root.addSubview(v)}
         table.dataSource=self;table.delegate=self
         updateFilteredApps(preserveSelection:false)
     }
     func show(in window:NSWindow){
-        guard !busy,window.attachedSheet==nil else{return}
-        parent=window;window.beginSheet(panel,completionHandler:nil);refresh()
+        guard (!busy || backgroundRefresh),window.attachedSheet==nil else{return}
+        parent=window;window.beginSheet(panel,completionHandler:nil);if !busy {refresh()}
     }
     private func syncControls(){
         refreshButton.isEnabled = !busy;chooseButton.isEnabled = !busy;doneButton.isEnabled = !busy
@@ -204,6 +235,10 @@ private struct ManagerEvent: Decodable {
         errorButton.isHidden=lastFailure==nil;errorButton.isEnabled = !busy && lastFailure != nil
         quickButton.isEnabled=canChangeIPA
         quickButton.toolTip=preparedForManualInstall ? "Install the signed copy you just saved":"Automatically provision, sign and install the selected IPA on this iPhone"
+        filter.isEnabled = !busy;libraryButton.isEnabled = !busy
+        renewButton.isEnabled = !busy && device != nil && selectedApp?.renewable==true
+        renewButton.toolTip=renewButton.isEnabled ? "Renew using the saved original and original signing identity":"Save an original with Quick Install and refresh a known profile first"
+        renewAllButton.isEnabled = !busy && device != nil && !renewableApps.isEmpty
         removeButton.isEnabled = !busy && device != nil && selectedApp != nil
         removeButton.toolTip=selectedApp.map{"Remove \($0.name) (\($0.bundleID)) after confirmation"} ?? "Select an installed app first"
     }
@@ -215,7 +250,9 @@ private struct ManagerEvent: Decodable {
     private func updateFilteredApps(preserveSelection:Bool=true){
         let previous=preserveSelection ? selectedApp?.bundleID:nil
         table.deselectAll(nil)
-        visibleApps=ManagerApp.filtered(apps,query:search.stringValue)
+        let choice=max(0,filter.indexOfSelectedItem)
+        visibleApps=ManagerApp.arranged(apps,query:search.stringValue,filter:choice,sortByExpiry:choice==5)
+        countLabel.toolTip="\(apps.filter{$0.knownExpiry != nil}.count) known profiles · \(renewableApps.count) renewable"
         table.reloadData()
         if let previous=previous,let row=visibleApps.firstIndex(where:{$0.bundleID==previous}) {
             table.selectRowIndexes(IndexSet(integer:row),byExtendingSelection:false)
@@ -266,6 +303,43 @@ private struct ManagerEvent: Decodable {
         return cell
     }
     func tableViewSelectionDidChange(_ notification:Notification){syncControls()}
+    @objc private func openLibrary(_ sender:Any?) {
+        guard !busy else{return}
+        let url=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/iPhoneMirror Unified/IPA Library",isDirectory:true)
+        do {
+            try FileManager.default.createDirectory(at:url,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+            NSWorkspace.shared.open(url)
+        }catch{recordFailure("library",error.localizedDescription)}
+    }
+    @objc private func renewSelected(_ sender:Any?){if let app=selectedApp {confirmRenewal([app])}}
+    @objc private func renewAll(_ sender:Any?){confirmRenewal(renewableApps)}
+    private func confirmRenewal(_ selection:[ManagerApp]){
+        guard !busy,let target=device,!selection.isEmpty,selection.count<=32,selection.allSatisfy({$0.renewable==true}) else{return}
+        let alert=NSAlert();alert.messageText="Renew \(selection.count) app(s)?"
+        alert.informativeText="iPhone: \(target.name)\n"+selection.map{"\($0.name) · \($0.expiryLabel())"}.joined(separator:"\n")+"\n\nUse the saved original IPA, same bundle and signing identity. Only install if Apple provides a newer profile. No uninstall or automatic retry. iOS controls data retention; back up important data first. The batch stops on the first failure."
+        alert.addButton(withTitle:"Renew");alert.addButton(withTitle:"Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else{return}
+        let action=selection.count==1 ? "renew":"renew-all"
+        let items=selection.flatMap{[action=="renew" ? "--bundle":"--renew-bundle",$0.bundleID]}
+        run(action,arguments:["--device",target.id,"--approve-provisioning"]+items){[weak self] ok in
+            guard let self=self else{return}
+            if ok{self.refresh(note:"Renewal complete")}else{self.invalidateDevice()}
+        }
+    }
+    func checkExpiry(completion:@escaping ([(String,String,Double)])->Void)->Bool {
+        guard !busy,!panel.isVisible else{return false}
+        backgroundRefresh=true
+        run("snapshot",arguments:[]){[weak self] ok in
+            guard let self=self else{return}
+            self.backgroundRefresh=false
+            let values:[(String,String,Double)]=ok ? self.apps.compactMap { app in
+                guard let expiry=app.knownExpiry,let target=self.device else{return nil}
+                return (target.id+":"+app.bundleID,app.name,expiry)
+            }:[]
+            completion(values)
+        }
+        return true
+    }
     @objc private func done(_ sender:Any?){guard !busy else{return};parent?.endSheet(panel);panel.orderOut(nil)}
     @objc private func refreshAction(_ sender:Any?){refresh()}
     private func refresh(note:String?=nil){
@@ -369,15 +443,20 @@ private struct ManagerEvent: Decodable {
             if self.signingTestNeeded(team) {
                 alert.informativeText += "\n\nFirst-time signing access test: if macOS asks, choose Always Allow for codesign and your selected Apple Development key. iPhoneMirror never stores your password."
             }
-            let accessory=NSView(frame:NSRect(x:0,y:0,width:340,height:24))
+            let accessory=NSView(frame:NSRect(x:0,y:0,width:340,height:50))
+            let remember=NSButton(checkboxWithTitle:"Save original IPA locally for renewal",target:nil,action:nil)
+            remember.frame=NSRect(x:0,y:25,width:340,height:24);remember.state = .on
+            remember.toolTip="Keeps a private copy on this Mac. No cloud upload."
+            accessory.addSubview(remember)
             let reduced=NSButton(checkboxWithTitle:"Allow removing unsupported capabilities",target:nil,action:nil)
-            reduced.frame=accessory.bounds;reduced.state = .off
+            reduced.frame=NSRect(x:0,y:0,width:340,height:24);reduced.state = .off
             reduced.toolTip="Features such as notifications or shared app data access may stop working. Leave off to require all original capabilities."
             accessory.addSubview(reduced);alert.accessoryView=accessory
             alert.addButton(withTitle:"Sign & Install");alert.addButton(withTitle:"Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else{return}
             var arguments=["--path",url.path,"--device",target.id,"--bundle",package.bundleID,"--team",team.id,"--preferred-identity",team.identity,"--approve-provisioning"]
             if reduced.state == .on {arguments.append("--allow-reduced")}
+            if remember.state == .on {arguments.append("--remember")}
             let approvedArguments=arguments
             self.authorizeSigning(team){[weak self] in
                 guard let self=self,self.canChangeIPA,self.device?.id==target.id,self.ipaURL==url else{return}
@@ -506,6 +585,8 @@ private struct ManagerEvent: Decodable {
     private func failureTitle(_ action:String)->String {
         switch action {
         case "quick-install":return "Quick Install failed"
+        case "renew","renew-all":return "IPA renewal stopped"
+        case "library":return "IPA library unavailable"
         case "teams":return "Signing setup failed"
         case "authorize-signing":return "Signing access test failed"
         case "sign":return "IPA signing failed"
@@ -593,6 +674,7 @@ private struct ManagerEvent: Decodable {
          ("manager-setup-available",setupButton.isEnabled),
          ("manager-advanced-available",advancedButton.isEnabled),
          ("manager-no-device-no-remove",!removeButton.isEnabled),
+         ("manager-offline-no-renew",!renewButton.isEnabled && !renewAllButton.isEnabled && libraryButton.isEnabled),
          ("manager-offline-choose",chooseButton.isEnabled),
          ("manager-offline-refresh",refreshButton.isEnabled),
          ("manager-offline-done",doneButton.isEnabled),
@@ -607,7 +689,7 @@ private struct ManagerEvent: Decodable {
         root.layoutSubtreeIfNeeded()
         for appearance in [NSAppearance.Name.aqua,.darkAqua] {
             root.appearance=NSAppearance(named:appearance);root.layoutSubtreeIfNeeded()
-            let views:[NSView]=[search,countLabel,drop,refreshButton!,chooseButton!,quickButton!,setupButton!,advancedButton!,removeButton!,doneButton!,status,progress,errorButton!]
+            let views:[NSView]=[search,countLabel,filter,drop,refreshButton!,chooseButton!,quickButton!,setupButton!,advancedButton!,renewButton!,renewAllButton!,libraryButton!,removeButton!,doneButton!,status,progress,errorButton!]
             checks.append(("manager-\(appearance.rawValue)-controls-fit",views.allSatisfy{root.bounds.contains($0.convert($0.bounds,to:root))}))
             checks.append(("manager-\(appearance.rawValue)-separate-columns",drop.frame.maxX < search.frame.minX))
             let buttons=[chooseButton!,quickButton!,setupButton!,advancedButton!]
@@ -632,6 +714,9 @@ private struct ManagerEvent: Decodable {
         checks.append(("manager-filter-empty-state",table.numberOfRows==0 && !emptyList.isHidden && !removeButton.isEnabled))
         search.stringValue="";updateFilteredApps()
         checks.append(("manager-filter-restores-all",table.numberOfRows==3 && emptyList.isHidden))
+        filter.selectItem(at:3);updateFilteredApps();checks.append(("manager-expired-filter",visibleApps.map{$0.bundleID}==["test.b"]))
+        filter.selectItem(at:5);updateFilteredApps();checks.append(("manager-expiry-sort",visibleApps.map{$0.bundleID}==["test.b","test.a","test.c"]))
+        filter.selectItem(at:0);updateFilteredApps()
         ipa=ManagerIPA(name:"Demo",bundleID:"test.demo",version:"1",size:1024,profile:false,resources:false)
         ipaURL=URL(fileURLWithPath:"/tmp/fixture.ipa");syncControls()
         checks.append(("manager-quick-ready-with-ipa",quickButton.isEnabled && canChangeIPA))

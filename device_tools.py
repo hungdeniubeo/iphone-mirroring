@@ -468,7 +468,7 @@ def profile_directories(home=None):
             home / 'Library/MobileDevice/Provisioning Profiles']
 
 
-async def matching_cached_profile(bundle, team, serial, directories=None, preferred=None):
+async def matching_cached_profile(bundle, team, serial, directories=None, preferred=None, newer_than=None):
     # Only profiles authorizing this exact generated ID, this device and a
     # locally usable certificate qualify. Prefer exact and newest profiles.
     identities = (await apple_tool(SECURITY, 'find-identity', '-v', '-p', 'codesigning')).decode('utf-8', errors='replace')
@@ -487,6 +487,8 @@ async def matching_cached_profile(bundle, team, serial, directories=None, prefer
                 select_signing_identity(identities, certs)
                 expiry = profile['ExpirationDate']
                 expiry = expiry.replace(tzinfo=timezone.utc) if expiry.tzinfo is None else expiry.astimezone(timezone.utc)
+                if newer_than is not None and (expiry.timestamp() <= newer_than or preferred not in certs):
+                    continue
                 eligible.append((not grants['application-identifier'].endswith('*'), preferred in certs, expiry, str(path), path))
             except (DeviceError, ValueError, OSError, TypeError, KeyError, plistlib.InvalidFileException):
                 continue
@@ -548,10 +550,10 @@ def provision_command(work, project, bundle, team=None, serial=None):
     return args
 
 
-async def get_quick_profile(work, bundle, team, serial, preferred=None):
+async def get_quick_profile(work, bundle, team, serial, preferred=None, newer_than=None):
     if not any(t['id'] == team for t in await signing_teams()):
         raise DeviceError('The selected development team no longer has a valid Keychain identity. Open Signing Setup.')
-    cached = await matching_cached_profile(bundle, team, serial, preferred=preferred)
+    cached = await matching_cached_profile(bundle, team, serial, preferred=preferred, newer_than=newer_than)
     if cached is not None:
         emit('progress', text='Using a matching, unexpired Xcode profile…')
         return cached
@@ -588,10 +590,12 @@ async def quick_install(args, serial, list_devices, connect, progress):
         root = Path(temporary)
         signed = root / 'signed.ipa'
         signing = argparse.Namespace(path=args.path, profile=None, output=str(signed), bundle=args.bundle,
-                                     new_bundle=target_bundle, allow_reduced=args.allow_reduced)
+                                     new_bundle=target_bundle, allow_reduced=args.allow_reduced,
+                                     renew_after=getattr(args, 'renew_after', None),
+                                     renew_identifier=getattr(args, 'renew_identifier', None))
         async def provide_profile(work):
             choose_usb(await asyncio.wait_for(list_devices(), 5), serial)
-            return await get_quick_profile(work, target_bundle, args.team, serial, preferred=preferred)
+            return await get_quick_profile(work, target_bundle, args.team, serial, preferred=preferred, newer_than=signing.renew_after)
         candidate = await sign_ipa(signing, serial, profile_provider=provide_profile, required_team=args.team, report=False, preferred_identity=preferred)
         if not candidate or candidate['bundleID'] != target_bundle or not candidate['profile'] or not candidate['resources']:
             raise DeviceError('Local signing did not produce the expected IPA. No install was requested.')
@@ -603,6 +607,7 @@ async def quick_install(args, serial, list_devices, connect, progress):
                 raise DeviceError('Device identity changed. Refresh App Manager.')
             emit('progress', text='Signed copy ready · installing over verified USB…')
             await verified_install(lockdown, signed, candidate, True, serial, list_devices, progress)
+        return candidate
 
 
 async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, report=True, preferred_identity=None):
@@ -640,6 +645,14 @@ async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, r
             raise DeviceError('Xcode returned a profile for another development team. No IPA was signed.')
         identities = (await apple_tool(SECURITY, 'find-identity', '-v', '-p', 'codesigning')).decode('utf-8', errors='replace')
         identity = select_signing_identity(identities, certificates, preferred_identity)
+        renew_after = getattr(args, 'renew_after', None)
+        if renew_after is not None:
+            expiry = profile['ExpirationDate']
+            expiry = expiry.replace(tzinfo=timezone.utc) if expiry.tzinfo is None else expiry.astimezone(timezone.utc)
+            if expiry.timestamp() <= renew_after:
+                raise DeviceError('Xcode did not return a newer profile. Nothing was installed. Try again closer to expiration.')
+            if identity != preferred_identity or identifier != getattr(args, 'renew_identifier', None):
+                raise DeviceError('Renewal requires the original signing identity and application identifier. Nothing was installed.')
         entitlements, omitted = make_entitlements(original, identifier, team, grants, args.allow_reduced)
         if preferred_identity is not None and identity != preferred_identity:
             # Xcode may choose another valid certificate. Do not silently use an
@@ -676,6 +689,8 @@ async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, r
             staged.unlink(missing_ok=True)
         if report:
             emit('ipa', ipa=metadata)
+        else:
+            metadata.update(signingIdentity=identity, signingIdentifier=identifier)
         emit('progress', text=('Signed copy saved locally.' if report else 'Signed temporary copy verified.') + (' Some unsupported capabilities were removed with your approval.' if omitted else ''))
         return metadata
 
@@ -875,6 +890,172 @@ async def verified_install(lockdown, path, candidate, developer, serial, list_de
                 await afc.rm_single(remote, force=True)
 
 
+def library_root():
+    return Path.home() / 'Library/Application Support/iPhoneMirror Unified/IPA Library'
+
+
+def library_folder(serial, bundle):
+    key = hashlib.sha256((serial + '\0' + validate_bundle_id(bundle)).encode('utf-8')).hexdigest()
+    return library_root() / key
+
+
+def file_digest(path):
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for chunk in iter(lambda: stream.read(TRANSFER_CHUNK), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def library_entry(serial, bundle):
+    folder = library_folder(serial, bundle)
+    try:
+        manifest = folder / 'entry.json'
+        if folder.is_symlink() or manifest.is_symlink() or manifest.stat().st_size > 16384:
+            return None
+        record = json.loads(manifest.read_text(encoding='utf-8'))
+        if not isinstance(record, dict) or record.get('bundle') != bundle:
+            return None
+        original, team = record['original'], record['team']
+        if quick_bundle_id(original, team) != bundle:
+            return None
+        if not isinstance(record['identity'], str) or not re.fullmatch(r'[0-9A-F]{40}', record['identity']):
+            return None
+        identifier = record['identifier']
+        if not isinstance(identifier, str) or identifier.partition('.')[2] != bundle:
+            return None
+        digest = record['sha256']
+        if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            return None
+        filename = record['file']
+        if not isinstance(filename, str) or not re.fullmatch(r'[0-9a-f]{32}\.ipa', filename):
+            return None
+        path = folder / filename
+        if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= MAX_IPA:
+            return None
+        if not isinstance(record['version'], str) or type(record['allowReduced']) is not bool:
+            return None
+        return record, path
+    except (OSError, ValueError, TypeError, KeyError, DeviceError):
+        return None
+
+
+async def copy_library_source(source, destination):
+    digest = hashlib.sha256()
+    total = 0
+    with Path(source).open('rb') as src, destination.open('xb') as dst:
+        os.chmod(destination, 0o600)
+        while True:
+            chunk = src.read(TRANSFER_CHUNK)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_IPA:
+                raise DeviceError('IPA library input exceeds the size limit.')
+            dst.write(chunk)
+            digest.update(chunk)
+            await asyncio.sleep(0)
+    return digest.hexdigest()
+
+
+async def install_and_remember(args, serial, list_devices, connect, progress):
+    if not getattr(args, 'remember', False):
+        return await quick_install(args, serial, list_devices, connect, progress)
+    target = quick_bundle_id(args.bundle, args.team)
+    folder = library_folder(serial, target)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if folder.is_symlink() or library_root().is_symlink():
+        raise DeviceError('IPA library folder must not be a symbolic link.')
+    previous = library_entry(serial, target)
+    filename = uuid.uuid4().hex + '.ipa'
+    archive = folder / filename
+    manifest = folder / 'entry.json'
+    temp_manifest = folder / (uuid.uuid4().hex + '.json.tmp')
+    committed = False
+    try:
+        emit('progress', text='Saving a private original IPA for future renewal…')
+        digest = await copy_library_source(args.path, archive)
+        metadata = inspect_ipa(archive)
+        if metadata['bundleID'] != args.bundle:
+            raise DeviceError('IPA changed while copying. Nothing was installed.')
+        local_args = argparse.Namespace(**vars(args))
+        local_args.path = str(archive)
+        signed = await quick_install(local_args, serial, list_devices, connect, progress)
+        # Publish only after a successful device installation, with the actual
+        # selected certificate and application identifier (not the UI preference).
+        record = dict(bundle=target, original=args.bundle, team=args.team,
+                      identity=signed['signingIdentity'], identifier=signed['signingIdentifier'],
+                      sha256=digest, file=filename, version=metadata['version'],
+                      name=metadata['name'], allowReduced=bool(args.allow_reduced),
+                      installedAt=datetime.now(timezone.utc).isoformat())
+        try:
+            with temp_manifest.open('x', encoding='utf-8') as stream:
+                os.chmod(temp_manifest, 0o600)
+                json.dump(record, stream, ensure_ascii=True)
+            os.replace(temp_manifest, manifest)
+            committed = True
+        except OSError as exc:
+            raise DeviceError('The IPA was installed, but the local renewal record could not be saved. Refresh before retrying: ' + str(exc)) from exc
+        if previous and previous[1] != archive:
+            with contextlib.suppress(OSError):
+                previous[1].unlink()
+        return signed
+    finally:
+        temp_manifest.unlink(missing_ok=True)
+        if not committed:
+            archive.unlink(missing_ok=True)
+
+
+def annotate_library(rows, serial):
+    for row in rows:
+        saved = library_entry(serial, row['bundleID'])
+        if saved and saved[0]['version'] == row['version']:
+            row['librarySaved'] = True
+            row['renewable'] = 'profileExpiry' in row
+    return rows
+
+
+async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
+    targets = [args.bundle] if args.action == 'renew' else list(args.renew_bundle or [])
+    if not args.approve_provisioning or not targets or len(targets) > 32 or len(set(targets)) != len(targets):
+        raise DeviceError('Confirm a unique list of installed apps to renew (maximum 32).')
+    for bundle in targets:
+        validate_bundle_id(bundle)
+    completed = 0
+    for bundle in targets:
+        try:
+            choose_usb(await asyncio.wait_for(list_devices(), 5), serial)
+            saved = library_entry(serial, bundle)
+            if not saved:
+                raise DeviceError('Original IPA is not in the library. Install it through Quick Install with Save IPA enabled first.')
+            record, archive = saved
+            # Re-read the trusted device before every mutation. Never renew a
+            # different app, downgrade a newer version, or guess an expiry.
+            async with await asyncio.wait_for(connect(serial=serial, connection_type='USB', pair_timeout=20), 30) as lockdown:
+                if lockdown.udid != serial:
+                    raise DeviceError('Device identity changed. Refresh App Manager.')
+                if lockdown.has_developer_mode and not await asyncio.wait_for(lockdown.get_developer_mode_status(), 5):
+                    raise DeviceError('Enable Developer Mode before renewing.')
+                async with proxy_type(lockdown=lockdown) as proxy:
+                    raw = await proxy.get_apps(application_type='User')
+                rows = await device_profile_expiry(lockdown, normalize_apps(raw), raw)
+            row = next((r for r in rows if r['bundleID'] == bundle), None)
+            if not row or row['version'] != record['version'] or 'profileExpiry' not in row:
+                raise DeviceError('Installed version or profile is no longer an exact known match. Refresh and check the original IPA.')
+            if file_digest(archive) != record['sha256']:
+                raise DeviceError('The saved IPA changed. Nothing was installed.')
+            emit('progress', text=f'Renewing {completed + 1}/{len(targets)}: {row["name"]}…')
+            renewal = argparse.Namespace(path=str(archive), bundle=record['original'], team=record['team'],
+                                        preferred_identity=record['identity'], allow_reduced=record['allowReduced'],
+                                        approve_provisioning=True, renew_after=row['profileExpiry'],
+                                        renew_identifier=record['identifier'])
+            await quick_install(renewal, serial, list_devices, connect, progress)
+            completed += 1
+        except Exception as exc:
+            raise DeviceError(f'Renewed {completed} of {len(targets)} apps. Stopped at {bundle}. No automatic retry.\\n\\n' + describe_error(exc, 'renew')) from exc
+    emit('progress', text=f'Renewed {completed} app(s). Refresh to read the device profiles.')
+
+
 async def run_action(args):
     if args.action == 'inspect':
         emit('ipa', ipa=inspect_ipa(args.path))
@@ -889,7 +1070,7 @@ async def run_action(args):
     from pymobiledevice3.lockdown import create_using_usbmux
     from pymobiledevice3.services.installation_proxy import InstallationProxyService
     from pymobiledevice3.services.streaming_zip_conduit import StreamingZipConduitService
-    if args.action in ('install', 'uninstall', 'sign', 'quick-install') and not args.device:
+    if args.action in ('install', 'uninstall', 'sign', 'quick-install', 'renew', 'renew-all') and not args.device:
         raise DeviceError('Refresh device information before changing installed apps.')
     serial = choose_usb(await asyncio.wait_for(list_devices(), 5), args.device)
     candidate = inspect_ipa(args.path) if args.action in ('install', 'quick-install') else None
@@ -898,6 +1079,12 @@ async def run_action(args):
     if args.action == 'uninstall':
         validate_bundle_id(args.bundle)
     emit('progress', text='Connecting to the selected iPhone…')
+    if args.action in ('renew', 'renew-all'):
+        def renewal_progress(percent):
+            if isinstance(percent, (int, float)) and 0 <= percent <= 100:
+                emit('progress', text='USB verified · iOS installing renewal…', percent=90 + float(percent) / 10)
+        await renew_apps(args, serial, list_devices, create_using_usbmux, InstallationProxyService, renewal_progress)
+        return
     if args.action == 'quick-install':
         if not args.approve_provisioning:
             raise DeviceError('Confirm Quick Install and Apple provisioning before continuing.')
@@ -909,7 +1096,7 @@ async def run_action(args):
         def verified_progress(percent):
             if isinstance(percent, (int, float)) and 0 <= percent <= 100:
                 emit('progress', text='USB verified · iOS installing…', percent=90 + float(percent) / 10)
-        await quick_install(args, serial, list_devices, create_using_usbmux, verified_progress)
+        await install_and_remember(args, serial, list_devices, create_using_usbmux, verified_progress)
         return
     async with await asyncio.wait_for(create_using_usbmux(serial=serial, connection_type='USB', pair_timeout=20), 30) as lockdown:
         # Check both transport enumeration and the paired endpoint, never a Wi-Fi device.
@@ -921,7 +1108,7 @@ async def run_action(args):
                 raw = await proxy.get_apps(application_type='User')
                 apps = normalize_apps(raw)
             apps = await device_profile_expiry(lockdown, apps, raw)
-            emit('snapshot', device=info, apps=apps)
+            emit('snapshot', device=info, apps=annotate_library(apps, serial))
             return
         choose_usb(await asyncio.wait_for(list_devices(), 5), serial)
         def progress(percent):
@@ -951,7 +1138,7 @@ async def run_action(args):
 
 async def with_parent(args):
     task = asyncio.create_task(run_action(args))
-    limit = 2400 if args.action == 'quick-install' else (1800 if args.action in ('install', 'sign') else 120)
+    limit = 2400 * min(32, max(1, len(getattr(args, 'renew_bundle', []) or []))) if args.action == 'renew-all' else (2400 if args.action in ('quick-install', 'renew') else (1800 if args.action in ('install', 'sign') else 120))
     deadline = asyncio.get_running_loop().time() + limit
     try:
         while not task.done():
@@ -1019,7 +1206,7 @@ def describe_error(exc, action):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'quick-install', 'authorize-signing'])
+    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'quick-install', 'authorize-signing', 'renew', 'renew-all'])
     parser.add_argument('--path')
     parser.add_argument('--device')
     parser.add_argument('--bundle')
@@ -1030,6 +1217,8 @@ def main(argv=None):
     parser.add_argument('--preferred-identity')
     parser.add_argument('--approve-provisioning', action='store_true')
     parser.add_argument('--allow-reduced', action='store_true')
+    parser.add_argument('--remember', action='store_true')
+    parser.add_argument('--renew-bundle', action='append', default=[])
     parser.add_argument('--developer', action='store_true')
     parser.add_argument('--streaming', action='store_true')
     parser.add_argument('--parent', type=int, default=0)
@@ -1055,7 +1244,7 @@ def main(argv=None):
         else:
             if args.action in ('inspect', 'install', 'sign', 'quick-install') and not args.path:
                 raise DeviceError('Choose an IPA file.')
-            if args.action in ('install', 'uninstall', 'sign', 'quick-install') and not args.bundle:
+            if args.action in ('install', 'uninstall', 'sign', 'quick-install', 'renew') and not args.bundle:
                 raise DeviceError('Missing application identifier.')
             if args.action == 'sign' and not (args.profile and args.output and args.new_bundle):
                 raise DeviceError('Choose a profile, new IPA output and matching bundle identifier.')
