@@ -135,6 +135,7 @@ class SigningFiles(unittest.IsolatedAsyncioTestCase):
     async def test_mocked_signing_workflow(self):
         ipa(self.source);before=self.source.read_bytes();prov=self.root/'test.mobileprovision';prov.write_bytes(b'fake CMS profile');output=self.root/'signed.ipa'
         p=profile(ExpirationDate=(datetime.now(timezone.utc)+timedelta(days=1)).replace(tzinfo=None));args=argparse.Namespace(path=str(self.source),profile=str(prov),output=str(output),new_bundle=BUNDLE,bundle=BUNDLE,allow_reduced=False)
+        args.version_override='6.33.1';args.build_override='123'
         calls=[];signed={}
         async def apple(tool,*a,**kwargs):
             calls.append((tool,a))
@@ -149,7 +150,11 @@ class SigningFiles(unittest.IsolatedAsyncioTestCase):
             await dt.sign_ipa(args,'DEVICE-A')
         self.assertTrue(output.exists());self.assertEqual(self.source.read_bytes(),before)
         self.assertEqual(dt.inspect_ipa(output)['bundleID'],BUNDLE);self.assertTrue(dt.inspect_ipa(output)['profile']);self.assertTrue(any(a[0]=='--verify' for _,a in calls))
-        with zipfile.ZipFile(output) as z:self.assertEqual(z.read('Payload/Demo.app/embedded.mobileprovision'),prov.read_bytes())
+        with zipfile.ZipFile(output) as z:
+            self.assertEqual(z.read('Payload/Demo.app/embedded.mobileprovision'),prov.read_bytes())
+            info=plistlib.loads(z.read('Payload/Demo.app/Info.plist'))
+            self.assertEqual(info['CFBundleShortVersionString'],'6.33.1');self.assertEqual(info['CFBundleVersion'],'123')
+        self.assertEqual(dt.inspect_ipa(output)['version'],'6.33.1');self.assertEqual(dt.inspect_ipa(output)['buildVersion'],'123')
         with patch.object(dt.sys,'platform','darwin'),self.assertRaisesRegex(dt.DeviceError,'never overwritten'):
             await dt.sign_ipa(args,'DEVICE-A')
     async def test_display_name_localized(self):

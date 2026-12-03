@@ -109,6 +109,7 @@ def inspect_ipa(path):
                 raise DeviceError('IPA does not contain its declared main executable.')
             return dict(name=text_value(info.get('CFBundleDisplayName'), text_value(info.get('CFBundleName'), identifier)),
                         bundleID=identifier, version=text_value(info.get('CFBundleShortVersionString'), text_value(info.get('CFBundleVersion'), 'Unknown')),
+                        buildVersion=text_value(info.get('CFBundleVersion'),'Unknown'),
                         size=size, profile=f'{prefix}/embedded.mobileprovision' in names,
                         resources=f'{prefix}/_CodeSignature/CodeResources' in names)
     except (zipfile.BadZipFile, plistlib.InvalidFileException, ValueError, RuntimeError, KeyError, OSError) as exc:
@@ -444,6 +445,39 @@ def quick_bundle_id(bundle, team, clone=None):
     key = bundle if clone is None else bundle+'\0'+clone
     digest = hashlib.sha256(key.encode('ascii')).hexdigest()[:32]
     return f'com.iphonemirror.personal.{team.lower()}.a{digest}'
+
+
+def quick_target_bundle(bundle,team,clone=None,custom=None):
+    automatic=quick_bundle_id(bundle,team,clone)
+    if custom is None:
+        return automatic
+    custom=validate_bundle_id(custom)
+    if '.' not in custom:
+        raise DeviceError('Enter an explicit reverse-DNS Bundle ID, such as com.example.app.')
+    if clone is not None:
+        raise DeviceError('Choose either a custom Bundle ID or an automatically generated separate copy.')
+    return custom
+
+
+def validated_version(value):
+    if value is None:
+        return None
+    if not isinstance(value,str) or not re.fullmatch(r'[0-9]{1,9}(?:\.[0-9]{1,9}){0,2}',value):
+        raise DeviceError('Version and build must contain one to three numeric components, such as 6.33.0 or 123.')
+    return value
+
+
+def apply_version_overrides(info,version=None,build=None):
+    version=validated_version(version)
+    build=validated_version(build)
+    if version is not None:info['CFBundleShortVersionString']=version
+    if build is not None:info['CFBundleVersion']=build
+
+
+def quick_requested_bundle(args):
+    if getattr(args,'new_copy',False) and getattr(args,'new_bundle',None) is not None:
+        raise DeviceError('Choose either a custom Bundle ID or an automatically generated separate copy.')
+    return quick_target_bundle(args.bundle,args.team,getattr(args,'clone',None),getattr(args,'new_bundle',None))
 
 
 def certificate_teams(identities, pem_data, preferred=None):
@@ -862,7 +896,9 @@ async def get_quick_profile(work, bundle, team, serial, preferred=None, newer_th
 async def quick_install(args, serial, list_devices, connect, progress):
     if sys.platform != 'darwin':
         raise DeviceError('Quick Install requires macOS and Apple Development signing.')
-    target_bundle = quick_bundle_id(args.bundle, args.team, getattr(args,'clone',None))
+    target_bundle = quick_requested_bundle(args)
+    version=validated_version(getattr(args,'version_override',None))
+    build=validated_version(getattr(args,'build_override',None))
     if not args.approve_provisioning:
         raise DeviceError('Confirm Quick Install and Apple provisioning before continuing.')
     preferred = getattr(args, 'preferred_identity', None)
@@ -880,13 +916,14 @@ async def quick_install(args, serial, list_devices, connect, progress):
                                      new_bundle=target_bundle, allow_reduced=args.allow_reduced,
                                      renew_after=getattr(args, 'renew_after', None),
                                      renew_identifier=getattr(args, 'renew_identifier', None),
-                                     display_name=getattr(args,'display_name',None))
+                                     display_name=getattr(args,'display_name',None),
+                                     version_override=version,build_override=build)
         async def provide_profile(work):
             choose_usb(await asyncio.wait_for(list_devices(), 5), serial)
             return await get_quick_profile(work, target_bundle, args.team, serial, preferred=preferred, newer_than=signing.renew_after,
                                            cached_only=getattr(args,'cached_only',False))
         candidate = await sign_ipa(signing, serial, profile_provider=provide_profile, required_team=args.team, report=False, preferred_identity=preferred)
-        if not candidate or candidate['bundleID'] != target_bundle or not candidate['profile'] or not candidate['resources']:
+        if not candidate or candidate['bundleID'] != target_bundle or not candidate['profile'] or not candidate['resources'] or (version is not None and candidate.get('version')!=version) or (build is not None and candidate.get('buildVersion')!=build):
             raise DeviceError('Local signing did not produce the expected IPA. No install was requested.')
         choose_usb(await asyncio.wait_for(list_devices(), 5), serial)
         # Xcode can restart device services while provisioning. Open a new
@@ -894,14 +931,32 @@ async def quick_install(args, serial, list_devices, connect, progress):
         async with await asyncio.wait_for(connect(serial=serial, connection_type='USB', pair_timeout=20), 30) as lockdown:
             if lockdown.udid != serial:
                 raise DeviceError('Device identity changed. Refresh App Manager.')
-            if getattr(args,'clone',None) is not None and getattr(args,'renew_after',None) is None:
+            if (getattr(args,'clone',None) is not None or getattr(args,'new_bundle',None) is not None) and getattr(args,'renew_after',None) is None:
                 from pymobiledevice3.services.installation_proxy import InstallationProxyService
                 async with InstallationProxyService(lockdown=lockdown) as proxy:
-                    if target_bundle in await proxy.get_apps(application_type='User'):
+                    installed=await proxy.get_apps(application_type='User')
+                if target_bundle in installed:
+                    if getattr(args,'clone',None) is not None:
                         raise DeviceError('Clone ID is already installed. Nothing was overwritten.')
+                    profiles=await read_device_profiles(lockdown)
+                    ensure_custom_replacement(target_bundle,installed[target_bundle],profiles,serial,args.team,candidate)
             emit('progress', text='Signed copy ready · installing over verified USB…')
             await verified_install(lockdown, signed, candidate, True, serial, list_devices, progress)
         return candidate
+
+
+def ensure_custom_replacement(bundle,metadata,profiles,serial,team,candidate):
+    if metadata.get('IsAppStoreVendable') is True:
+        raise DeviceError('Custom Bundle ID belongs to an App Store app. Nothing was overwritten.')
+    current=latest_matching_profile(matching_device_profiles(bundle,metadata,profiles),bundle,serial,metadata)
+    if current is None:
+        raise DeviceError('Existing custom Bundle ID has no unambiguous development profile. Nothing was overwritten.')
+    identifier,old_team,_,certificates=profile_family(current,bundle,serial)
+    # When the installed signer is ambiguous, only a singleton candidate set
+    # can prove a same-certificate replacement.
+    required=required_signer_certificates(current,metadata)
+    if old_team!=team or identifier!=candidate.get('signingIdentifier') or required!={candidate.get('signingIdentity')}:
+        raise DeviceError('Custom Bundle ID belongs to a different or ambiguous signing identity. Nothing was overwritten.')
 
 
 def validated_display_name(value):
@@ -986,6 +1041,8 @@ async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, r
             # unauthorized key or claim that its Keychain approval was remembered.
             emit('progress', text='The profile requires another signing key. macOS may ask for its access permission.')
         await apply_display_name(app,info,getattr(args,'display_name',None))
+        version=validated_version(getattr(args,'version_override',None));build=validated_version(getattr(args,'build_override',None))
+        apply_version_overrides(info,version,build)
         info['CFBundleIdentifier'] = new_bundle
         (app / 'Info.plist').write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
         (app / 'embedded.mobileprovision').write_bytes(profile_data)
@@ -1010,7 +1067,7 @@ async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, r
                     archive.write(path, path.relative_to(work).as_posix())
                     await asyncio.sleep(0)
             metadata = inspect_ipa(staged)
-            if metadata['bundleID'] != new_bundle or not metadata['profile'] or not metadata['resources']:
+            if metadata['bundleID'] != new_bundle or not metadata['profile'] or not metadata['resources'] or (version is not None and metadata.get('version')!=version) or (build is not None and metadata.get('buildVersion')!=build):
                 raise DeviceError('Signed archive validation failed. No IPA was saved.')
             os.link(staged, output)  # Atomic publication, no overwrite.
         finally:
@@ -1382,7 +1439,11 @@ def library_entry(serial, bundle):
         original, team = record['original'], record['team']
         if record.get('displayName') is not None and validated_display_name(record['displayName']) != record['displayName']:
             return None
-        if quick_bundle_id(original, team, record.get('clone')) != bundle:
+        if quick_target_bundle(original,team,record.get('clone'),record.get('customBundle')) != bundle:
+            return None
+        for key in ('versionOverride','buildOverride'):
+            if key in record:validated_version(record[key])
+        if record.get('versionOverride') is not None and record['version']!=record['versionOverride']:
             return None
         if not isinstance(record['identity'], str) or not re.fullmatch(r'[0-9A-F]{40}', record['identity']):
             return None
@@ -1424,7 +1485,9 @@ async def copy_library_source(source, destination):
 
 
 async def install_and_remember(args, serial, list_devices, connect, progress):
-    target = quick_bundle_id(args.bundle, args.team, getattr(args,'clone',None))
+    target = quick_requested_bundle(args)
+    version=validated_version(getattr(args,'version_override',None))
+    build=validated_version(getattr(args,'build_override',None))
     if not getattr(args, 'remember', False):
         signed = await quick_install(args, serial, list_devices, connect, progress)
         # A successful non-archived replacement must not leave an old record
@@ -1459,13 +1522,16 @@ async def install_and_remember(args, serial, list_devices, connect, progress):
         # selected certificate and application identifier (not the UI preference).
         record = dict(bundle=target, original=args.bundle, team=args.team,
                       identity=signed['signingIdentity'], identifier=signed['signingIdentifier'],
-                      sha256=digest, file=filename, version=metadata['version'],
+                      sha256=digest, file=filename, version=version or metadata['version'],
                       name=metadata['name'], allowReduced=bool(args.allow_reduced),
                       installedAt=datetime.now(timezone.utc).isoformat())
         if getattr(args,'clone',None) is not None:
             record['clone'] = args.clone
         display=validated_display_name(getattr(args,'display_name',None))
         if display is not None:record['displayName']=display
+        if getattr(args,'new_bundle',None) is not None:record['customBundle']=args.new_bundle
+        if version is not None:record['versionOverride']=version
+        if build is not None:record['buildOverride']=build
         try:
             if previous:
                 manifest.unlink(missing_ok=True)
@@ -1656,7 +1722,8 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
                                            preferred_identity=record['identity'],allow_reduced=record['allowReduced'],
                                            approve_provisioning=True,renew_after=row['profileExpiry'],
                                            renew_identifier=record['identifier'],clone=record.get('clone'),
-                                           display_name=record.get('displayName'),cached_only=attempted_profile)
+                                           display_name=record.get('displayName'),new_bundle=record.get('customBundle'),
+                                           version_override=record.get('versionOverride'),build_override=record.get('buildOverride'),cached_only=attempted_profile)
                 try:
                     await quick_install(renewal,serial,list_devices,connect,progress)
                 except (XcodeAccountRequired,ProfileFolderRepairRequired):
@@ -1698,7 +1765,8 @@ async def duplicate_app(args, serial, list_devices, connect, proxy_type, progres
         raise DeviceError('Clone ID collision. Nothing was installed.')
     new=argparse.Namespace(path=str(archive),bundle=record['original'],team=record['team'],
                            preferred_identity=record['identity'],allow_reduced=record['allowReduced'],
-                           approve_provisioning=True,remember=True,clone=clone,display_name=record.get('displayName'))
+                           approve_provisioning=True,remember=True,clone=clone,display_name=record.get('displayName'),
+                           version_override=record.get('versionOverride'),build_override=record.get('buildOverride'))
     await install_and_remember(new,serial,list_devices,connect,progress)
 
 
@@ -2138,7 +2206,7 @@ async def run_action(args):
                 emit('progress', text='USB verified · iOS installing…', percent=90 + float(percent) / 10)
         if getattr(args,'new_copy',False):args.clone=uuid.uuid4().hex
         await install_and_remember(args, serial, list_devices, create_using_usbmux, verified_progress)
-        emit('installed',installedBundle=quick_bundle_id(args.bundle,args.team,getattr(args,'clone',None)),librarySaved=bool(args.remember))
+        emit('installed',installedBundle=quick_requested_bundle(args),librarySaved=bool(args.remember))
         return
     async with await asyncio.wait_for(create_using_usbmux(serial=serial, connection_type='USB', pair_timeout=20), 30) as lockdown:
         # Check both transport enumeration and the paired endpoint, never a Wi-Fi device.
@@ -2282,6 +2350,8 @@ def main(argv=None):
     parser.add_argument('--remember', action='store_true')
     parser.add_argument('--new-copy',action='store_true')
     parser.add_argument('--display-name')
+    parser.add_argument('--version-override')
+    parser.add_argument('--build-override')
     parser.add_argument('--auto-renew', action='store_true')
     parser.add_argument('--repair-profile-folder',action='store_true')
     parser.add_argument('--app-version')
@@ -2324,11 +2394,14 @@ def main(argv=None):
             if args.display_name is not None:
                 if args.action not in ('quick-install','sign'):raise DeviceError('Display name applies only when signing an IPA.')
                 args.display_name=validated_display_name(args.display_name)
+            if args.version_override is not None or args.build_override is not None:
+                if args.action not in ('quick-install','sign'):raise DeviceError('Version overrides apply only when signing an IPA.')
+                validated_version(args.version_override);validated_version(args.build_override)
             if args.new_copy and args.action!='quick-install':raise DeviceError('Separate copy requires Quick Install.')
             if args.repair_profile_folder and (args.action not in ('renew','renew-all') or args.auto_renew or not args.approve_provisioning):
                 raise DeviceError('Moving misplaced IPA files requires an explicitly approved manual renewal.')
             if args.action == 'quick-install':
-                quick_bundle_id(args.bundle, args.team)
+                quick_requested_bundle(args)
                 if not args.device or not args.approve_provisioning:
                     raise DeviceError('Confirm the target iPhone and Apple provisioning first.')
             if args.action in ('backup','restore') and not args.app_version:
