@@ -200,3 +200,30 @@ struct ShortcutPolicy {
         return keys
     }
 }
+
+
+// PCM packets carry samples, not device presentation timestamps. Estimate
+// their placement on the same monotonic host clock as the video recording.
+// Smooth short network jitter, preserve substantial gaps and trim pre-roll.
+struct RecordingAudioPlacement:Equatable {
+    let startFrame:Int64, skipFrames:Int, frameCount:Int
+}
+struct RecordingAudioTimeline {
+    static let rate:Int64=48000
+    static let jitterFrames:Int64=5760 // 120 ms
+    static let limitFrames:Int64=rate*3600
+    private(set) var nextFrame:Int64=0
+    mutating func place(frames:Int,endingAt elapsed:Double)->RecordingAudioPlacement? {
+        guard frames>0,frames<=16384,elapsed.isFinite,elapsed>0,elapsed<=3601 else{return nil}
+        let observedEnd=Int64((elapsed*Double(Self.rate)).rounded())
+        let observedStart=observedEnd-Int64(frames)
+        let trimmed=Int(min(Int64(frames),max(0,-observedStart)))
+        guard trimmed<frames,observedEnd+Self.jitterFrames>=nextFrame else{return nil}
+        let start=max(0,observedStart)
+        let position=nextFrame==0 || start>nextFrame+Self.jitterFrames ? max(start,nextFrame):nextFrame
+        let count=Int(min(Int64(frames-trimmed),Self.limitFrames-position))
+        guard count>0 else{return nil}
+        nextFrame=position+Int64(count)
+        return RecordingAudioPlacement(startFrame:position,skipFrames:trimmed,frameCount:count)
+    }
+}

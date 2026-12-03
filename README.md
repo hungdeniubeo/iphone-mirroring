@@ -79,21 +79,21 @@ The device panel also reports the product model identifier, iOS version, Develop
 - Filter the installed list by known profile, near-expiration, expired, or saved IPA; choose Expiry order for ascending dates. **Device → IPA Expiry Notifications** requests macOS notification permission and checks the connected iPhone periodically while iPhoneMirror is open. It is not a background service when the app is closed.
 - **View → Mini Mode** hides chrome, **Live Performance Stats** shows measured receive rate, bitrate, queue and HID ACK (not end-to-end latency), and **Edit Last Screenshot in Preview** opens the original captured PNG in macOS Preview for editing. Use the View menu again to exit Mini Mode.
 
-## Screen recording (v1.8.0)
+## Screen recording with iPhone audio (v2.0.1)
 
-Choose **View → Start Screen Recording** (⌘⇧R). The original compressed HEVC stream is written to a local MP4 under `~/Movies/iPhoneMirror` on a separate bounded writer. The recording begins on a keyframe and ends at a manual stop, stream interruption, format/orientation change, disk backlog or one-hour limit. This is the coded video feed, not a capture of the Mac window; the source may contain padding. Audio and click overlays are not included. Show Last Recording in Finder opens the completed file. App Manager also attempts bounded iOS icon retrieval (up to 32 apps, generic fallback) and shows battery charging state where supported.
+Choose **View → Start Screen Recording** (⌘⇧R). The original compressed HEVC stream is written to a local MP4 under `~/Movies/iPhoneMirror` on a separate bounded writer. The recording begins on a keyframe and ends at a manual stop, stream interruption, format/orientation change, disk backlog or one-hour limit. This is the coded video feed, not a capture of the Mac window; the source may contain padding. Recording automatically subscribes to the iPhone's 48 kHz stereo audio feed, even when Mac playback is disabled. Audio is encoded to AAC on a separate bounded queue and combined with the original HEVC video in the same MP4 without re-encoding video. It does not capture the Mac microphone, Mac system sounds or click overlays. Synchronization uses host arrival times (the bridge does not provide a shared device timestamp); device-dependent delay and gaps are possible. If audio is unavailable or cannot be combined, the app reports that explicitly and preserves the video, with a separate audio file when available. Show Last Recording in Finder opens the completed file. App Manager also attempts bounded iOS icon retrieval (up to 32 apps, generic fallback) and shows battery charging state where supported.
 
 ## Device tools (v1.9.0)
 
 - In App Manager, **Advanced… → Camera Roll Files…** browses the exposed DCIM folder read-only. Select an app and choose **Shared Documents of Selected App…** to browse, download or upload files when iOS permits file sharing. Uploads get a unique name and are verified by readback; downloads require a new filename. No deletion, arbitrary sandbox access, overwrite or unsupported file type bypass.
 - **Advanced… → Live Device Logs…** displays up to 30 seconds or 600 matching lines in a local selectable window. Logs are not saved automatically or uploaded. Battery status refreshes each minute while the manager is visible and idle.
-- **View → Low Latency Mode** limits the render queue more aggressively (may skip more frames), with the balanced default unchanged. **Play iPhone Audio on Mac** subscribes to the pinned service's 48 kHz stereo PCM feed. Recording remains video-only.
+- **View → Low Latency Mode** limits the render queue more aggressively (may skip more frames), with the balanced default unchanged. **Play iPhone Audio on Mac** subscribes to the pinned service's 48 kHz stereo PCM feed. Recording captures the iPhone audio independently of this playback toggle.
 
 ## Touch gestures and shortcuts (v2.0.0)
 
 - **Device → Record Touch Gestures** captures manual taps and drags (not keyboard, clipboard, scroll wheel or passwords) in memory. Stop recording, return to the expected device screen, then choose **Play Recorded Touch Gestures…** and confirm a single replay. Same connection and geometry only, bounded to 120 seconds/1024 events; any manual input, focus loss or connection change cancels playback. A disconnect clears the recording. Use only on apps and workflows you are authorized to test.
 - **iPhoneMirror Unified → Keyboard Shortcuts…** configures Command-Option-letter/number shortcuts for Home, Lock, Rotate, Screenshot, Recording and Apps & Device. Blank fields preserve the original defaults; duplicates are rejected.
-- Wireless mirroring and simultaneous multiple-device control are not implemented; current USB routing deliberately requires one trusted iPhone. They need separate connection and physical-device safety validation. Video recording does not include sound or click overlays.
+- The app is intentionally USB-only and connects to one trusted iPhone. No wireless or simultaneous multi-device mode is planned.
 
 ## Updates
 

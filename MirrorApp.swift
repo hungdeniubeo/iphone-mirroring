@@ -591,18 +591,18 @@ private final class MirrorPhoneStage:NSView {
     }
     @objc private func toggleRecording(_ sender:Any?) {
         if recording {
-            guard !recordingStopping else{return};recordingStopping=true;setClipStatus("Finishing recording…");stream?.stopRecording();return
+            guard !recordingStopping else{return};recordingStopping=true;setClipStatus("Finishing video and audio…");stream?.stopRecording();return
         }
         guard connected,window.attachedSheet==nil,let stream=stream else{return}
         do {
             let folder=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies/iPhoneMirror",isDirectory:true)
             try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
             let url=folder.appendingPathComponent("iPhone-\(UUID().uuidString).mp4")
-            recording=true;recordingStopping=false;setClipStatus("● Recording · waiting for video keyframe")
+            recording=true;recordingStopping=false;setClipStatus("Recording video + iPhone audio · waiting for keyframe")
             stream.startRecording(url:url){[weak self] file,message in
                 guard let self=self else{return}
                 self.recording=false;self.recordingStopping=false
-                if let file=file {self.lastRecording=file;self.setClipStatus("Recording saved · \(file.lastPathComponent)")}
+                if let file=file {self.lastRecording=file;self.setClipStatus(message.replacingOccurrences(of:"\n",with:" · "))}
                 else {self.setClipStatus(message)}
                 if self.pendingRecordingQuit {self.pendingRecordingQuit=false;NSApp.reply(toApplicationShouldTerminate:true)}
                 else {
@@ -1056,6 +1056,7 @@ private final class MirrorPhoneStage:NSView {
         }
         let manager=DeviceManager()
         for (name,ok) in manager.smokeChecks(){test(name,ok)}
+        for (name,ok) in recordingAudioSmokeChecks(){test(name,ok)}
         print("AppKit smoke: \(passed) passed, \(failed) failed")
         return failed == 0
     }
@@ -1069,10 +1070,14 @@ private final class MirrorPhoneStage:NSView {
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
         guard recording else{return .terminateNow}
         pendingRecordingQuit=true;recordingStopping=true;stream?.stopRecording()
-        // Do not hold quit indefinitely if the media writer or device fails.
-        DispatchQueue.main.asyncAfter(deadline:.now()+10){[weak self] in
+        // Large MP4 remuxes may take longer than the old video-only
+        // finalization. Never force quit in the middle of replacing a clip.
+        DispatchQueue.main.asyncAfter(deadline:.now()+120){[weak self] in
             guard let self=self,self.pendingRecordingQuit else{return}
-            self.pendingRecordingQuit=false;NSApp.reply(toApplicationShouldTerminate:true)
+            self.pendingRecordingQuit=false;NSApp.reply(toApplicationShouldTerminate:false)
+            let alert=NSAlert();alert.messageText="Recording is still finalizing"
+            alert.informativeText="The original recording is being preserved. Quit was cancelled to avoid interrupting video/audio finalization."
+            alert.addButton(withTitle:"OK");alert.runModal()
         }
         return .terminateLater
     }

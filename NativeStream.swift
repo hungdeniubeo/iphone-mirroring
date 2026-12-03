@@ -4,6 +4,8 @@ import AVFoundation
 import CoreMedia
 import CoreFoundation
 import QuartzCore
+import AudioToolbox
+import Darwin
 
 struct APIError: LocalizedError {
     let message: String
@@ -55,12 +57,16 @@ final class NativeAudio:NSObject,URLSessionDataDelegate {
     private let format=AVAudioFormat(commonFormat:.pcmFormatFloat32,sampleRate:48000,channels:2,interleaved:false)!
     private var session:URLSession?,task:URLSessionDataTask?,parser=PCMRecordParser()
     private var running=false,queued=0,epoch=0
+    private let playback:Bool
+    private let onPacket:((Data,TimeInterval)->Void)?
     private let onStop:(String)->Void
-    init(api:NativeAPI,onStop:@escaping (String)->Void){self.api=api;self.onStop=onStop;super.init()}
+    init(api:NativeAPI,playback:Bool=true,onPacket:((Data,TimeInterval)->Void)?=nil,onStop:@escaping (String)->Void){
+        self.api=api;self.playback=playback;self.onPacket=onPacket;self.onStop=onStop;super.init()
+    }
     func start(){queue.async{[self] in
         guard !running else{return}
         do {
-            engine.attach(player);engine.connect(player,to:engine.mainMixerNode,format:format);try engine.start();player.play()
+            if playback {engine.attach(player);engine.connect(player,to:engine.mainMixerNode,format:format);try engine.start();player.play()}
             let config=URLSessionConfiguration.ephemeral;config.connectionProxyDictionary=[:];config.timeoutIntervalForRequest=90;config.timeoutIntervalForResource=7*24*3600
             let op=OperationQueue();op.maxConcurrentOperationCount=1;op.underlyingQueue=queue
             let session=URLSession(configuration:config,delegate:self,delegateQueue:op);self.session=session
@@ -70,17 +76,27 @@ final class NativeAudio:NSObject,URLSessionDataDelegate {
     func stop(){queue.async{[self] in shutdown(nil)}}
     private func shutdown(_ error:String?){
         running=false;epoch+=1;queued=0;task?.cancel();task=nil;session?.invalidateAndCancel();session=nil
-        player.stop();engine.stop();parser.reset()
+        if playback {player.stop();engine.stop()};parser.reset()
         if let error=error{DispatchQueue.main.async{[onStop] in onStop(error)}}
     }
     func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive response:URLResponse,completionHandler:@escaping(URLSession.ResponseDisposition)->Void){
-        guard running,dataTask===task,let http=response as? HTTPURLResponse,http.statusCode==200 else{completionHandler(.cancel);shutdown("iPhone audio service unavailable");return}
+        guard running,dataTask===task else{completionHandler(.cancel);return}
+        guard let http=response as? HTTPURLResponse,http.statusCode==200 else{completionHandler(.cancel);shutdown("iPhone audio service unavailable");return}
         completionHandler(.allow)
     }
     func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive data:Data){
         guard running,dataTask===task else{return}
-        do {for packet in try parser.append(data){play(packet)}}
-        catch{shutdown("Invalid audio data")}
+        do {
+            let packets=try parser.append(data)
+            // A URLSession callback can contain many PCM records. Estimate
+            // their end times backwards from the common receive time.
+            var end=ProcessInfo.processInfo.systemUptime-Double(packets.reduce(0){$0+$1.count})/192000
+            for packet in packets {
+                end+=Double(packet.count)/192000
+                onPacket?(packet,end)
+                if playback {play(packet)}
+            }
+        }catch{shutdown("Invalid audio data")}
     }
     func urlSession(_ session:URLSession,task completed:URLSessionTask,didCompleteWithError error:Error?){
         guard running,completed===task else{return};shutdown("iPhone audio stream ended")
@@ -110,6 +126,179 @@ final class NativeAudio:NSObject,URLSessionDataDelegate {
 // browser, CPU BGRA framebuffer, or software re-encode is involved.
 // Write the original HEVC access units on a dedicated bounded queue. A
 // discontinuity ends the clip instead of producing an undecodable GOP.
+// Encode iPhone PCM on its own bounded queue. Keeping the AAC writer
+// independent from the video writer prevents absent or slow audio from
+// stalling HEVC capture. Merge the two compressed tracks only after stop.
+private final class RecordingAudioFile {
+    struct Result {
+        let url:URL?,offset:Int64,warning:String?
+    }
+    private let queue=DispatchQueue(label:"mirror.recording.audio",qos:.utility)
+    private let slots=DispatchSemaphore(value:96),lossLock=NSLock()
+    private var overflow=0
+    private let url:URL
+    private var origin:TimeInterval?,timeline=RecordingAudioTimeline()
+    private var writer:AVAssetWriter?,input:AVAssetWriterInput?,format:CMAudioFormatDescription?
+    private var firstFrame:Int64?,lastWritten:Int64=0
+    private var accepted=0,dropped=0,finished=false
+    private var warning:String?,fatal=false
+    init(url:URL){self.url=url}
+    func begin(at time:TimeInterval){queue.async{[self] in if !finished{origin=time}}}
+    func note(_ message:String){queue.async{[self] in if !finished{warning=message}}}
+    func offer(_ data:Data,endingAt time:TimeInterval){
+        guard slots.wait(timeout:.now()) == .success else {
+            lossLock.lock();overflow+=1;lossLock.unlock();return
+        }
+        queue.async{[self] in
+            defer{slots.signal()}
+            guard !finished,!fatal,let origin=origin,time>origin,data.count%4==0,
+                  let placement=timeline.place(frames:data.count/4,endingAt:time-origin) else{return}
+            do {
+                if writer==nil {
+                    guard let pcm=AVAudioFormat(commonFormat:.pcmFormatInt16,sampleRate:48000,channels:2,interleaved:true) else {
+                        throw APIError(message:"Cannot configure iPhone PCM")
+                    }
+                    let desc=pcm.formatDescription
+                    let settings:[String:Any]=[AVFormatIDKey:kAudioFormatMPEG4AAC,AVSampleRateKey:48000,AVNumberOfChannelsKey:2,AVEncoderBitRateKey:128000]
+                    let w=try AVAssetWriter(outputURL:url,fileType:.m4a);writer=w
+                    guard w.canApply(outputSettings:settings,forMediaType:.audio) else{throw APIError(message:"AAC recording is not supported")}
+                    let i=AVAssetWriterInput(mediaType:.audio,outputSettings:settings,sourceFormatHint:desc)
+                    i.expectsMediaDataInRealTime=true
+                    guard w.canAdd(i) else{throw APIError(message:"Cannot add AAC recording track")}
+                    w.add(i);input=i;format=desc
+                    guard w.startWriting() else{throw w.error ?? APIError(message:"Cannot start AAC writer")}
+                    w.startSession(atSourceTime:.zero)
+                }
+                guard let w=writer,let i=input,let format=format,w.status == .writing else{
+                    throw APIError(message:"AAC writer stopped")
+                }
+                guard i.isReadyForMoreMediaData else{dropped+=1;return}
+                let base=firstFrame ?? placement.startFrame
+                let position=placement.startFrame-base
+                let lower=placement.skipFrames*4,upper=lower+placement.frameCount*4
+                let bytes=data.subdata(in:lower..<upper)
+                let sample=try Self.sample(bytes,format:format,position:position)
+                guard i.append(sample) else{throw w.error ?? APIError(message:"Cannot append iPhone audio")}
+                firstFrame=base;lastWritten=position+Int64(placement.frameCount);accepted+=placement.frameCount
+            }catch{
+                warning="Audio encoder: "+error.localizedDescription;fatal=true
+                if writer?.status == .writing {writer?.cancelWriting()}
+                writer=nil;input=nil;format=nil
+                try? FileManager.default.removeItem(at:url)
+            }
+        }
+    }
+    func finish(_ completion:@escaping (Result)->Void){
+        queue.async{[self] in
+            guard !finished else{return};finished=true
+            lossLock.lock();let lost=overflow+dropped;lossLock.unlock()
+            let notes=[warning,lost>0 ? "\(lost) audio packets dropped":nil].compactMap{$0}.joined(separator:" · ")
+            guard !fatal,accepted>0,let first=firstFrame,let w=writer,let i=input,w.status == .writing else{
+                if writer?.status == .writing {writer?.cancelWriting()}
+                try? FileManager.default.removeItem(at:url)
+                completion(Result(url:nil,offset:0,warning:notes.isEmpty ? "No iPhone audio was received (silent or unsupported source).":notes));return
+            }
+            i.markAsFinished();w.endSession(atSourceTime:CMTime(value:lastWritten,timescale:48000))
+            w.finishWriting { [self] in
+                if w.status == .completed {
+                    completion(Result(url:url,offset:first,warning:notes.isEmpty ? nil:notes))
+                }else{
+                    try? FileManager.default.removeItem(at:url)
+                    completion(Result(url:nil,offset:0,warning:w.error?.localizedDescription ?? "AAC recording failed"))
+                }
+            }
+        }
+    }
+    static func sample(_ data:Data,format:CMAudioFormatDescription,position:Int64)throws->CMSampleBuffer {
+        guard !data.isEmpty,data.count%4==0,position>=0 else{throw WireError.invalidLength}
+        let size=data.count
+        var block:CMBlockBuffer?
+        var status=CMBlockBufferCreateWithMemoryBlock(allocator:kCFAllocatorDefault,memoryBlock:nil,blockLength:size,blockAllocator:kCFAllocatorDefault,customBlockSource:nil,offsetToData:0,dataLength:size,flags:kCMBlockBufferAssureMemoryNowFlag,blockBufferOut:&block)
+        guard status==0,let block=block else{throw APIError(message:"Audio block \(status)")}
+        status=data.withUnsafeBytes{raw in CMBlockBufferReplaceDataBytes(with:raw.baseAddress!,blockBuffer:block,offsetToDestination:0,dataLength:size)}
+        guard status==0 else{throw APIError(message:"Audio buffer \(status)")}
+        var timing=CMSampleTimingInfo(duration:CMTime(value:1,timescale:48000),presentationTimeStamp:CMTime(value:position,timescale:48000),decodeTimeStamp:.invalid)
+        var sampleSize=4,sample:CMSampleBuffer?
+        status=CMSampleBufferCreateReady(allocator:kCFAllocatorDefault,dataBuffer:block,formatDescription:format,sampleCount:size/4,sampleTimingEntryCount:1,sampleTimingArray:&timing,sampleSizeEntryCount:1,sampleSizeArray:&sampleSize,sampleBufferOut:&sample)
+        guard status==0,let sample=sample else{throw APIError(message:"PCM sample \(status)")}
+        return sample
+    }
+}
+
+// Preserve the original video until a playable combined MP4 has finished.
+// A failed audio encode/export leaves the video and, when possible, a
+// separate AAC file rather than destroying a successfully recorded clip.
+private enum RecordingMux {
+    static func combine(video:URL,audio:RecordingAudioFile.Result,completion:@escaping (String)->Void){
+        guard let audioURL=audio.url else{
+            completion("Video only · "+(audio.warning ?? "No iPhone audio was available."));return
+        }
+        let merged=video.deletingLastPathComponent().appendingPathComponent("."+UUID().uuidString+"-mux.mp4")
+        let fallback=video.deletingPathExtension().appendingPathExtension("audio.m4a")
+        func failed(_ why:String){
+            try? FileManager.default.removeItem(at:merged)
+            var message="Video saved without audio · "+why
+            do {
+                try FileManager.default.moveItem(at:audioURL,to:fallback)
+                message+="\nSeparate audio: "+fallback.path
+            }catch{
+                message+="\nSeparate audio retained at: "+audioURL.path
+            }
+            if let warning=audio.warning {message+=" · "+warning}
+            completion(message)
+        }
+        do {
+            let videoAsset=AVURLAsset(url:video),audioAsset=AVURLAsset(url:audioURL)
+            guard let v=videoAsset.tracks(withMediaType:.video).first,let a=audioAsset.tracks(withMediaType:.audio).first else{
+                throw APIError(message:"Missing media track")
+            }
+            let duration=v.timeRange.duration
+            let offset=CMTime(value:audio.offset,timescale:48000)
+            let remaining=CMTimeSubtract(duration,offset)
+            let length=CMTimeMinimum(remaining,a.timeRange.duration)
+            guard CMTimeCompare(length,.zero)>0 else{throw APIError(message:"Audio arrived after the last recorded video frame")}
+            let composition=AVMutableComposition()
+            guard let cv=composition.addMutableTrack(withMediaType:.video,preferredTrackID:kCMPersistentTrackID_Invalid),
+                  let ca=composition.addMutableTrack(withMediaType:.audio,preferredTrackID:kCMPersistentTrackID_Invalid) else{
+                throw APIError(message:"Cannot create media composition")
+            }
+            try cv.insertTimeRange(v.timeRange,of:v,at:.zero);cv.preferredTransform=v.preferredTransform
+            try ca.insertTimeRange(CMTimeRange(start:a.timeRange.start,duration:length),of:a,at:offset)
+            guard let export=AVAssetExportSession(asset:composition,presetName:AVAssetExportPresetPassthrough),export.supportedFileTypes.contains(.mp4) else {
+                throw APIError(message:"HEVC/AAC MP4 passthrough is unavailable")
+            }
+            export.outputURL=merged;export.outputFileType = .mp4
+            export.exportAsynchronously {
+                guard export.status == .completed else{failed(export.error?.localizedDescription ?? "Could not combine video and audio");return}
+                let asset=AVURLAsset(url:merged)
+                guard !asset.tracks(withMediaType:.video).isEmpty,!asset.tracks(withMediaType:.audio).isEmpty else{
+                    failed("Combined file has missing tracks");return
+                }
+                // POSIX rename on the same directory atomically replaces the
+                // video-only file after validation, preserving it on failure.
+                let code=merged.path.withCString{source in video.path.withCString{target in Darwin.rename(source,target)}}
+                guard code==0 else{failed("Could not replace the video with the combined file");return}
+                try? FileManager.default.removeItem(at:audioURL)
+                completion("Saved with iPhone audio (AAC stereo)"+(audio.warning.map{" · "+$0} ?? ""))
+            }
+        }catch{failed(error.localizedDescription)}
+    }
+}
+
+#if MIRROR_UI_TESTS
+func recordingAudioSmokeChecks()->[(String,Bool)] {
+    guard let pcm=AVAudioFormat(commonFormat:.pcmFormatInt16,sampleRate:48000,channels:2,interleaved:true),
+          let sample=try? RecordingAudioFile.sample(Data(repeating:0,count:1920),format:pcm.formatDescription,position:4800) else{
+        return [("recording-pcm-sample",false)]
+    }
+    return [
+        ("recording-pcm-sample-count",CMSampleBufferGetNumSamples(sample)==480),
+        ("recording-pcm-duration",abs(CMTimeGetSeconds(CMSampleBufferGetDuration(sample))-0.01)<0.000001),
+        ("recording-pcm-pts",abs(CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))-0.1)<0.000001)
+    ]
+}
+#endif
+
 private final class HEVCRecorder {
     private let queue=DispatchQueue(label:"mirror.recording",qos:.utility)
     private let capacity=DispatchSemaphore(value:12)
@@ -118,7 +307,11 @@ private final class HEVCRecorder {
     private var writer:AVAssetWriter?, input:AVAssetWriterInput?
     private var start:TimeInterval?, lastTicks:Int64 = -1
     private var finished=false, frames=0
-    init(url:URL,completion:@escaping (URL?,String)->Void){self.url=url;self.completion=completion}
+    let audio:RecordingAudioFile
+    init(url:URL,completion:@escaping (URL?,String)->Void){
+        self.url=url;self.completion=completion
+        audio=RecordingAudioFile(url:url.deletingLastPathComponent().appendingPathComponent("."+UUID().uuidString+"-audio.m4a"))
+    }
     func offer(_ data:Data,format:CMVideoFormatDescription,key:Bool,rotation:Int,time:TimeInterval)->Bool {
         guard capacity.wait(timeout:.now()) == .success else{return false}
         queue.async { [self] in
@@ -135,7 +328,7 @@ private final class HEVCRecorder {
                     guard w.canAdd(i) else{throw APIError(message:"This HEVC format cannot be written to MP4")}
                     w.add(i);input=i
                     guard w.startWriting() else{throw w.error ?? APIError(message:"Could not start video recording")}
-                    w.startSession(atSourceTime:.zero);start=time
+                    w.startSession(atSourceTime:.zero);start=time;audio.begin(at:time)
                 }
                 guard let w=writer,let i=input,let start=start,w.status == .writing else{throw APIError(message:"Recording writer stopped")}
                 guard i.isReadyForMoreMediaData else{finishLocked("Recording stopped: disk writer could not keep up");return}
@@ -148,19 +341,35 @@ private final class HEVCRecorder {
         }
         return true
     }
-    func finish(_ reason:String){queue.async {[self] in finishLocked(reason)}}
-    private func finishLocked(_ reason:String){
+    func finish(_ reason:String){
+        let end=ProcessInfo.processInfo.systemUptime
+        queue.async {[self] in finishLocked(reason,endedAt:end)}
+    }
+    private func finishLocked(_ reason:String,endedAt:TimeInterval=ProcessInfo.processInfo.systemUptime){
         guard !finished else{return};finished=true
-        guard let w=writer,let i=input,frames>0,w.status == .writing else{
+        guard let w=writer,let i=input,let start=start,frames>0,w.status == .writing else{
             if let w=writer,w.status == .writing {w.cancelWriting()}
             if writer != nil {try? FileManager.default.removeItem(at:url)}
-            completion(nil,reason+" · No completed recording");return
+            audio.finish{[self] result in
+                if let file=result.url {try? FileManager.default.removeItem(at:file)}
+                completion(nil,reason+" · No completed recording")
+            };return
         }
         i.markAsFinished()
-        w.endSession(atSourceTime:CMTime(value:lastTicks+2000,timescale:60000))
-        w.finishWriting { [self] in
-            if w.status == .completed {completion(url,reason)}
-            else {try? FileManager.default.removeItem(at:url);completion(nil,w.error?.localizedDescription ?? "Recording could not be finalized")}
+        let elapsed=Int64(min(3600,max(0,endedAt-start))*60000)
+        // Keep the last visible frame through a static-screen interval.
+        w.endSession(atSourceTime:CMTime(value:max(lastTicks+2000,elapsed),timescale:60000))
+        let group=DispatchGroup()
+        var audioResult=RecordingAudioFile.Result(url:nil,offset:0,warning:"Audio did not finalize")
+        group.enter();audio.finish{[self] result in queue.async{audioResult=result;group.leave()}}
+        group.enter();w.finishWriting{group.leave()}
+        group.notify(queue:queue){[self] in
+            guard w.status == .completed else{
+                try? FileManager.default.removeItem(at:url)
+                if let file=audioResult.url {try? FileManager.default.removeItem(at:file)}
+                completion(nil,w.error?.localizedDescription ?? "Recording could not be finalized");return
+            }
+            RecordingMux.combine(video:url,audio:audioResult){[self] detail in completion(url,reason+"\n"+detail)}
         }
     }
     private static func sample(_ data:Data,format:CMVideoFormatDescription,key:Bool,pts:CMTime)throws->CMSampleBuffer {
@@ -202,6 +411,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
     private var rx=0, sent=0, bytes=0, skipped=0, lastStats=ProcessInfo.processInfo.systemUptime
     private var statsTimer:DispatchSourceTimer?
     private var recorder:HEVCRecorder?, recordingID:UUID?
+    private var recordingAudio:NativeAudio?
     private var lowLatency=false
     var onGeometry:((VideoGeometry)->Void)?
     var onStatus:((String,Bool)->Void)?
@@ -229,22 +439,31 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
     func setLowLatency(_ enabled:Bool){queue.async{[weak self] in self?.lowLatency=enabled}}
     func startRecording(url:URL,completion:@escaping (URL?,String)->Void){
         queue.async { [self] in
-            guard running,hasSample,format != nil,recorder==nil else {
-                DispatchQueue.main.async {completion(nil,"Connect a live iPhone before recording")};return
+            guard running,hasSample,format != nil,recordingID==nil else {
+                DispatchQueue.main.async {completion(nil,"Connect a live iPhone and finish any previous recording first")};return
             }
             let id=UUID();recordingID=id
-            recorder=HEVCRecorder(url:url){[weak self] file,message in
+            let capture=HEVCRecorder(url:url){[weak self] file,message in
                 guard let self=self else{DispatchQueue.main.async{completion(file,message)};return}
                 self.queue.async {
-                    if self.recordingID==id {self.recorder=nil;self.recordingID=nil}
+                    if self.recordingID==id {
+                        self.recordingAudio?.stop();self.recordingAudio=nil;self.recorder=nil;self.recordingID=nil
+                    }
                     DispatchQueue.main.async {completion(file,message)}
                 }
             }
+            recorder=capture
+            let audioFile=capture.audio
+            let receiver=NativeAudio(api:api,playback:false,onPacket:{[weak audioFile] data,end in
+                audioFile?.offer(data,endingAt:end)
+            }){[weak audioFile] message in audioFile?.note(message)}
+            recordingAudio=receiver;receiver.start()
             api.send("/pli",method:"POST",timeout:3){_ in}
         }
     }
     func stopRecording(){queue.async{[weak self] in self?.finishRecording("Recording saved")}}
     private func finishRecording(_ reason:String){
+        recordingAudio?.stop();recordingAudio=nil
         recorder?.finish(reason);recorder=nil
     }
     func stop() { queue.sync { [self] in

@@ -1,3 +1,8 @@
+# 2.0.1
+
+- Record iPhone audio by default with screen recording, even if Mac audio playback is off. Encode stereo 48 kHz AAC on an independent bounded writer, then combine with original HEVC without re-encoding video. Preserve the video and provide an explicit warning/separate audio file when audio fails; do not capture Mac microphone or system audio.
+- Estimate audio placement using the same monotonic host clock as video, trim pre-roll and preserve larger gaps; add portable timing tests and native PCM smoke checks. Keep USB single-device scope; no Wi-Fi, simultaneous-device control or click-overlay work.
+
 # 2.0.0
 
 - Add local manual touch gesture capture and confirmed one-shot replay on the same connected device/orientation. Keep recordings in memory only, cap duration/event count, and stop on user input, focus loss or disconnect. Add native custom Command-Option keyboard shortcuts with duplicate validation and reset.

@@ -309,5 +309,31 @@ test("shortcuts/validation") {
     try expect(ShortcutPolicy.normalized(["!"])==nil,"unsupported character")
     try expect(ShortcutPolicy.normalized(["ab"])==nil,"multi-character")
 }
+test("recording-audio/first-packet-and-preroll") {
+    var timeline=RecordingAudioTimeline()
+    let p=timeline.place(frames:480,endingAt:0.005)
+    try expect(p==RecordingAudioPlacement(startFrame:0,skipFrames:240,frameCount:240),"trim samples before video start")
+    try expect(timeline.nextFrame==240,"trimmed timeline")
+}
+test("recording-audio/late-start-and-jitter") {
+    var timeline=RecordingAudioTimeline()
+    let first=timeline.place(frames:480,endingAt:1.01)
+    try expect(first?.startFrame==48000,"first audio offset")
+    let second=timeline.place(frames:480,endingAt:1.04)
+    try expect(second?.startFrame==48480,"jitter does not create gaps")
+    let third=timeline.place(frames:480,endingAt:2.01)
+    try expect(third?.startFrame==96000,"preserve silence or interruption")
+    try expect(timeline.place(frames:480,endingAt:1.0)==nil,"reject stale packets")
+}
+test("recording-audio/bounds") {
+    var timeline=RecordingAudioTimeline()
+    try expect(timeline.place(frames:0,endingAt:1)==nil,"empty packet")
+    try expect(timeline.place(frames:16385,endingAt:1)==nil,"oversized packet")
+    try expect(timeline.place(frames:480,endingAt:.infinity)==nil,"nonfinite arrival")
+    try expect(timeline.place(frames:480,endingAt:0)==nil,"before recording")
+    let end=timeline.place(frames:480,endingAt:3600.005)
+    try expect(end?.frameCount==240 && timeline.nextFrame==RecordingAudioTimeline.limitFrames,"one-hour cap")
+    try expect(timeline.place(frames:480,endingAt:3601)==nil,"no audio beyond cap")
+}
 print("Swift protocol: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }

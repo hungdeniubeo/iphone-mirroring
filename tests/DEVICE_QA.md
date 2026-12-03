@@ -131,3 +131,8 @@ A release is not considered hardware-validated until these results are recorded.
 ## v2.0.0 touch gestures and shortcuts
 
 - Record two taps and a drag, stop and replay once on the same screen. Confirm coordinates and release order; abort via mouse, keyboard, focus loss, rotation, disconnect and reconnect. Do not replay on a different device or record keyboard/clipboard data. Verify no gesture stuck after cancellation, and that the original controls still respond. Configure unique shortcuts, reject duplicates/invalid keys, restart and reset defaults. Validate large file transfer, readback errors and icon fallback again.
+
+## v2.0.1 screen recording with iPhone audio
+
+- With Mac playback off, start recording (⌘⇧R), play an iPhone video with a visible/audible synchronization event, pause for silence, resume and stop. Verify the MP4 contains HEVC video and AAC 48 kHz stereo audio, check start/end, orientation, duration and lip synchronization in QuickTime; record measured offset. Repeat with Mac playback on/toggled mid-recording, with a silent iPhone, and with audio service unavailable. Confirm no Mac microphone/system sound is captured. The silent/error case must report the missing audio instead of falsely reporting combined audio.
+- Exercise rotation/disconnect, long static screen, audio gaps, long recording and quit while combining. Verify the video-only original is retained if AAC or remux fails, and separate audio is preserved when it is recoverable. Verify mirroring/input remain responsive; no additional audio subscribers after stop. Native smoke checks validate the PCM sample duration and PTS; physical-device A/V sync remains a separate acceptance check.
