@@ -12,11 +12,12 @@ struct ManagerApp: Decodable {
     let bundleID:String, name:String, version:String
     var profileExpiry:Double?
     func expiryLabel(now:Date = Date())->String {
-        guard let seconds=profileExpiry,seconds.isFinite else{return "Unknown"}
+        guard let seconds=profileExpiry,seconds.isFinite,abs(seconds)<253402300800 else{return "Unknown"}
         let remaining=seconds-now.timeIntervalSince1970
         if remaining<=0{return "Expired"}
         if remaining<86400{return "<1 day"}
-        return "\(Int(ceil(remaining/86400))) days"
+        let days=Int(remaining/86400)
+        return days==1 ? "1 day":"\(days) days"
     }
     static func filtered(_ apps:[ManagerApp], query:String)->[ManagerApp] {
         let terms=query.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -176,7 +177,7 @@ private struct ManagerEvent: Decodable {
         table.headerView=NSTableHeaderView();table.style = .inset;table.rowHeight=38;table.intercellSpacing=NSSize(width:6,height:2)
         table.backgroundColor = .clear;table.usesAlternatingRowBackgroundColors=false;table.allowsMultipleSelection=false
         table.allowsEmptySelection=true;table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
-        for (id,title,width) in [("app","Application",216.0),("version","Version",65.0),("expiry","Profile expiry",91.0)] {
+        for (id,title,width) in [("app","Application",200.0),("version","Version",64.0),("expiry","Profile expiry",108.0)] {
             let c=NSTableColumn(identifier:NSUserInterfaceItemIdentifier(id));c.title=title;c.width=CGFloat(width);c.minWidth=CGFloat(width)/2;table.addTableColumn(c)
         }
         scroll.documentView=table
@@ -231,15 +232,23 @@ private struct ManagerEvent: Decodable {
         let cell=NSTableCellView(frame:NSRect(x:0,y:0,width:width,height:table.rowHeight))
         if column.identifier.rawValue=="expiry" {
             let expiry=NSTextField(labelWithString:app.expiryLabel())
-            label(expiry,NSRect(x:3,y:10,width:max(0,width-8),height:18),11,secondary:true)
+            label(expiry,NSRect(x:3,y:19,width:max(0,width-8),height:17),12,weight:.medium,secondary:true)
             expiry.autoresizingMask = [.width]
-            if let seconds=app.profileExpiry,seconds.isFinite {
+            let detail=NSTextField(labelWithString:"")
+            label(detail,NSRect(x:3,y:3,width:max(0,width-8),height:14),10,secondary:true)
+            detail.autoresizingMask = [.width]
+            if let seconds=app.profileExpiry,expiry.stringValue != "Unknown" {
                 let date=Date(timeIntervalSince1970:seconds)
                 let remaining=date.timeIntervalSinceNow
                 expiry.textColor = remaining<=0 ? .systemRed:(remaining<=3*86400 ? .systemOrange:.systemGreen)
+                detail.stringValue=DateFormatter.localizedString(from:date,dateStyle:.short,timeStyle:.none)
                 expiry.toolTip="Matching device profile: "+DateFormatter.localizedString(from:date,dateStyle:.medium,timeStyle:.short)+" · Not a signature or revocation check."
-            }else{expiry.toolTip="No unambiguous matching device profile available."}
-            cell.addSubview(expiry);cell.textField=expiry;return cell
+            }else{
+                expiry.frame.origin.y=10
+                expiry.toolTip="No unambiguous matching device profile available. Store apps, inaccessible profiles and ambiguous matches are not assigned an expiry."
+            }
+            detail.toolTip=expiry.toolTip;cell.toolTip=expiry.toolTip
+            cell.addSubview(expiry);cell.addSubview(detail);cell.textField=expiry;return cell
         }
         if column.identifier.rawValue=="version" {
             let version=NSTextField(labelWithString:app.version)
@@ -589,7 +598,7 @@ private struct ManagerEvent: Decodable {
          ("manager-offline-done",doneButton.isEnabled),
          ("manager-no-error-at-launch",errorButton.isHidden && !errorButton.isEnabled),
          ("manager-empty-list",table.numberOfRows==0 && !emptyList.isHidden),
-         ("manager-two-column-list",table.tableColumns.count==2 && table.headerView==nil),
+         ("manager-three-column-list",table.tableColumns.map{$0.identifier.rawValue}==["app","version","expiry"] && table.headerView != nil),
          ("manager-search-present",search.window === panel),
          ("manager-drag-ipa",drop.registeredDraggedTypes.contains(.fileURL)),
          ("manager-device-window",panel.contentView != nil),
@@ -606,8 +615,14 @@ private struct ManagerEvent: Decodable {
             checks.append(("manager-\(appearance.rawValue)-quick-buttons-disjoint",buttons.enumerated().allSatisfy{index,button in buttons.dropFirst(index+1).allSatisfy{!button.frame.intersects($0.frame)}}))
         }
         device=ManagerDevice(id:"fixture",name:"Test iPhone",model:"iPhone13,4",ios:"27.2.1",developerMode:true,battery:100,total:256000000000,free:198000000000)
-        apps=[ManagerApp(bundleID:"test.a",name:"Authenticator",version:"1"),ManagerApp(bundleID:"test.b",name:"Authenticator",version:"2"),ManagerApp(bundleID:"test.c",name:"Bách Hóa",version:"3")]
+        apps=[ManagerApp(bundleID:"test.a",name:"Authenticator",version:"1",profileExpiry:Date().addingTimeInterval(5*86400+3600).timeIntervalSince1970),ManagerApp(bundleID:"test.b",name:"Authenticator",version:"2",profileExpiry:Date().addingTimeInterval(-3600).timeIntervalSince1970),ManagerApp(bundleID:"test.c",name:"Bách Hóa",version:"3")]
         updateFilteredApps(preserveSelection:false)
+        let expiryColumn=table.tableColumns[2]
+        let expiryCell=tableView(table,viewFor:expiryColumn,row:0) as? NSTableCellView
+        let expiredCell=tableView(table,viewFor:expiryColumn,row:1) as? NSTableCellView
+        let unknownCell=tableView(table,viewFor:expiryColumn,row:2) as? NSTableCellView
+        checks.append(("manager-expiry-cells",expiryCell?.textField?.stringValue=="5 days" && expiredCell?.textField?.stringValue=="Expired" && unknownCell?.textField?.stringValue=="Unknown"))
+        checks.append(("manager-expiry-details",expiryCell?.toolTip?.contains("Matching device profile:")==true && unknownCell?.toolTip?.contains("No unambiguous")==true))
         table.selectRowIndexes(IndexSet(integer:1),byExtendingSelection:false)
         search.stringValue="test.b";updateFilteredApps()
         checks.append(("manager-filter-keeps-selected-bundle",visibleApps.count==1 && table.selectedRow==0 && selectedApp?.bundleID=="test.b" && removeButton.isEnabled))

@@ -248,5 +248,22 @@ test("window-layout/narrower-portrait-preserves-preview") {
         try expect(abs(old.width-new.width)<0.000001 && abs(old.height-new.height)<0.000001,"portrait preview shrank")
     }
 }
+test("manager-expiry/countdown") {
+    let now=Date(timeIntervalSince1970:2000000000)
+    for (remaining,expected) in [(-1.0,"Expired"),(0.0,"Expired"),(60.0,"<1 day"),(86400.0,"1 day"),(172801.0,"2 days"),(518399.0,"5 days")] {
+        let app=ManagerApp(bundleID:"test.app",name:"Test",version:"1",profileExpiry:now.timeIntervalSince1970+remaining)
+        try expect(app.expiryLabel(now:now)==expected,"incorrect expiry countdown")
+    }
+    let unknown=ManagerApp(bundleID:"test.app",name:"Test",version:"1")
+    try expect(unknown.expiryLabel(now:now)=="Unknown","missing profile must stay unknown")
+}
+test("manager-expiry/backward-compatible-json") {
+    let data=Data(#"{"bundleID":"test.app","name":"Test","version":"1"}"#.utf8)
+    let app=try JSONDecoder().decode(ManagerApp.self,from:data)
+    try expect(app.profileExpiry==nil,"missing expiry should decode")
+    let known=Data(#"{"bundleID":"test.app","name":"Test","version":"1","profileExpiry":2000000000}"#.utf8)
+    let decoded=try JSONDecoder().decode(ManagerApp.self,from:known)
+    try expect(decoded.profileExpiry==2000000000,"expiry should decode")
+}
 print("Swift protocol: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }

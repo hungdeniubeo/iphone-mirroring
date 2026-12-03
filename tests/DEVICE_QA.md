@@ -108,3 +108,9 @@ A release is not considered hardware-validated until these results are recorded.
 - Use an authorized test Apple Development certificate on a clean Mac. Click Setup, choose the team, then Test Signing. Confirm the macOS dialog identifies codesign and the selected private key; choose Always Allow. Check that no IPA is installed and the test passes.
 - Drop a compatible test IPA with a framework. Confirm the same identity is used where profile-compatible; check whether macOS asks again. Drop a second test IPA. Confirm no password is requested by iPhoneMirror. Do not treat a successful access test as proof of permanent ACL approval.
 - Deny signing access or lock Keychain, then rerun Setup. Confirm failure stops Quick Install before any IPA installation, and no password is stored. Repeat after a certificate change; the new key must be tested again. Check Xcode account/device prompts and a profile that authorizes a different valid identity separately.
+
+## Provisioning profile expiry (v1.6.8)
+
+- Connect a trusted unlocked iPhone containing a development-signed test app. Compare the date in Profile expiry with Xcode's device provisioning profile list. Check both the visible date and exact local date/time in the tooltip; verify the remaining full days.
+- Repeat with a Quick Install app, an app with one day left, an expired profile if still exposed, an App Store app and conflicting profiles. Confirm Unknown for an unavailable or ambiguous match, and verify Refresh after switching devices and after re-signing. The feature must never install, remove or renew a profile just by reading it.
+- Confirm the list is usable if the device refuses profile enumeration and that other App Manager actions and mirroring are unchanged. Verify the date/label fit in light and dark appearance.

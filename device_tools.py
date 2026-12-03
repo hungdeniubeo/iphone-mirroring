@@ -701,31 +701,70 @@ def normalize_apps(raw):
 
 
 def annotate_profile_expiry(rows, raw, profiles):
-    """Only report an exact, unambiguous device profile candidate, not signature validity."""
+    """Report unambiguous matching device profiles, never infer signature validity."""
     for row in rows:
-        metadata = raw.get(row['bundleID'], {})
-        app_id = metadata.get('ApplicationIdentifier') or metadata.get('application-identifier')
-        if not isinstance(app_id, str):
+        row.pop('profileExpiry', None)
+        bundle = row['bundleID']
+        metadata = raw.get(bundle, {})
+        if not isinstance(metadata, dict):
             continue
-        if app_id.partition('.')[2] != row['bundleID']:
+        # Store apps can share a bundle ID with an old development profile.
+        if metadata.get('IsAppStoreVendable') is True or metadata.get('iTunesMetadata'):
+            continue
+        entitlements = metadata.get('Entitlements')
+        entitlements = entitlements if isinstance(entitlements, dict) else {}
+        identifiers = [value for value in (
+            metadata.get('ApplicationIdentifier'), metadata.get('application-identifier'),
+            entitlements.get('application-identifier')
+        ) if isinstance(value, str) and value]
+        if len(set(identifiers)) > 1:
+            continue
+        app_id = identifiers[0] if identifiers else None
+        if app_id and app_id.partition('.')[2] != bundle:
+            continue
+        teams = [value for value in (
+            metadata.get('TeamIdentifier'), entitlements.get('com.apple.developer.team-identifier')
+        ) if isinstance(value, str) and value]
+        if len(set(teams)) > 1:
+            continue
+        team = teams[0] if teams else None
+        # Quick Install generates a stable, team-specific bundle ID. This is
+        # a fallback only when installation proxy omits the app identifier.
+        quick = re.fullmatch(r'com\.iphonemirror\.personal\.([a-z0-9]{10})\.a[0-9a-f]{32}', bundle)
+        if not app_id and not team and quick:
+            team = quick.group(1).upper()
+        if not app_id and not team:
             continue
         dates = set()
+        uncertain = False
         for profile in profiles:
             if not isinstance(profile, dict):
                 continue
             grants = profile.get('Entitlements')
-            if not isinstance(grants, dict) or grants.get('application-identifier') != app_id:
+            if not isinstance(grants, dict):
+                continue
+            grant = grants.get('application-identifier')
+            if not isinstance(grant, str) or grant.partition('.')[2] != bundle:
+                continue
+            if app_id and grant != app_id:
+                continue
+            profile_team = grants.get('com.apple.developer.team-identifier')
+            if team and profile_team != team:
                 continue
             expiry = profile.get('ExpirationDate')
-            if isinstance(expiry, datetime):
-                expiry = expiry.replace(tzinfo=timezone.utc) if expiry.tzinfo is None else expiry.astimezone(timezone.utc)
-                dates.add(expiry)
-        if len(dates) == 1:
+            if not isinstance(expiry, datetime):
+                uncertain = True
+                continue
+            expiry = expiry.replace(tzinfo=timezone.utc) if expiry.tzinfo is None else expiry.astimezone(timezone.utc)
+            dates.add(expiry)
+        if len(dates) == 1 and not uncertain:
             row['profileExpiry'] = next(iter(dates)).timestamp()
     return rows
 
 
 async def device_profile_expiry(lockdown, rows, raw):
+    if not rows:
+        return rows
     try:
         from pymobiledevice3.services.misagent import MisagentService
         async def read():
@@ -1006,7 +1045,8 @@ def main(argv=None):
             from pymobiledevice3.services.installation_proxy import InstallationProxyService
             from pymobiledevice3.services.streaming_zip_conduit import StreamingZipConduitService
             from pymobiledevice3.services.afc import AfcService
-            if not all(callable(x) for x in (create_using_usbmux, InstallationProxyService.get_apps,
+            from pymobiledevice3.services.misagent import MisagentService
+            if not all(callable(x) for x in (create_using_usbmux, InstallationProxyService.get_apps, MisagentService.copy_all,
                                             InstallationProxyService.send_package, InstallationProxyService.uninstall,
                                             StreamingZipConduitService.install, AfcService.makedirs, AfcService.fopen,
                                             AfcService.fwrite, AfcService.fread, AfcService.fclose,

@@ -1,3 +1,8 @@
+# 1.6.8
+
+- Add a Profile expiry column in App Manager with remaining full days, expiration date, status colors and an exact date/time tooltip. Read installed provisioning profiles over the trusted USB session; show Unknown rather than guess when metadata is missing, ambiguous or inaccessible.
+- Preserve the existing installation, signing, removal and mirroring workflows. Add Python matching/service tests, Swift countdown and decoding tests, and AppKit expiry-column smoke checks. Check the pinned profile service during runtime verification.
+
 # 1.6.7
 
 - Preserve the current window aspect ratio when resizing is enabled: dragging an edge or corner scales width and height together without Shift. Keep the default size lock, minimum size, native full-screen option and explicit Fit Window behavior; fitting recalculates the resize ratio.
