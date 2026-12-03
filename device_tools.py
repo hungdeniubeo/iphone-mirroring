@@ -851,11 +851,14 @@ def direct_profile_choice(bundle,metadata,profiles,serial,identities):
         grant=p.get('Entitlements',{}).get('application-identifier') if isinstance(p,dict) and isinstance(p.get('Entitlements'),dict) else None
         if isinstance(grant,str) and grant.startswith(identifier+'.'):
             raise DeviceError('Related extension profiles require a separate signing workflow.')
-    actual=metadata.get('Entitlements')
-    if isinstance(actual,dict):
-        for key,value in actual.items():
-            if key not in grants or not entitlement_allowed(value,grants[key]):
-                raise DeviceError('The installed app has capabilities not covered by its development profile.')
+    # InstallationProxy metadata is not an authoritative code-signature audit.
+    # It can contain entitlements that do not need a provisioning-profile grant
+    # or values (including wildcard groups) that the new-signature validator
+    # deliberately rejects. This operation never re-signs the executable:
+    # matching_device_profiles checks its reported App ID/team, and
+    # validate_profile_replacement requires the exact existing profile grants
+    # and certificate set, for this device, before any write. Do not use the
+    # stricter fresh-IPA entitlement builder to gate a profile-only refresh.
     identity=select_signing_identity(identities,certs)
     return old,team,identity
 
@@ -1179,8 +1182,14 @@ def validate_profile_replacement(old,new,bundle,serial):
     # a profile name, team or newer date. Equal grants and exact same
     # certificate set preserve all possible existing code-sign identities.
     signing_profile(new,bundle,serial)
-    if not same_profile_family(old,new,bundle,serial):
-        raise DeviceError('New profile changes the original certificate or capabilities.')
+    old_id,old_team,old_grants,old_certs=profile_family(old,bundle,serial)
+    new_id,new_team,new_grants,new_certs=profile_family(new,bundle,serial)
+    if (old_id,old_team)!=(new_id,new_team):
+        raise DeviceError('New profile changes the original App ID or development team.')
+    if old_certs!=new_certs:
+        raise DeviceError('New profile changes the original signing certificate set. Profile-only renewal cannot re-sign an installed app.')
+    if old_grants!=new_grants:
+        raise DeviceError('New profile changes the original authorized capabilities. No profile was installed.')
     if profile_date(new)<=profile_date(old):
         raise DeviceError('Apple/Xcode has not issued a newer profile yet. Try again closer to expiration.')
     if not isinstance(new.get('UUID'),str) or not re.fullmatch(r'[0-9a-fA-F-]{36}',new['UUID']) or new['UUID']==old.get('UUID'):

@@ -195,6 +195,10 @@ private struct ManagerEvent: Decodable {
     override func viewDidChangeEffectiveAppearance(){super.viewDidChangeEffectiveAppearance();restyle()}
     func restyle(){
         isBordered=false;wantsLayer=true
+        // AppKit otherwise centers the title independently and pins a leading
+        // image to the edge on borderless buttons. Keep the image + title
+        // together as one centered group, even after title/enable changes.
+        alignment = .center;imageHugsTitle=true
         let dark=managerDark(self),enabled=isEnabled
         let solid=managerStyle == .primary || managerStyle == .accent
         let active=hovered && enabled
@@ -1392,6 +1396,10 @@ private struct ManagerEvent: Decodable {
             let views:[NSView]=[search,countLabel,filter,appInfoCard,refreshButton!,copyBundleButton!,deviceToolsButton!,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,backupButton!,crashButton!,performanceButton!,removeButton!,doneButton!,status,progress,errorButton]
             checks.append(("manager-\(appearance.rawValue)-controls-fit",views.allSatisfy{root.bounds.contains($0.convert($0.bounds,to:root))}))
             checks.append(("manager-\(appearance.rawValue)-separate-columns",appInfoCard.frame.maxX < search.frame.minX))
+            let managerActions=[refreshButton!,copyBundleButton!,deviceToolsButton!,backupButton!,crashButton!,performanceButton!,renewButton!,renewAllButton!,duplicateButton!,libraryButton!,removeButton!,doneButton!]
+            checks.append(("manager-\(appearance.rawValue)-centered-actions",managerActions.allSatisfy{$0.alignment == .center && $0.imageHugsTitle}))
+            let installerActions=[installerRefresh!,setupButton!,advancedButton!,quickButton!,installerDone!,chooseButton!]
+            checks.append(("installer-\(appearance.rawValue)-centered-actions",installerActions.allSatisfy{$0.alignment == .center && $0.imageHugsTitle}))
             guard let installRoot=installerPanel.contentView else{return checks+[("installer-layout",false)]}
             installRoot.appearance=NSAppearance(named:appearance);installRoot.layoutSubtreeIfNeeded()
             let installerViews:[NSView]=[drop,chooseButton!,quickButton!,setupButton!,advancedButton!,renameIPAButton!,installerRefresh!,installerDone!,displayNameField,copyOption!,rememberOption!,reducedOption!,autoOption!,installerStatus,installerProgress,installerErrorButton!]
@@ -1419,8 +1427,9 @@ private struct ManagerEvent: Decodable {
         if let b=readyRenew,let cell=expiryCell,let field=cell.textField {
             checks.append(("manager-row-renew-fit",cell.bounds.contains(b.frame) && !b.frame.intersects(field.frame) && abs(b.frame.midY-cell.bounds.midY)<1))
             checks.append(("manager-row-renew-aligned",blockedRenew?.frame==b.frame))
+            checks.append(("manager-row-renew-icon-title-centered",b.alignment == .center && b.imageHugsTitle && blockedRenew?.imageHugsTitle==true))
             busy=true;renewingBundles=["test.a"];configureRowRenew(b,app:apps[0])
-            checks.append(("manager-row-renew-busy",!b.isEnabled && b.title=="Renewing…"))
+            checks.append(("manager-row-renew-busy",!b.isEnabled && b.title=="Renewing…" && b.imageHugsTitle && b.alignment == .center))
             busy=false;renewingBundles.removeAll();configureRowRenew(b,app:apps[0])
             checks.append(("manager-row-renew-restored",b.isEnabled && b.title=="Renew"))
         }else{checks.append(("manager-row-renew-layout",false))}

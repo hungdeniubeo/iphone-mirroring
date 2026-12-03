@@ -1,3 +1,8 @@
+# 2.1.4
+
+- Fix false Renew-disabled state for already installed development apps whose reported entitlements cannot be compared by the fresh-IPA signing validator. Profile-only refresh does not rewrite executable entitlements; keep exact App ID/team, device, original certificate set, equivalent grants, extension checks, newer expiry and readback. Improve distinct certificate/capability error messages. Fresh IPA signing is unchanged.
+- Center icon and label as a single group on App Manager and IPA Installer buttons, including inline Renew and disabled/busy states. Keep the existing neutral styling and hover feedback. Add regression and native smoke checks.
+
 # 2.1.3
 
 - Renew compatible installed development apps without the original IPA: obtain an Apple-issued newer profile for the exact installed identifier, device and existing certificate/capability family; install only that profile and verify readback. Use a matching cached IPA only after preflight failure, never after a profile write attempt. No old-profile deletion or uninstall. Auto Renew keeps its per-app opt-in and 24-hour rule.

@@ -38,6 +38,38 @@ class ProfileRenewalTests(unittest.TestCase):
         self.assertEqual(row['renewalMethod'],'profile')
         self.assertNotIn('librarySaved',row)
 
+    def test_installed_metadata_is_not_fresh_signature_entitlement_validation(self):
+        # A profile-only refresh never edits the installed binary. A wildcard
+        # or extra reported entitlement must not block an equivalent profile.
+        metadata=dict(RAW[BUNDLE],Entitlements={
+            'application-identifier':IDENTIFIER,
+            'com.apple.developer.team-identifier':TEAM,
+            'keychain-access-groups':[TEAM+'.*'],
+            'fixture.unrestricted.metadata':True})
+        raw={BUNDLE:metadata}
+        old=profile()
+        row=dt.annotate_profile_expiry(dt.normalize_apps(raw),raw,[old],SERIAL,IDENTITIES)[0]
+        self.assertTrue(row['profileRenewable'])
+        self.assertTrue(row['renewable'])
+        self.assertEqual(row['renewalMethod'],'profile')
+        self.assertNotIn('librarySaved',row)
+        dt.validate_profile_replacement(old,replacement(),BUNDLE,SERIAL)
+        changed=replacement()
+        changed['Entitlements']['fixture.unrestricted.metadata']=True
+        with self.assertRaisesRegex(dt.DeviceError,'authorized capabilities'):
+            dt.validate_profile_replacement(old,changed,BUNDLE,SERIAL)
+        # Fresh IPA signing must remain strict.
+        self.assertFalse(dt.entitlement_allowed(TEAM+'.*',TEAM+'.*'))
+
+    def test_conflicting_reported_identity_still_rejected(self):
+        for entitlements in (
+            {'application-identifier':TEAM+'.com.example.other'},
+            {'application-identifier':IDENTIFIER,'com.apple.developer.team-identifier':'OTHERTEAM1'}
+        ):
+            meta=dict(RAW[BUNDLE],Entitlements=entitlements)
+            with self.assertRaises(dt.DeviceError):
+                dt.direct_profile_choice(BUNDLE,meta,[profile()],SERIAL,IDENTITIES)
+
     def test_equivalent_profiles_use_newest(self):
         new=replacement()
         row=dt.annotate_profile_expiry(dt.normalize_apps(RAW),RAW,[profile(),new],SERIAL,IDENTITIES)[0]
