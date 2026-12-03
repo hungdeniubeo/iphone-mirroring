@@ -13,6 +13,7 @@ import base64
 import contextlib
 import hashlib
 import importlib.metadata
+import io
 import json
 import os
 import plistlib
@@ -472,7 +473,7 @@ def profile_directories(home=None):
             home / 'Library/MobileDevice/Provisioning Profiles']
 
 
-async def matching_cached_profile(bundle, team, serial, directories=None, preferred=None, newer_than=None):
+async def matching_cached_profile(bundle, team, serial, directories=None, preferred=None, newer_than=None, compatible=None):
     # Only profiles authorizing this exact generated ID, this device and a
     # locally usable certificate qualify. Prefer exact and newest profiles.
     identities = (await apple_tool(SECURITY, 'find-identity', '-v', '-p', 'codesigning')).decode('utf-8', errors='replace')
@@ -486,7 +487,7 @@ async def matching_cached_profile(bundle, team, serial, directories=None, prefer
                     continue
                 profile = plistlib.loads(await apple_tool(SECURITY, 'cms', '-D', '-i', path))
                 _, selected_team, grants, certs = signing_profile(profile, bundle, serial)
-                if selected_team != team:
+                if selected_team != team or (compatible is not None and not compatible(profile)):
                     continue
                 select_signing_identity(identities, certs)
                 expiry = profile['ExpirationDate']
@@ -554,10 +555,10 @@ def provision_command(work, project, bundle, team=None, serial=None):
     return args
 
 
-async def get_quick_profile(work, bundle, team, serial, preferred=None, newer_than=None):
+async def get_quick_profile(work, bundle, team, serial, preferred=None, newer_than=None, compatible=None):
     if not any(t['id'] == team for t in await signing_teams()):
         raise DeviceError('The selected development team no longer has a valid Keychain identity. Open Signing Setup.')
-    cached = await matching_cached_profile(bundle, team, serial, preferred=preferred, newer_than=newer_than)
+    cached = await matching_cached_profile(bundle, team, serial, preferred=preferred, newer_than=newer_than, compatible=compatible)
     if cached is not None:
         emit('progress', text='Using a matching, unexpired Xcode profile…')
         return cached
@@ -759,66 +760,140 @@ def normalize_apps(raw):
     return sorted(rows, key=lambda row: (row['name'].casefold(), row['bundleID']))
 
 
-def annotate_profile_expiry(rows, raw, profiles):
-    """Report unambiguous matching device profiles, never infer signature validity."""
+def matching_device_profiles(bundle, metadata, profiles):
+    # Identify installed apps, not just matching bundle strings from stale
+    # profiles. Keep Store apps and conflicting installation metadata out.
+    if not isinstance(metadata, dict) or metadata.get('IsAppStoreVendable') is True or metadata.get('iTunesMetadata'):
+        return []
+    entitlements = metadata.get('Entitlements')
+    entitlements = entitlements if isinstance(entitlements, dict) else {}
+    identifiers = {value for value in (
+        metadata.get('ApplicationIdentifier'), metadata.get('application-identifier'),
+        entitlements.get('application-identifier')) if isinstance(value, str) and value}
+    teams = {value for value in (metadata.get('TeamIdentifier'),
+             entitlements.get('com.apple.developer.team-identifier')) if isinstance(value, str) and value}
+    if len(identifiers)>1 or len(teams)>1:
+        return []
+    app_id = next(iter(identifiers), None)
+    team = next(iter(teams), None)
+    if app_id and app_id.partition('.')[2] != bundle:
+        return []
+    quick = re.fullmatch(r'com\.iphonemirror\.personal\.([a-z0-9]{10})\.a[0-9a-f]{32}', bundle)
+    if not app_id and not team and quick:
+        team=quick.group(1).upper()
+    if not app_id and not team:
+        return []
+    result=[]
+    for profile in profiles:
+        if not isinstance(profile,dict):continue
+        grants=profile.get('Entitlements')
+        if not isinstance(grants,dict):continue
+        grant=grants.get('application-identifier')
+        if not isinstance(grant,str) or grant.partition('.')[2]!=bundle:continue
+        if app_id and app_id!=grant:continue
+        if team and grants.get('com.apple.developer.team-identifier')!=team:continue
+        result.append(profile)
+    return result
+
+
+def profile_date(profile):
+    expiry=profile.get('ExpirationDate')
+    if not isinstance(expiry,datetime):
+        raise DeviceError('Profile has no valid expiry.')
+    return expiry.replace(tzinfo=timezone.utc) if expiry.tzinfo is None else expiry.astimezone(timezone.utc)
+
+
+def profile_family(profile,bundle,serial):
+    # Expired development profiles can identify the existing app. Require an
+    # exact App ID, an authorized device, and complete grants/certificates.
+    # Never guess which signing certificate was used from its Team ID alone.
+    identifier,team,grants,certs=signing_profile(profile,bundle,serial,now=datetime(1,1,1,tzinfo=timezone.utc))
+    if grants.get('application-identifier')!=identifier or not TEAM_ID.fullmatch(team):
+        raise DeviceError('Profile-only renewal needs an exact development App ID.')
+    # No entitlement reductions or changes to the certificate set in a
+    # profile-only refresh: the app's existing executable is NOT re-signed.
+    return identifier,team,grants,certs
+
+
+def same_profile_family(left,right,bundle,serial):
+    try:
+        return profile_family(left,bundle,serial)==profile_family(right,bundle,serial)
+    except (DeviceError,ValueError,TypeError,KeyError,OverflowError):
+        return False
+
+
+def latest_matching_profile(matches,bundle,serial=None):
+    if not matches:return None
+    try:
+        dates={profile_date(p) for p in matches}
+        # Multiple dates are meaningful only for demonstrably equivalent
+        # development authorizations. Preserve Unknown for conflicting profiles.
+        if len(dates)>1 and (serial is None or not all(same_profile_family(matches[0],p,bundle,serial) for p in matches)):
+            return None
+        return max(matches,key=profile_date)
+    except (DeviceError,ValueError,TypeError,OverflowError):
+        return None
+
+
+def direct_profile_choice(bundle,metadata,profiles,serial,identities):
+    matches=matching_device_profiles(bundle,metadata,profiles)
+    old=latest_matching_profile(matches,bundle,serial)
+    if old is None or not all(same_profile_family(old,p,bundle,serial) for p in matches):
+        raise DeviceError('No unambiguous compatible development profile on this iPhone.')
+    identifier,team,grants,certs=profile_family(old,bundle,serial)
+    if not isinstance(old.get('UUID'),str) or not re.fullmatch(r'[0-9a-fA-F-]{36}',old['UUID']):
+        raise DeviceError('The installed profile has no usable UUID.')
+    # We only know the main app profile; don't silently leave known extensions
+    # with expired profiles. The original IPA path has its own checks.
+    if any(metadata.get(key) for key in ('PlugIns','AppExtensionUUIDs','AppExtensions')):
+        raise DeviceError('Profile-only renewal of app extensions is not supported.')
+    for p in profiles:
+        grant=p.get('Entitlements',{}).get('application-identifier') if isinstance(p,dict) and isinstance(p.get('Entitlements'),dict) else None
+        if isinstance(grant,str) and grant.startswith(identifier+'.'):
+            raise DeviceError('Related extension profiles require a separate signing workflow.')
+    actual=metadata.get('Entitlements')
+    if isinstance(actual,dict):
+        for key,value in actual.items():
+            if key not in grants or not entitlement_allowed(value,grants[key]):
+                raise DeviceError('The installed app has capabilities not covered by its development profile.')
+    identity=select_signing_identity(identities,certs)
+    return old,team,identity
+
+
+def annotate_profile_expiry(rows, raw, profiles, serial=None, identities=None):
+    """Display the newest equivalent device authorization, not launch validity."""
     for row in rows:
-        row.pop('profileExpiry', None)
-        bundle = row['bundleID']
-        metadata = raw.get(bundle, {})
-        if not isinstance(metadata, dict):
-            continue
-        # Store apps can share a bundle ID with an old development profile.
-        if metadata.get('IsAppStoreVendable') is True or metadata.get('iTunesMetadata'):
-            continue
-        entitlements = metadata.get('Entitlements')
-        entitlements = entitlements if isinstance(entitlements, dict) else {}
-        identifiers = [value for value in (
-            metadata.get('ApplicationIdentifier'), metadata.get('application-identifier'),
-            entitlements.get('application-identifier')
-        ) if isinstance(value, str) and value]
-        if len(set(identifiers)) > 1:
-            continue
-        app_id = identifiers[0] if identifiers else None
-        if app_id and app_id.partition('.')[2] != bundle:
-            continue
-        teams = [value for value in (
-            metadata.get('TeamIdentifier'), entitlements.get('com.apple.developer.team-identifier')
-        ) if isinstance(value, str) and value]
-        if len(set(teams)) > 1:
-            continue
-        team = teams[0] if teams else None
-        # Quick Install generates a stable, team-specific bundle ID. This is
-        # a fallback only when installation proxy omits the app identifier.
-        quick = re.fullmatch(r'com\.iphonemirror\.personal\.([a-z0-9]{10})\.a[0-9a-f]{32}', bundle)
-        if not app_id and not team and quick:
-            team = quick.group(1).upper()
-        if not app_id and not team:
-            continue
-        dates = set()
-        uncertain = False
-        for profile in profiles:
-            if not isinstance(profile, dict):
-                continue
-            grants = profile.get('Entitlements')
-            if not isinstance(grants, dict):
-                continue
-            grant = grants.get('application-identifier')
-            if not isinstance(grant, str) or grant.partition('.')[2] != bundle:
-                continue
-            if app_id and grant != app_id:
-                continue
-            profile_team = grants.get('com.apple.developer.team-identifier')
-            if team and profile_team != team:
-                continue
-            expiry = profile.get('ExpirationDate')
-            if not isinstance(expiry, datetime):
-                uncertain = True
-                continue
-            expiry = expiry.replace(tzinfo=timezone.utc) if expiry.tzinfo is None else expiry.astimezone(timezone.utc)
-            dates.add(expiry)
-        if len(dates) == 1 and not uncertain:
-            row['profileExpiry'] = next(iter(dates)).timestamp()
+        for field in ('profileExpiry','profileRenewable','renewalMethod','renewalReason'):
+            row.pop(field,None)
+        bundle=row['bundleID'];metadata=raw.get(bundle,{})
+        matches=matching_device_profiles(bundle,metadata,profiles)
+        old=latest_matching_profile(matches,bundle,serial)
+        if old is None:continue
+        row['profileExpiry']=profile_date(old).timestamp()
+        if serial is not None and identities is not None:
+            try:
+                direct_profile_choice(bundle,metadata,profiles,serial,identities)
+                row.update(profileRenewable=True,renewable=True,renewalMethod='profile',
+                           renewalReason='Refresh the existing development profile without reinstalling the app.')
+            except DeviceError as exc:
+                row['renewalReason']=str(exc)
     return rows
+
+
+async def local_renewal_identities():
+    if sys.platform!='darwin':return ''
+    try:
+        return (await apple_tool(SECURITY,'find-identity','-v','-p','codesigning',timeout=10)).decode('utf-8',errors='replace')
+    except (DeviceError,OSError,TimeoutError):
+        return ''
+
+
+async def read_device_profiles(lockdown):
+    from pymobiledevice3.services.misagent import MisagentService
+    async def read():
+        async with MisagentService(lockdown) as service:
+            return [profile.plist for profile in await service.copy_all()]
+    return await asyncio.wait_for(read(),10)
 
 
 async def device_icons(lockdown, rows):
@@ -843,18 +918,14 @@ async def device_icons(lockdown, rows):
     return rows
 
 
-async def device_profile_expiry(lockdown, rows, raw):
-    if not rows:
-        return rows
+async def device_profile_expiry(lockdown, rows, raw, serial=None):
+    if not rows:return rows
     try:
-        from pymobiledevice3.services.misagent import MisagentService
-        async def read():
-            async with MisagentService(lockdown) as service:
-                return [profile.plist for profile in await service.copy_all()]
-        profiles = await asyncio.wait_for(read(), 8)
-        return annotate_profile_expiry(rows, raw, profiles)
+        profiles=await read_device_profiles(lockdown)
+        identities=await local_renewal_identities() if serial is not None else None
+        return annotate_profile_expiry(rows,raw,profiles,serial,identities)
     except Exception:
-        # Some iOS versions refuse profile enumeration; keep App Manager usable.
+        # Older or restricted iOS versions may refuse profile enumeration.
         return rows
 
 
@@ -1096,52 +1167,154 @@ def annotate_library(rows, serial):
         saved = library_entry(serial, row['bundleID'])
         if saved and saved[0]['version'] == row['version']:
             row['librarySaved'] = True
-            row['renewable'] = 'profileExpiry' in row
+            if not row.get('profileRenewable'):
+                row['renewable'] = 'profileExpiry' in row
+                if row['renewable']:
+                    row.update(renewalMethod='ipa',renewalReason='Re-sign and reinstall the matching saved IPA if a newer profile is available.')
     return rows
+
+
+def validate_profile_replacement(old,new,bundle,serial):
+    # Validate the Apple-issued replacement for this phone again, not just
+    # a profile name, team or newer date. Equal grants and exact same
+    # certificate set preserve all possible existing code-sign identities.
+    signing_profile(new,bundle,serial)
+    if not same_profile_family(old,new,bundle,serial):
+        raise DeviceError('New profile changes the original certificate or capabilities.')
+    if profile_date(new)<=profile_date(old):
+        raise DeviceError('Apple/Xcode has not issued a newer profile yet. Try again closer to expiration.')
+    if not isinstance(new.get('UUID'),str) or not re.fullmatch(r'[0-9a-fA-F-]{36}',new['UUID']) or new['UUID']==old.get('UUID'):
+        raise DeviceError('Replacement profile has no distinct valid UUID.')
+
+
+async def prepare_profile_refresh(old,team,identity,bundle,serial):
+    def compatible(candidate):
+        try:
+            validate_profile_replacement(old,candidate,bundle,serial)
+            return True
+        except (DeviceError,ValueError,TypeError,KeyError):
+            return False
+    with tempfile.TemporaryDirectory(prefix='iphonemirror-profile-') as directory:
+        work=Path(directory)
+        path=Path(await get_quick_profile(work,bundle,team,serial,preferred=identity,
+                                          newer_than=profile_date(old).timestamp(),compatible=compatible))
+        if not path.is_file() or not 0<path.stat().st_size<=MAX_PROFILE:
+            raise DeviceError('Xcode did not return a usable profile.')
+        with path.open('rb') as stream:
+            data=stream.read(MAX_PROFILE+1)
+        if not 0<len(data)<=MAX_PROFILE:
+            raise DeviceError('Replacement profile exceeds size limit.')
+        copy=work/'renewal.mobileprovision';copy.write_bytes(data)
+        new=plistlib.loads(await apple_tool(SECURITY,'cms','-D','-i',copy))
+        validate_profile_replacement(old,new,bundle,serial)
+        return data,new
+
+
+async def read_renewal_target(serial,bundle,list_devices,connect,proxy_type):
+    choose_usb(await asyncio.wait_for(list_devices(),5),serial)
+    async with await asyncio.wait_for(connect(serial=serial,connection_type='USB',pair_timeout=20),30) as lockdown:
+        if lockdown.udid!=serial:raise DeviceError('Device identity changed. Refresh App Manager.')
+        if lockdown.has_developer_mode and not await asyncio.wait_for(lockdown.get_developer_mode_status(),5):
+            raise DeviceError('Enable Developer Mode before renewing.')
+        async with proxy_type(lockdown=lockdown) as proxy:
+            raw=await proxy.get_apps(application_type='User')
+        profiles=await read_device_profiles(lockdown)
+        rows=annotate_profile_expiry(normalize_apps(raw),raw,profiles,serial)
+    row=next((r for r in rows if r['bundleID']==bundle),None)
+    if row is None or 'profileExpiry' not in row:
+        raise DeviceError('Installed app or matching development profile could not be verified. Refresh App Manager.')
+    return row,raw[bundle],profiles
+
+
+async def install_profile_refresh(serial,bundle,version,old,data,new,list_devices,connect,proxy_type):
+    from pymobiledevice3.services.misagent import MisagentService
+    choose_usb(await asyncio.wait_for(list_devices(),5),serial)
+    # Re-open USB after Xcode provisioning; verify exact app and profile
+    # family immediately before writing any profile to the trusted phone.
+    async with await asyncio.wait_for(connect(serial=serial,connection_type='USB',pair_timeout=20),30) as lockdown:
+        if lockdown.udid!=serial:raise DeviceError('Device identity changed.')
+        if lockdown.has_developer_mode and not await asyncio.wait_for(lockdown.get_developer_mode_status(),5):
+            raise DeviceError('Developer Mode is no longer enabled.')
+        async with proxy_type(lockdown=lockdown) as proxy:
+            raw=await proxy.get_apps(application_type='User')
+        row=next((r for r in normalize_apps(raw) if r['bundleID']==bundle),None)
+        profiles=await read_device_profiles(lockdown)
+        if row is None or row['version']!=version:
+            raise DeviceError('Installed app version changed. Nothing was renewed.')
+        current,_,_=direct_profile_choice(bundle,raw[bundle],profiles,serial,await local_renewal_identities())
+        if not same_profile_family(old,current,bundle,serial) or profile_date(current)!=profile_date(old):
+            raise DeviceError('Installed profile changed during provisioning. Refresh before renewing.')
+        validate_profile_replacement(current,new,bundle,serial)
+        choose_usb(await asyncio.wait_for(list_devices(),5),serial)
+        emit('progress',text='Installing only the new provisioning profile over USB…')
+        # From this point on there is NO automatic reinstall/fallback: an
+        # interrupted ACK may mean the profile was already installed.
+        async with MisagentService(lockdown) as service:
+            await asyncio.wait_for(service.install(io.BytesIO(data)),30)
+        readback=await read_device_profiles(lockdown)
+        installed=next((p for p in readback if isinstance(p,dict) and p.get('UUID')==new['UUID']),None)
+        if installed is None:
+            raise DeviceError('iOS accepted the profile but its readback could not be verified. Refresh before trying again.')
+        validate_profile_replacement(old,installed,bundle,serial)
+        if profile_date(installed)!=profile_date(new):
+            raise DeviceError('Replacement expiry differs on the device. Refresh before retrying.')
+        # Old profiles are deliberately not removed. Matching equivalent
+        # profiles display the latest authorization; actual launch is iOS's decision.
+        emit('progress',text='New profile verified on iPhone · app was not reinstalled.')
 
 
 async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
     targets = [args.bundle] if args.action == 'renew' else list(args.renew_bundle or [])
     if not args.approve_provisioning or not targets or len(targets) > 32 or len(set(targets)) != len(targets):
         raise DeviceError('Confirm a unique list of installed apps to renew (maximum 32).')
-    for bundle in targets:
-        validate_bundle_id(bundle)
-    completed = 0
+    for bundle in targets:validate_bundle_id(bundle)
+    completed=0
     for bundle in targets:
         try:
-            choose_usb(await asyncio.wait_for(list_devices(), 5), serial)
-            saved = library_entry(serial, bundle)
-            if not saved:
-                raise DeviceError('Original IPA is not in the library. Install it through Quick Install with Save IPA enabled first.')
-            record, archive = saved
-            # Re-read the trusted device before every mutation. Never renew a
-            # different app, downgrade a newer version, or guess an expiry.
-            async with await asyncio.wait_for(connect(serial=serial, connection_type='USB', pair_timeout=20), 30) as lockdown:
-                if lockdown.udid != serial:
-                    raise DeviceError('Device identity changed. Refresh App Manager.')
-                if lockdown.has_developer_mode and not await asyncio.wait_for(lockdown.get_developer_mode_status(), 5):
-                    raise DeviceError('Enable Developer Mode before renewing.')
-                async with proxy_type(lockdown=lockdown) as proxy:
-                    raw = await proxy.get_apps(application_type='User')
-                rows = await device_profile_expiry(lockdown, normalize_apps(raw), raw)
-            row = next((r for r in rows if r['bundleID'] == bundle), None)
-            if not row or row['version'] != record['version'] or 'profileExpiry' not in row:
-                raise DeviceError('Installed version or profile is no longer an exact known match. Refresh and check the original IPA.')
-            if getattr(args,'auto_renew',False) and row['profileExpiry'] > datetime.now(timezone.utc).timestamp()+86400:
+            row,metadata,profiles=await read_renewal_target(serial,bundle,list_devices,connect,proxy_type)
+            if getattr(args,'auto_renew',False) and row['profileExpiry']>datetime.now(timezone.utc).timestamp()+86400:
                 raise DeviceError('Profile is no longer due for automatic renewal. Nothing was installed.')
-            if file_digest(archive) != record['sha256']:
-                raise DeviceError('The saved IPA changed. Nothing was installed.')
-            emit('progress', text=f'Renewing {completed + 1}/{len(targets)}: {row["name"]}…')
-            renewal = argparse.Namespace(path=str(archive), bundle=record['original'], team=record['team'],
-                                        preferred_identity=record['identity'], allow_reduced=record['allowReduced'],
-                                        approve_provisioning=True, renew_after=row['profileExpiry'],
-                                        renew_identifier=record['identifier'], clone=record.get('clone'),
-                                        display_name=record.get('displayName'))
-            await quick_install(renewal, serial, list_devices, connect, progress)
-            completed += 1
+            emit('progress',text=f'Renewing {completed+1}/{len(targets)}: {row["name"]}…')
+            try:
+                old,team,identity=direct_profile_choice(bundle,metadata,profiles,serial,await local_renewal_identities())
+                data,new=await prepare_profile_refresh(old,team,identity,bundle,serial)
+            except (DeviceError,OSError,ValueError,TimeoutError) as exc:
+                # Only pre-install failure may use the original archive.
+                # No fallback after any profile mutation, failed ACK or readback.
+                saved=library_entry(serial,bundle)
+                if not saved:
+                    raise DeviceError('Direct renewal unavailable: '+str(exc)+'\n\nNo matching cached IPA is available for fallback. Check your original Apple Development identity and Xcode account.') from exc
+                record,archive=saved
+                if row['version']!=record['version'] or file_digest(archive)!=record['sha256']:
+                    raise DeviceError('Cached IPA version or integrity changed. Nothing was installed.')
+                matches=matching_device_profiles(bundle,metadata,profiles)
+                # Reject a cached signature that no longer corresponds to the
+                # actual device profile. A different key could break data access.
+                current=latest_matching_profile(matches,bundle,serial)
+                if current is None:
+                    raise DeviceError('Current signing profile could not be verified.')
+                identifier,team,_,certs=profile_family(current,bundle,serial)
+                if record['identity'] not in certs or record['identifier']!=identifier or record['team']!=team:
+                    raise DeviceError('Cached IPA signing identity differs from the installed profile. Nothing was installed.')
+                # Xcode may have changed the device state while preparing;
+                # re-read it before falling back to the existing signing flow.
+                fresh,fresh_meta,fresh_profiles=await read_renewal_target(serial,bundle,list_devices,connect,proxy_type)
+                fresh_profile=latest_matching_profile(matching_device_profiles(bundle,fresh_meta,fresh_profiles),bundle,serial)
+                if fresh['version']!=row['version'] or fresh['profileExpiry']!=row['profileExpiry'] or fresh_profile is None or not same_profile_family(current,fresh_profile,bundle,serial):
+                    raise DeviceError('App or profile changed during provisioning. Refresh before retrying.')
+                emit('progress',text='Direct profile refresh unavailable · using matching cached IPA…')
+                renewal=argparse.Namespace(path=str(archive),bundle=record['original'],team=record['team'],
+                                           preferred_identity=record['identity'],allow_reduced=record['allowReduced'],
+                                           approve_provisioning=True,renew_after=row['profileExpiry'],
+                                           renew_identifier=record['identifier'],clone=record.get('clone'),
+                                           display_name=record.get('displayName'))
+                await quick_install(renewal,serial,list_devices,connect,progress)
+            else:
+                await install_profile_refresh(serial,bundle,row['version'],old,data,new,list_devices,connect,proxy_type)
+            completed+=1
         except Exception as exc:
-            raise DeviceError(f'Renewed {completed} of {len(targets)} apps. Stopped at {bundle}. No automatic retry.\\n\\n' + describe_error(exc, 'renew')) from exc
-    emit('progress', text=f'Renewed {completed} app(s). Refresh to read the device profiles.')
+            raise DeviceError(f'Renewed {completed} of {len(targets)} apps. Stopped at {bundle}. No automatic retry.\n\n'+describe_error(exc,'renew')) from exc
+    emit('progress',text=f'Renewed {completed} app(s). Refresh to read device profiles; launch the app to confirm.')
 
 
 async def duplicate_app(args, serial, list_devices, connect, proxy_type, progress):
@@ -1639,7 +1812,7 @@ async def run_action(args):
             async with InstallationProxyService(lockdown=lockdown) as proxy:
                 raw = await proxy.get_apps(application_type='User')
                 apps = normalize_apps(raw)
-            apps = await device_profile_expiry(lockdown, apps, raw)
+            apps = await device_profile_expiry(lockdown, apps, raw, serial)
             if getattr(args, 'icons', False):
                 apps = await device_icons(lockdown, apps)
             emit('snapshot', device=info, apps=annotate_library(apps, serial))
@@ -1779,7 +1952,7 @@ def main(argv=None):
             from pymobiledevice3.services.streaming_zip_conduit import StreamingZipConduitService
             from pymobiledevice3.services.afc import AfcService
             from pymobiledevice3.services.misagent import MisagentService
-            if not all(callable(x) for x in (create_using_usbmux, InstallationProxyService.get_apps, MisagentService.copy_all,
+            if not all(callable(x) for x in (create_using_usbmux, InstallationProxyService.get_apps, MisagentService.copy_all, MisagentService.install,
                                             InstallationProxyService.send_package, InstallationProxyService.uninstall,
                                             StreamingZipConduitService.install, AfcService.makedirs, AfcService.fopen,
                                             AfcService.fwrite, AfcService.fread, AfcService.fclose,

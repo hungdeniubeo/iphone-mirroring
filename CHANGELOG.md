@@ -1,3 +1,8 @@
+# 2.1.3
+
+- Renew compatible installed development apps without the original IPA: obtain an Apple-issued newer profile for the exact installed identifier, device and existing certificate/capability family; install only that profile and verify readback. Use a matching cached IPA only after preflight failure, never after a profile write attempt. No old-profile deletion or uninstall. Auto Renew keeps its per-app opt-in and 24-hour rule.
+- Refine App Manager with neutral light/dark surfaces, soft card shadows, subtle metric accents, clearer green renewal buttons, subdued selected rows, actual icon/fallback tiles and native hover/press states. Preserve IPA Installer, device tools and USB recovery.
+
 # 2.1.2
 
 - Recover automatically from HID timeout/backlog and a stalled video transport; wait for a fresh keyframe after device pause and acknowledge release-all before enabling the toolbar. Detect missing complete-record heartbeats, not low FPS. Bound keyframe requests, preserve the recovery budget across short-lived reconnects, and escalate persistent failures to a backed-off bridge restart. Defer bridge restart during device operations and prevent overlapping bridge processes; reduce App Nap while connected without preventing sleep.

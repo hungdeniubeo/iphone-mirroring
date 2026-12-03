@@ -1,0 +1,122 @@
+import argparse
+import contextlib
+import copy
+import io
+import sys
+import types
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, patch
+import device_tools as dt
+
+SERIAL='DEVICE-A'
+TEAM='TESTTEAM01'
+BUNDLE='com.example.externally.signed'
+IDENTIFIER=TEAM+'.'+BUNDLE
+CERT=b'fixture development certificate'
+FINGERPRINT=dt.hashlib.sha1(CERT).hexdigest().upper()
+IDENTITIES=f'  1) {FINGERPRINT} "Apple Development: Test (TESTTEAM01)"'
+NOW=datetime.now(timezone.utc)
+
+def profile(expiry=None,uuid='11111111-1111-1111-1111-111111111111'):
+    return dict(UUID=uuid,ExpirationDate=expiry or NOW+timedelta(days=3),Platform=['iOS'],
+                ProvisionedDevices=[SERIAL],TeamIdentifier=[TEAM],ApplicationIdentifierPrefix=[TEAM],
+                DeveloperCertificates=[CERT],Entitlements={'application-identifier':IDENTIFIER,
+                'com.apple.developer.team-identifier':TEAM,'get-task-allow':True,
+                'keychain-access-groups':[TEAM+'.*']})
+
+def replacement():
+    return profile(NOW+timedelta(days=7),'22222222-2222-2222-2222-222222222222')
+
+RAW={BUNDLE:dict(CFBundleDisplayName='External',CFBundleShortVersionString='1',ApplicationIdentifier=IDENTIFIER)}
+
+class ProfileRenewalTests(unittest.TestCase):
+    def test_external_no_cache(self):
+        row=dt.annotate_profile_expiry(dt.normalize_apps(RAW),RAW,[profile()],SERIAL,IDENTITIES)[0]
+        self.assertTrue(row['profileRenewable'])
+        self.assertTrue(row['renewable'])
+        self.assertEqual(row['renewalMethod'],'profile')
+        self.assertNotIn('librarySaved',row)
+
+    def test_equivalent_profiles_use_newest(self):
+        new=replacement()
+        row=dt.annotate_profile_expiry(dt.normalize_apps(RAW),RAW,[profile(),new],SERIAL,IDENTITIES)[0]
+        self.assertEqual(row['profileExpiry'],new['ExpirationDate'].timestamp())
+        self.assertTrue(row['profileRenewable'])
+        new['DeveloperCertificates']=[b'other']
+        row=dt.annotate_profile_expiry(dt.normalize_apps(RAW),RAW,[profile(),new],SERIAL,IDENTITIES)[0]
+        self.assertNotIn('profileExpiry',row)
+
+    def test_missing_identity_store_and_extensions(self):
+        for meta,identities in [(RAW[BUNDLE],''),(dict(RAW[BUNDLE],PlugIns=['extension']),IDENTITIES),
+                                 (dict(RAW[BUNDLE],IsAppStoreVendable=True),IDENTITIES)]:
+            with self.assertRaises(dt.DeviceError):dt.direct_profile_choice(BUNDLE,meta,[profile()],SERIAL,identities)
+
+    def test_only_newer_exact_family(self):
+        old=profile();dt.validate_profile_replacement(old,replacement(),BUNDLE,SERIAL)
+        for key,value in [('DeveloperCertificates',[b'other']),('ProvisionedDevices',['OTHER']),
+                          ('ExpirationDate',old['ExpirationDate']),('UUID',old['UUID']),
+                          ('Entitlements',dict(old['Entitlements'],**{'aps-environment':'development'}))]:
+            changed=replacement();changed[key]=value
+            with self.subTest(key=key),self.assertRaises(dt.DeviceError):
+                dt.validate_profile_replacement(old,changed,BUNDLE,SERIAL)
+        expired=profile(NOW-timedelta(days=1))
+        dt.validate_profile_replacement(expired,replacement(),BUNDLE,SERIAL)
+
+class ProfileMutationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.old=profile();self.new=replacement()
+        self.row=dict(bundleID=BUNDLE,name='External',version='1',profileExpiry=self.old['ExpirationDate'].timestamp())
+        self.args=argparse.Namespace(action='renew',bundle=BUNDLE,approve_provisioning=True,auto_renew=False)
+        for name,mock in [('read_renewal_target',AsyncMock(return_value=(self.row,RAW[BUNDLE],[self.old]))),
+                          ('local_renewal_identities',AsyncMock(return_value=IDENTITIES)),
+                          ('prepare_profile_refresh',AsyncMock(return_value=(b'profile',self.new))),
+                          ('install_profile_refresh',AsyncMock()),('quick_install',AsyncMock()),
+                          ('library_entry',unittest.mock.Mock(return_value=None)),('emit',unittest.mock.Mock())]:
+            p=patch.object(dt,name,mock);p.start();self.addCleanup(p.stop)
+
+    async def run_renew(self):
+        await dt.renew_apps(self.args,SERIAL,None,None,None,None)
+
+    async def test_no_ipa_needed(self):
+        await self.run_renew()
+        dt.install_profile_refresh.assert_awaited_once()
+        dt.library_entry.assert_not_called()
+        dt.quick_install.assert_not_awaited()
+
+    async def test_no_fallback_after_write_or_ack_error(self):
+        dt.install_profile_refresh.side_effect=ConnectionError('readback interrupted')
+        with self.assertRaises(dt.DeviceError):await self.run_renew()
+        dt.library_entry.assert_not_called()
+        dt.quick_install.assert_not_awaited()
+
+    async def test_preflight_failure_explained(self):
+        dt.prepare_profile_refresh.side_effect=dt.DeviceError('no newer profile')
+        with self.assertRaisesRegex(dt.DeviceError,'no newer profile'):await self.run_renew()
+        dt.install_profile_refresh.assert_not_awaited()
+        dt.quick_install.assert_not_awaited()
+
+    async def test_auto_not_due(self):
+        self.args.auto_renew=True
+        with self.assertRaisesRegex(dt.DeviceError,'no longer due'):await self.run_renew()
+        dt.prepare_profile_refresh.assert_not_awaited()
+
+class ServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_profile_install_readback_no_removal(self):
+        old=profile();new=replacement()
+        lock=types.SimpleNamespace(udid=SERIAL,has_developer_mode=False)
+        @contextlib.asynccontextmanager
+        async def connection():yield lock
+        connect=AsyncMock(side_effect=lambda **kw:connection())
+        @contextlib.asynccontextmanager
+        async def proxy(lockdown):yield types.SimpleNamespace(get_apps=AsyncMock(return_value=RAW))
+        install=AsyncMock(return_value={'Status':0})
+        remove=AsyncMock()
+        @contextlib.asynccontextmanager
+        async def misagent(lockdown):yield types.SimpleNamespace(install=install,remove=remove)
+        module=types.SimpleNamespace(MisagentService=misagent)
+        listing=AsyncMock(return_value=[types.SimpleNamespace(serial=SERIAL,is_usb=True)])
+        with patch.dict(sys.modules,{'pymobiledevice3.services.misagent':module}),patch.object(dt,'read_device_profiles',AsyncMock(side_effect=[[old],[old,new]])),patch.object(dt,'local_renewal_identities',AsyncMock(return_value=IDENTITIES)),patch.object(dt,'emit'):
+            await dt.install_profile_refresh(SERIAL,BUNDLE,'1',old,b'new-profile',new,listing,connect,proxy)
+        self.assertEqual(install.await_args.args[0].getvalue(),b'new-profile')
+        remove.assert_not_awaited()

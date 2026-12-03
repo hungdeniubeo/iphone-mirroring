@@ -356,7 +356,10 @@ test("manager-renew/eligibility") {
     let unknown=ManagerApp(bundleID:"test.c",name:"Test",version:"1",librarySaved:true,renewable:true)
     let store=ManagerApp(bundleID:"test.d",name:"Store app",version:"1")
     try expect(expired.canRenew && expired.showsRenew,"expired matching app can renew")
-    try expect(!missing.canRenew && missing.showsRenew,"show disabled when original is missing")
+    try expect(!missing.canRenew && missing.showsRenew,"no compatible profile or saved IPA")
+    let direct=ManagerApp(bundleID:"test.d",name:"External",version:"1",profileExpiry:now+3600,renewable:true,profileRenewable:true,renewalMethod:"profile")
+    try expect(direct.canRenew && direct.showsRenew && direct.renewalLabel.contains("no IPA"),"profile-only without original")
+    try expect(AutoRenewPolicy.due(direct,now:Date(timeIntervalSince1970:now)),"direct renewal supports opt-in auto renewal")
     try expect(!unknown.canRenew && unknown.showsRenew,"unknown expiry must not enable renewal")
     try expect(!store.canRenew && !store.showsRenew,"no action on unrelated store app")
 }
