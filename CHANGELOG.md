@@ -1,3 +1,7 @@
+# 2.1.8
+
+- Fix false profile-only renewal rejection when Apple returns an expanded certificate authorization set. Require the installed signer(s) to remain authorized rather than requiring identical sets. If the device reports a full matching certificate fingerprint, use that exact signer; otherwise conservatively preserve all possible old signers, never guess from a certificate name or team. Apply the same directional compatibility to expiry display, stale local cache isolation, and provisioning validation; independently recheck device metadata before writing, and verify the exact replacement profile on readback. Reject truly missing signers with a specific explanation. Keep one-click Renew and existing managed IPA fallback without changing signing identity, deleting profiles or modifying app data.
+
 # 2.1.7
 
 - Fix the stale-local-profile provisioning path: if no newer compatible cached profile exists, temporarily isolate only exact-family older Xcode profiles on the Mac before the direct renewal provisioning build. Restore without overwriting newly generated files; keep original bytes and a recovery journal if interrupted or conflicting. No device profile deletion, certificate revocation, app uninstall or change to bundle ID. Based on Apple's documented automatic-signing cache refresh.

@@ -758,7 +758,7 @@ async def fresh_profile_request(work,bundle,serial,old,home=None):
                     if len(data)!=info.st_size:continue
                     snapshot.write_bytes(data)
                     value=plistlib.loads(await apple_tool(SECURITY,'cms','-D','-i',snapshot,timeout=5))
-                    if not same_profile_family(old,value,bundle,serial) or profile_date(value)>profile_date(old):continue
+                    if not (profile_preserves_authorization(value,old,bundle,serial) or profile_preserves_authorization(old,value,bundle,serial)) or profile_date(value)>profile_date(old):continue
                     # Recheck the exact file we decoded before moving it.
                     current=path.lstat()
                     if (current.st_dev,current.st_ino,current.st_size,current.st_mtime_ns)!=(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns):continue
@@ -1093,8 +1093,8 @@ def profile_family(profile,bundle,serial):
     identifier,team,grants,certs=signing_profile(profile,bundle,serial,now=datetime(1,1,1,tzinfo=timezone.utc))
     if grants.get('application-identifier')!=identifier or not TEAM_ID.fullmatch(team):
         raise DeviceError('Profile-only renewal needs an exact development App ID.')
-    # No entitlement reductions or changes to the certificate set in a
-    # profile-only refresh: the app's existing executable is NOT re-signed.
+    # Profile-only refresh never rewrites the executable. The certificate
+    # fingerprints are an authorization set, not proof of the actual signer.
     return identifier,team,grants,certs
 
 
@@ -1105,23 +1105,61 @@ def same_profile_family(left,right,bundle,serial):
         return False
 
 
-def latest_matching_profile(matches,bundle,serial=None):
+def required_signer_certificates(profile,metadata=None):
+    """Keep all possible existing signers unless the device reports an exact
+    certificate fingerprint. A team ID, certificate display name, local key
+    or cached IPA manifest alone does not prove the installed binary's signer.
+    """
+    certificates=profile.get('DeveloperCertificates')
+    if not isinstance(certificates,list) or not certificates or not all(isinstance(c,bytes) and c for c in certificates):
+        raise DeviceError('Provisioning profile contains no usable signing certificate.')
+    fingerprints={hashlib.sha1(c).hexdigest().upper() for c in certificates}
+    reported=metadata.get('SignerIdentity') if isinstance(metadata,dict) else None
+    if isinstance(reported,str):
+        # InstallationProxy may report an identity string, not a fingerprint.
+        # Never infer a certificate from a common name, which can be duplicated.
+        reported=reported.strip().upper()
+        if re.fullmatch(r'(?:[0-9A-F]{40}|[0-9A-F]{64})',reported):
+            exact={hashlib.sha1(c).hexdigest().upper() for c in certificates
+                   if reported in (hashlib.sha1(c).hexdigest().upper(),hashlib.sha256(c).hexdigest().upper())}
+            if len(exact)==1:return exact
+    return fingerprints
+
+
+def profile_preserves_authorization(old,new,bundle,serial,metadata=None):
+    """Directional compatibility: same app/team/grants, preserve signers.
+    Extra certificates in an Apple-issued profile do not invalidate an app.
+    """
+    try:
+        base=profile_family(old,bundle,serial)
+        candidate=profile_family(new,bundle,serial)
+        return base[:3]==candidate[:3] and required_signer_certificates(old,metadata)<=candidate[3]
+    except (DeviceError,ValueError,TypeError,KeyError,OverflowError):
+        return False
+
+
+def latest_matching_profile(matches,bundle,serial=None,metadata=None):
     if not matches:return None
     try:
         dates={profile_date(p) for p in matches}
-        # Multiple dates are meaningful only for demonstrably equivalent
-        # development authorizations. Preserve Unknown for conflicting profiles.
-        if len(dates)>1 and (serial is None or not all(same_profile_family(matches[0],p,bundle,serial) for p in matches)):
-            return None
-        return max(matches,key=profile_date)
+        if serial is None:
+            # Legacy callers lack the device needed to validate authorization.
+            return max(matches,key=profile_date) if len(dates)==1 else None
+        latest=max(dates)
+        for candidate in matches:
+            if profile_date(candidate)==latest and all(profile_preserves_authorization(p,candidate,bundle,serial,metadata) for p in matches):
+                return candidate
+        # Never display a newer date from a profile which may exclude the
+        # installed signer or change the original authorized capabilities.
+        return None
     except (DeviceError,ValueError,TypeError,OverflowError):
         return None
 
 
 def direct_profile_choice(bundle,metadata,profiles,serial,identities):
     matches=matching_device_profiles(bundle,metadata,profiles)
-    old=latest_matching_profile(matches,bundle,serial)
-    if old is None or not all(same_profile_family(old,p,bundle,serial) for p in matches):
+    old=latest_matching_profile(matches,bundle,serial,metadata)
+    if old is None:
         raise DeviceError('No unambiguous compatible development profile on this iPhone.')
     identifier,team,grants,certs=profile_family(old,bundle,serial)
     if not isinstance(old.get('UUID'),str) or not re.fullmatch(r'[0-9a-fA-F-]{36}',old['UUID']):
@@ -1140,9 +1178,9 @@ def direct_profile_choice(bundle,metadata,profiles,serial,identities):
     # deliberately rejects. This operation never re-signs the executable:
     # matching_device_profiles checks its reported App ID/team, and
     # validate_profile_replacement requires the exact existing profile grants
-    # and certificate set, for this device, before any write. Do not use the
-    # stricter fresh-IPA entitlement builder to gate a profile-only refresh.
-    identity=select_signing_identity(identities,certs)
+    # and required signing certificates, for this device, before any write.
+    # Do not use the fresh-IPA entitlement builder to gate a profile refresh.
+    identity=select_signing_identity(identities,required_signer_certificates(old,metadata))
     return old,team,identity
 
 
@@ -1153,7 +1191,7 @@ def annotate_profile_expiry(rows, raw, profiles, serial=None, identities=None):
             row.pop(field,None)
         bundle=row['bundleID'];metadata=raw.get(bundle,{})
         matches=matching_device_profiles(bundle,metadata,profiles)
-        old=latest_matching_profile(matches,bundle,serial)
+        old=latest_matching_profile(matches,bundle,serial,metadata)
         if old is None:continue
         row['profileExpiry']=profile_date(old).timestamp()
         if serial is not None and identities is not None:
@@ -1460,17 +1498,21 @@ def annotate_library(rows, serial):
     return rows
 
 
-def validate_profile_replacement(old,new,bundle,serial):
+def validate_profile_replacement(old,new,bundle,serial,metadata=None):
     # Validate the Apple-issued replacement for this phone again, not just
-    # a profile name, team or newer date. Equal grants and exact same
-    # certificate set preserve all possible existing code-sign identities.
+    # a profile name, team or newer date. Preserve the app's authorized
+    # signing certificate(s); additional profile certificates are harmless.
     signing_profile(new,bundle,serial)
     old_id,old_team,old_grants,old_certs=profile_family(old,bundle,serial)
     new_id,new_team,new_grants,new_certs=profile_family(new,bundle,serial)
     if (old_id,old_team)!=(new_id,new_team):
         raise DeviceError('New profile changes the original App ID or development team.')
-    if old_certs!=new_certs:
-        raise DeviceError('New profile changes the original signing certificate set. Profile-only renewal cannot re-sign an installed app.')
+    required=required_signer_certificates(old,metadata)
+    missing=required-new_certs
+    if missing:
+        if required.isdisjoint(new_certs):
+            raise DeviceError('The new Apple profile does not authorize the original signing certificate(s). Profile-only Renew cannot re-sign the installed executable. The original certificate must be included, or a verified saved IPA must be signed and installed using a compatible identity. No app was changed.')
+        raise DeviceError(f'The new profile is missing {len(missing)} of {len(required)} possible original signing certificates. The installed signer cannot be identified from the available device metadata. Renew requires all possible signers to remain authorized, or an exact device-reported certificate fingerprint. No app was changed.')
     if old_grants!=new_grants:
         raise DeviceError('New profile changes the original authorized capabilities. No profile was installed.')
     if profile_date(new)<=profile_date(old):
@@ -1479,10 +1521,10 @@ def validate_profile_replacement(old,new,bundle,serial):
         raise DeviceError('Replacement profile has no distinct valid UUID.')
 
 
-async def prepare_profile_refresh(old,team,identity,bundle,serial,repair=False):
+async def prepare_profile_refresh(old,team,identity,bundle,serial,repair=False,metadata=None):
     def compatible(candidate):
         try:
-            validate_profile_replacement(old,candidate,bundle,serial)
+            validate_profile_replacement(old,candidate,bundle,serial,metadata)
             return True
         except (DeviceError,ValueError,TypeError,KeyError):
             return False
@@ -1498,13 +1540,13 @@ async def prepare_profile_refresh(old,team,identity,bundle,serial,repair=False):
             raise DeviceError('Replacement profile exceeds size limit.')
         copy=work/'renewal.mobileprovision';copy.write_bytes(data)
         new=plistlib.loads(await apple_tool(SECURITY,'cms','-D','-i',copy))
-        if same_profile_family(old,new,bundle,serial) and profile_date(new)<=profile_date(old):
+        if profile_preserves_authorization(old,new,bundle,serial,metadata) and profile_date(new)<=profile_date(old):
             # This classification is strictly PRE-WRITE. No renewal actually
             # happened. Do not classify a failed device readback as unchanged.
             expiry=profile_date(old)
             state='still valid' if expiry>datetime.now(timezone.utc) else 'expired'
             raise ProfileNotExtended('Xcode returned the existing or an older profile after requesting a fresh one. The installed profile is '+state+'; expiry remains '+expiry.strftime('%Y-%m-%d %H:%M UTC')+'. Apple must issue a newer compatible profile. No app or device profile was changed.')
-        validate_profile_replacement(old,new,bundle,serial)
+        validate_profile_replacement(old,new,bundle,serial,metadata)
         return data,new
 
 
@@ -1540,9 +1582,11 @@ async def install_profile_refresh(serial,bundle,version,old,data,new,list_device
         if row is None or row['version']!=version:
             raise DeviceError('Installed app version changed. Nothing was renewed.')
         current,_,_=direct_profile_choice(bundle,raw[bundle],profiles,serial,await local_renewal_identities())
-        if not same_profile_family(old,current,bundle,serial) or profile_date(current)!=profile_date(old):
+        if not same_profile_family(old,current,bundle,serial) or profile_date(current)!=profile_date(old) or old.get('UUID')!=current.get('UUID'):
             raise DeviceError('Installed profile changed during provisioning. Refresh before renewing.')
-        validate_profile_replacement(current,new,bundle,serial)
+        # Re-evaluate the device's current signer evidence before any write.
+        # Never rely solely on the metadata from the earlier Xcode request.
+        validate_profile_replacement(current,new,bundle,serial,raw[bundle])
         choose_usb(await asyncio.wait_for(list_devices(),5),serial)
         emit('progress',text='Installing only the new provisioning profile over USB…')
         # From this point on there is NO automatic reinstall/fallback: an
@@ -1553,9 +1597,9 @@ async def install_profile_refresh(serial,bundle,version,old,data,new,list_device
         installed=next((p for p in readback if isinstance(p,dict) and p.get('UUID')==new['UUID']),None)
         if installed is None:
             raise DeviceError('iOS accepted the profile but its readback could not be verified. Refresh before trying again.')
-        validate_profile_replacement(old,installed,bundle,serial)
-        if profile_date(installed)!=profile_date(new):
-            raise DeviceError('Replacement expiry differs on the device. Refresh before retrying.')
+        validate_profile_replacement(old,installed,bundle,serial,raw[bundle])
+        if not same_profile_family(new,installed,bundle,serial) or profile_date(installed)!=profile_date(new):
+            raise DeviceError('Replacement profile differs on the device. Refresh before retrying.')
         # Old profiles are deliberately not removed. Matching equivalent
         # profiles display the latest authorization; actual launch is iOS's decision.
         emit('progress',text='New profile verified on iPhone · app was not reinstalled.')
@@ -1578,7 +1622,7 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
                 old,team,identity=direct_profile_choice(bundle,metadata,profiles,serial,await local_renewal_identities())
                 attempted_profile=True
                 data,new=await prepare_profile_refresh(old,team,identity,bundle,serial,
-                    repair=getattr(args,'repair_profile_folder',False) and not getattr(args,'auto_renew',False))
+                    repair=getattr(args,'repair_profile_folder',False) and not getattr(args,'auto_renew',False),metadata=metadata)
             except (XcodeAccountRequired,ProfileFolderRepairRequired,ProfileNotExtended):
                 # Pre-write: an IPA cannot fix a rejected login or an
                 # unchanged Apple expiry. Do not attempt redundant signing.
@@ -1595,7 +1639,7 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
                 matches=matching_device_profiles(bundle,metadata,profiles)
                 # Reject a cached signature that no longer corresponds to the
                 # actual device profile. A different key could break data access.
-                current=latest_matching_profile(matches,bundle,serial)
+                current=latest_matching_profile(matches,bundle,serial,metadata)
                 if current is None:
                     raise DeviceError('Current signing profile could not be verified.')
                 identifier,team,_,certs=profile_family(current,bundle,serial)
@@ -1604,7 +1648,7 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
                 # Xcode may have changed the device state while preparing;
                 # re-read it before falling back to the existing signing flow.
                 fresh,fresh_meta,fresh_profiles=await read_renewal_target(serial,bundle,list_devices,connect,proxy_type)
-                fresh_profile=latest_matching_profile(matching_device_profiles(bundle,fresh_meta,fresh_profiles),bundle,serial)
+                fresh_profile=latest_matching_profile(matching_device_profiles(bundle,fresh_meta,fresh_profiles),bundle,serial,fresh_meta)
                 if fresh['version']!=row['version'] or fresh['profileExpiry']!=row['profileExpiry'] or fresh_profile is None or not same_profile_family(current,fresh_profile,bundle,serial):
                     raise DeviceError('App or profile changed during provisioning. Refresh before retrying.')
                 emit('progress',text='Direct profile refresh unavailable · using matching cached IPA…')

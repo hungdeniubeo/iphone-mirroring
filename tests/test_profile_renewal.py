@@ -79,6 +79,44 @@ class ProfileRenewalTests(unittest.TestCase):
         row=dt.annotate_profile_expiry(dt.normalize_apps(RAW),RAW,[profile(),new],SERIAL,IDENTITIES)[0]
         self.assertNotIn('profileExpiry',row)
 
+    def test_added_certificates_are_compatible_and_expiry_refreshes(self):
+        old=profile();new=replacement()
+        new['DeveloperCertificates']=[b'additional certificate',CERT]
+        dt.validate_profile_replacement(old,new,BUNDLE,SERIAL)
+        # The prior profile remains on the device. Its certificate set is a
+        # subset of the new one, so the date must not become Unknown.
+        for profiles in ([old,new],[new,old]):
+            row=dt.annotate_profile_expiry(dt.normalize_apps(RAW),RAW,profiles,SERIAL,IDENTITIES)[0]
+            self.assertEqual(row['profileExpiry'],new['ExpirationDate'].timestamp())
+            self.assertTrue(row['profileRenewable'])
+            chosen,_,identity=dt.direct_profile_choice(BUNDLE,RAW[BUNDLE],profiles,SERIAL,IDENTITIES)
+            self.assertEqual(chosen['UUID'],new['UUID'])
+            self.assertEqual(identity,FINGERPRINT)
+
+    def test_removed_certificates_require_exact_signer_evidence(self):
+        old=profile();old['DeveloperCertificates']=[CERT,b'other old certificate']
+        new=replacement()
+        for metadata in (None,dict(RAW[BUNDLE],SignerIdentity='Apple Development: Test (TESTTEAM01)'),
+                         dict(RAW[BUNDLE],SignerIdentity='F'*40)):
+            with self.assertRaisesRegex(dt.DeviceError,'missing 1 of 2'):
+                dt.validate_profile_replacement(old,new,BUNDLE,SERIAL,metadata)
+        for fingerprint in (FINGERPRINT,dt.hashlib.sha256(CERT).hexdigest()):
+            meta=dict(RAW[BUNDLE],SignerIdentity=fingerprint)
+            dt.validate_profile_replacement(old,new,BUNDLE,SERIAL,meta)
+            row=dt.annotate_profile_expiry(dt.normalize_apps({BUNDLE:meta}),{BUNDLE:meta},[old,new],SERIAL,IDENTITIES)[0]
+            self.assertTrue(row['profileRenewable'])
+            self.assertEqual(row['profileExpiry'],new['ExpirationDate'].timestamp())
+        missing=dict(RAW[BUNDLE],SignerIdentity=dt.hashlib.sha1(b'other old certificate').hexdigest())
+        with self.assertRaisesRegex(dt.DeviceError,'does not authorize'):
+            dt.validate_profile_replacement(old,new,BUNDLE,SERIAL,missing)
+
+    def test_same_name_or_team_does_not_authorize_different_certificate(self):
+        old=profile();new=replacement()
+        new['DeveloperCertificates']=[b'new but different certificate']
+        with self.assertRaisesRegex(dt.DeviceError,'does not authorize'):
+            dt.validate_profile_replacement(old,new,BUNDLE,SERIAL,dict(RAW[BUNDLE],SignerIdentity='Apple Development: Test (TESTTEAM01)'))
+        self.assertIsNone(dt.latest_matching_profile([old,new],BUNDLE,SERIAL,RAW[BUNDLE]))
+
     def test_missing_identity_store_and_extensions(self):
         for meta,identities in [(RAW[BUNDLE],''),(dict(RAW[BUNDLE],PlugIns=['extension']),IDENTITIES),
                                  (dict(RAW[BUNDLE],IsAppStoreVendable=True),IDENTITIES)]:
@@ -160,6 +198,8 @@ class ProfileMutationTests(unittest.IsolatedAsyncioTestCase):
 class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_profile_install_readback_no_removal(self):
         old=profile();new=replacement()
+        # Exercise actual profile installation/readback with expanded certs.
+        new['DeveloperCertificates']=[CERT,b'additional development certificate']
         lock=types.SimpleNamespace(udid=SERIAL,has_developer_mode=False)
         @contextlib.asynccontextmanager
         async def connection():yield lock
@@ -176,3 +216,6 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             await dt.install_profile_refresh(SERIAL,BUNDLE,'1',old,b'new-profile',new,listing,connect,proxy)
         self.assertEqual(install.await_args.args[0].getvalue(),b'new-profile')
         remove.assert_not_awaited()
+        row=dt.annotate_profile_expiry(dt.normalize_apps(RAW),RAW,[old,new],SERIAL,IDENTITIES)[0]
+        self.assertEqual(row['profileExpiry'],new['ExpirationDate'].timestamp())
+        self.assertTrue(row['profileRenewable'])
