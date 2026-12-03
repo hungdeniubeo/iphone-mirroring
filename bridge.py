@@ -354,10 +354,11 @@ def process_metrics(rows):
         pid=row.get('pid');name=row.get('name')
         if type(pid) is not int or pid<0 or not isinstance(name,str):continue
         cpu=row.get('cpuUsage');memory=row.get('physFootprint')
-        cpu=float(cpu) if type(cpu) in (int,float) and math.isfinite(cpu) and 0<=cpu<=100000 else None
+        cpu=float(cpu) if type(cpu) in (int,float) and 0<=cpu<=100000 and math.isfinite(cpu) else None
         memory=memory if type(memory) is int and 0<=memory<2**63 else None
         if cpu is None and memory is None:continue
-        result.append(dict(pid=pid,name=name[:120],cpu=cpu,memory=memory))
+        name=''.join(c if c.isprintable() else ' ' for c in name[:120])
+        result.append(dict(pid=pid,name=name,cpu=cpu,memory=memory))
     return sorted(result,key=lambda x:(-(x['cpu'] or 0),-(x['memory'] or 0),x['pid']))[:100]
 
 

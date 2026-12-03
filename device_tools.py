@@ -1395,6 +1395,9 @@ def validate_backup(archive,serial,bundle,version):
 async def restore_documents_backup(afc,source,serial,bundle,version):
     # Validate all bytes and paths before creating any remote file. Restore
     # only into the same app/version on the same iPhone; no destructive merge.
+    source=Path(source)
+    if source.is_symlink() or not source.is_file() or source.stat().st_size>BACKUP_LIMIT+16*1024**2:
+        raise DeviceError('Choose a valid local backup ZIP within the size limit.')
     with zipfile.ZipFile(source) as archive,tempfile.TemporaryDirectory(prefix='iphonemirror-restore-') as temp:
         entries=validate_backup(archive,serial,bundle,version)
         local=Path(temp)
@@ -1465,6 +1468,7 @@ async def crash_operation(lockdown,args):
                     if visited>=1500:break
                     visited+=1
                     try:
+                        if not isinstance(name,str) or '/' in name:continue
                         path=safe_remote_path('crash',directory+'/'+name)
                         info=await asyncio.wait_for(afc.stat(path),3)
                         if info.get('st_ifmt')=='S_IFDIR' and depth<2:
@@ -1491,7 +1495,7 @@ async def crash_operation(lockdown,args):
                 local=Path(temp)/'report'
                 await download_remote(afc,'crash',path,local)
                 with local.open('rb') as stream:
-                    data=stream.read(1024**2)
+                    data=stream.read(256*1024)
                 text=data.decode('utf-8',errors='replace')
                 if size>len(data):text+='\n\n[Preview truncated; export for the complete report.]'
                 emit('crash',text=text)

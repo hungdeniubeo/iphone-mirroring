@@ -487,6 +487,7 @@ private final class MirrorPhoneStage:NSView {
         controlButtons.forEach{$0.isEnabled=on}
         if !on {captureEpoch+=1;captureTask?.cancel();captureTask=nil;captureBusy=false;stopNativeAudio();systemActionEpoch+=1;systemActionBusy=false}
         quickButtons.forEach{$0.isEnabled=on && !systemActionBusy}
+        deviceManager?.setPerformanceConnection(on ? api:nil)
         refreshCaptureButton(available:on)
     }
     private func refreshCaptureButton(available:Bool) {
@@ -838,7 +839,7 @@ private final class MirrorPhoneStage:NSView {
     @objc private func showDeviceManager(_ sender:Any?) {
         guard window.attachedSheet==nil else{return}
         if deviceManager==nil {deviceManager=DeviceManager()}
-        deviceManager?.performanceAPI=connected ? api:nil
+        deviceManager?.setPerformanceConnection(connected ? api:nil)
         deviceManager?.autoAllowed={[weak self] in guard let self=self else{return false};return self.connected && !self.closing && !self.recording && !self.phone.playingTouches && !self.phone.recordingTouches}
         deviceManager?.show(in:window)
     }

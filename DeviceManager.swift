@@ -145,7 +145,10 @@ private struct ManagerEvent: Decodable {
     private var autoButton:NSButton!,duplicateButton:NSButton!,backupButton:NSButton!,crashButton:NSButton!,performanceButton:NSButton!
     private let signedCount=NSTextField(labelWithString:"—"),dueCount=NSTextField(labelWithString:"—"),readyCount=NSTextField(labelWithString:"—"),autoStatus=NSTextField(labelWithString:"Auto Renew is off by default")
     private var crashPreview="", performanceTask:URLSessionDataTask?
-    private var performanceWindow:NSPanel?, performanceText:NSTextView?, performanceTimer:Timer?
+    private var appWorkspaceViews=[NSView]()
+    private var performancePane:ManagerCard?,performanceTable:NSTableView?,performanceTimer:Timer?
+    private var performanceEpoch=0
+    private let perfCPU=NSTextField(labelWithString:"—"),perfRAM=NSTextField(labelWithString:"—"),perfCount=NSTextField(labelWithString:"—"),perfStatus=NSTextField(labelWithString:"Waiting for sample")
     private var performanceRows=[ManagerProcess]()
     var hasActiveRenewal:Bool {!renewingBundles.isEmpty}
     private var remoteFiles=[ManagerRemoteFile](), remoteMore=false
@@ -240,16 +243,16 @@ private struct ManagerEvent: Decodable {
         crashButton=button("Crash Logs…",NSRect(x:12,y:50,width:200,height:30),#selector(openCrashLogs(_:)),icon:"doc.text.magnifyingglass")
         performanceButton=button("Performance Monitor…",NSRect(x:12,y:12,width:200,height:30),#selector(openPerformance(_:)),icon:"waveform.path.ecg")
         for v in [backupButton!,crashButton!,performanceButton!] {tools.addSubview(v)}
-        let listCard=ManagerCard(frame:NSRect(x:260,y:64,width:680,height:510));root.addSubview(listCard)
+        let listCard=ManagerCard(frame:NSRect(x:260,y:64,width:680,height:510));root.addSubview(listCard);appWorkspaceViews.append(listCard)
         for (index,item) in [("Signed apps",signedCount),("Due in 24h",dueCount),("Renew ready",readyCount)].enumerated() {
             let x=278+index*216
-            let metric=ManagerCard(frame:NSRect(x:x,y:506,width:212,height:52));root.addSubview(metric)
+            let metric=ManagerCard(frame:NSRect(x:x,y:506,width:212,height:52));root.addSubview(metric);appWorkspaceViews.append(metric)
             _ = caption(item.0,NSRect(x:12,y:31,width:188,height:15),in:metric)
             label(item.1,NSRect(x:12,y:5,width:188,height:24),21,weight:.semibold)
             metric.addSubview(item.1)
         }
         let listTitle=NSTextField(labelWithString:"Installed apps")
-        label(listTitle,NSRect(x:278,y:465,width:180,height:23),17,weight:.semibold);root.addSubview(listTitle)
+        label(listTitle,NSRect(x:278,y:465,width:180,height:23),17,weight:.semibold);root.addSubview(listTitle);appWorkspaceViews.append(listTitle)
         filter.addItems(withTitles:["All apps","Signed","Expiring","Expired","IPA library","Expiry order"]);filter.target=self;filter.action=#selector(searchChanged(_:));filter.toolTip="Filter apps or sort by expiry (earliest first)"
         label(countLabel,NSRect(x:778,y:469,width:144,height:19),11,weight:.medium,secondary:true);countLabel.alignment = .right
         search.placeholderString="Search apps, bundle IDs or versions";search.sendsSearchStringImmediately=true
@@ -281,6 +284,7 @@ private struct ManagerEvent: Decodable {
         removeButton.toolTip="Uninstall the selected application after confirmation"
         doneButton=button("Done",NSRect(x:854,y:12,width:86,height:30),#selector(done(_:)))
         for v in [refreshButton!,drop,countLabel,filter,search,scroll,emptyList,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,status,progress,errorButton!,removeButton!,doneButton!] as [NSView] {root.addSubview(v)}
+        appWorkspaceViews += [countLabel,filter,search,scroll,emptyList,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus]
         table.dataSource=self;table.delegate=self
         updateFilteredApps(preserveSelection:false)
     }
@@ -292,23 +296,27 @@ private struct ManagerEvent: Decodable {
         batteryTimer=timer;RunLoop.main.add(timer,forMode:.common)
     }
     private func syncControls(){
+        let appsVisible=performancePane==nil
         refreshButton.isEnabled = !busy;chooseButton.isEnabled = !busy;doneButton.isEnabled = !busy
-        setupButton.isEnabled = !busy;advancedButton.isEnabled = !busy;drop.allowed = !busy;search.isEnabled = !busy
+        setupButton.isEnabled = !busy;advancedButton.isEnabled = !busy;drop.allowed = !busy;search.isEnabled = !busy && appsVisible
         errorButton.isHidden=lastFailure==nil;errorButton.isEnabled = !busy && lastFailure != nil
         quickButton.isEnabled=canChangeIPA
         quickButton.toolTip=preparedForManualInstall ? "Install the signed copy you just saved":"Automatically provision, sign and install the selected IPA on this iPhone"
-        filter.isEnabled = !busy;libraryButton.isEnabled = !busy
-        renewButton.isEnabled = !busy && device != nil && selectedApp?.canRenew==true
+        filter.isEnabled = !busy && appsVisible;libraryButton.isEnabled = !busy && appsVisible
+        renewButton.isEnabled = !busy && appsVisible && device != nil && selectedApp?.canRenew==true
         renewButton.toolTip=renewButton.isEnabled ? "Renew using the saved original and original signing identity":"Save an original with Quick Install and refresh a known profile first"
-        renewAllButton.isEnabled = !busy && device != nil && !renewableApps.isEmpty
-        removeButton.isEnabled = !busy && device != nil && selectedApp != nil
+        renewAllButton.isEnabled = !busy && appsVisible && device != nil && !renewableApps.isEmpty
+        removeButton.isEnabled = !busy && appsVisible && device != nil && selectedApp != nil
         removeButton.toolTip=selectedApp.map{"Remove \($0.name) (\($0.bundleID)) after confirmation"} ?? "Select an installed app first"
-        duplicateButton.isEnabled = !busy && device != nil && selectedApp?.librarySaved==true
-        backupButton.isEnabled = !busy && device != nil && selectedApp != nil
+        duplicateButton.isEnabled = !busy && appsVisible && device != nil && selectedApp?.librarySaved==true
+        duplicateButton.toolTip=duplicateButton.isEnabled ? "Install a separate copy of the selected saved IPA":"Select an app whose original IPA was saved by Quick Install"
+        backupButton.isEnabled = !busy && appsVisible && device != nil && selectedApp != nil
+        backupButton.toolTip="Back up or restore the selected app’s shared Documents"
         crashButton.isEnabled = !busy && device != nil
-        performanceButton.isEnabled = !busy && device != nil && performanceAPI != nil
+        performanceButton.title=appsVisible ? "Performance Monitor…":"Back to Apps"
+        performanceButton.isEnabled = !busy && (!appsVisible || (device != nil && performanceAPI != nil))
         let key=autoSelectionKey
-        autoButton.isEnabled = !busy && key != nil && (selectedApp?.canRenew==true || (key.map{Self.autoConsent.contains($0)} ?? false))
+        autoButton.isEnabled = !busy && appsVisible && key != nil && (selectedApp?.canRenew==true || (key.map{Self.autoConsent.contains($0)} ?? false))
         autoButton.state = key.map{Self.autoConsent.contains($0)}==true ? .on:.off
         let last=UserDefaults.standard.string(forKey:Self.resultKey)
         autoStatus.stringValue=last ?? "Opt in per app · renew when due in 24h"
@@ -352,13 +360,16 @@ private struct ManagerEvent: Decodable {
         signedCount.stringValue=device==nil ? "—":String(apps.filter{$0.knownExpiry != nil}.count)
         dueCount.stringValue=device==nil ? "—":String(apps.filter{app in app.knownExpiry.map{$0<=Date().timeIntervalSince1970+86400} ?? false}.count)
         readyCount.stringValue=device==nil ? "—":String(renewableApps.count)
+        signedCount.textColor = .labelColor;dueCount.textColor=dueCount.stringValue=="0" || device==nil ? .labelColor:.systemOrange
+        readyCount.textColor=renewableApps.isEmpty ? .labelColor:.systemGreen
         countLabel.stringValue=visibleApps.count==apps.count ? "\(apps.count) apps":"\(visibleApps.count) of \(apps.count) apps"
-        emptyList.isHidden = !visibleApps.isEmpty
+        emptyList.isHidden = performancePane != nil || !visibleApps.isEmpty
         emptyList.stringValue=device==nil ? "Connect an iPhone to see its apps.":(apps.isEmpty ? "No installed user apps":"No apps match your search")
         syncControls()
     }
-    func numberOfRows(in tableView:NSTableView)->Int {visibleApps.count}
+    func numberOfRows(in tableView:NSTableView)->Int {tableView === performanceTable ? performanceRows.count:visibleApps.count}
     func tableView(_ tableView:NSTableView,viewFor tableColumn:NSTableColumn?,row:Int)->NSView? {
+        if tableView === performanceTable {return performanceCell(tableColumn,row:row)}
         guard visibleApps.indices.contains(row),let column=tableColumn else{return nil}
         let app=visibleApps[row],width=max(1,column.width)
         let cell=NSTableCellView(frame:NSRect(x:0,y:0,width:width,height:table.rowHeight))
@@ -403,7 +414,8 @@ private struct ManagerEvent: Decodable {
         }
         let icon=symbol("app",NSRect(x:6,y:8,width:28,height:28),size:22)
         if let encoded=app.iconPNG,let data=Data(base64Encoded:encoded),data.count<=131072,let image=NSImage(data:data){icon.image=image;icon.contentTintColor=nil}
-        let name=NSTextField(labelWithString:app.name),bundle=NSTextField(labelWithString:app.bundleID)
+        let autoEnabled=device.map{Self.autoConsent.contains(AutoRenewPolicy.key(device:$0.id,bundle:app.bundleID))} ?? false
+        let name=NSTextField(labelWithString:app.name),bundle=NSTextField(labelWithString:(autoEnabled ? "Auto Renew · ":"")+app.bundleID)
         label(name,NSRect(x:44,y:24,width:max(0,width-50),height:17),12,weight:.medium)
         label(bundle,NSRect(x:44,y:7,width:max(0,width-50),height:14),10,secondary:true)
         name.autoresizingMask = [.width];bundle.autoresizingMask = [.width]
@@ -411,7 +423,7 @@ private struct ManagerEvent: Decodable {
         cell.addSubview(icon);cell.addSubview(name);cell.addSubview(bundle);cell.textField=name;cell.imageView=icon
         return cell
     }
-    func tableViewSelectionDidChange(_ notification:Notification){syncControls()}
+    func tableViewSelectionDidChange(_ notification:Notification){if notification.object as? NSTableView === table {syncControls()}}
     @objc private func openLibrary(_ sender:Any?) {
         guard !busy else{return}
         let url=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/iPhoneMirror Unified/IPA Library",isDirectory:true)
@@ -473,7 +485,7 @@ private struct ManagerEvent: Decodable {
         return true
     }
     private func pollBattery(){
-        guard panel.isVisible,!busy,lastFailure==nil,let target=device else{return}
+        guard panel.isVisible,!busy,performancePane==nil,lastFailure==nil,let target=device else{return}
         run("battery",arguments:["--device",target.id]){[weak self] ok in
             if ok{self?.status.stringValue="Battery updated";self?.attemptAutoRenewal()}else{self?.invalidateDevice()}
         }
@@ -495,10 +507,10 @@ private struct ManagerEvent: Decodable {
             guard alert.runModal() == .alertFirstButtonReturn else{syncControls();return}
             if !allowed.contains(key){allowed.append(key)}
         }
-        UserDefaults.standard.set(allowed,forKey:Self.autoKey);syncControls()
+        UserDefaults.standard.set(allowed,forKey:Self.autoKey);table.reloadData();syncControls()
     }
     private func attemptAutoRenewal(){
-        guard !busy,autoAllowed(),NSApp.modalWindow==nil,let target=device else{return}
+        guard !busy,performancePane==nil,autoAllowed(),NSApp.modalWindow==nil,let target=device else{return}
         let allowed=Set(Self.autoConsent)
         let defaults=UserDefaults.standard
         var attempts=defaults.stringArray(forKey:Self.attemptKey) ?? []
@@ -576,46 +588,89 @@ private struct ManagerEvent: Decodable {
             }
         }
     }
+    func setPerformanceConnection(_ api:NativeAPI?){
+        if performanceAPI !== api {stopPerformance();performanceAPI=api;syncControls()}
+    }
     @objc private func openPerformance(_ sender:Any?){
-        guard !busy,let target=device,performanceAPI != nil else{return}
-        stopPerformance()
-        let w=NSPanel(contentRect:NSRect(x:0,y:0,width:660,height:460),styleMask:[.titled,.closable,.resizable,.utilityWindow],backing:.buffered,defer:false)
-        w.title="Performance Monitor · "+target.name;w.isReleasedWhenClosed=false;w.hidesOnDeactivate=false
-        let root=NSView(frame:NSRect(x:0,y:0,width:660,height:460))
-        let title=NSTextField(labelWithString:"iPhone process usage")
-        label(title,NSRect(x:18,y:416,width:620,height:25),20,weight:.semibold);title.autoresizingMask=[.width,.minYMargin];root.addSubview(title)
-        let hint=NSTextField(labelWithString:"CPU: % of one core · RAM: physical footprint · refresh every 5 seconds")
-        label(hint,NSRect(x:18,y:394,width:624,height:18),11,secondary:true);hint.autoresizingMask=[.width,.minYMargin];root.addSubview(hint)
-        let scroll=NSScrollView(frame:NSRect(x:18,y:18,width:624,height:366));scroll.hasVerticalScroller=true;scroll.autoresizingMask=[.width,.height]
-        let text=NSTextView(frame:scroll.bounds);text.isEditable=false;text.isSelectable=true;text.font = .monospacedSystemFont(ofSize:12,weight:.regular);text.autoresizingMask=[.width];text.string="Reading iPhone telemetry…"
-        scroll.documentView=text;root.addSubview(scroll);w.contentView=root
-        performanceWindow=w;performanceText=text;w.center();w.makeKeyAndOrderFront(nil)
+        guard !busy else{return}
+        if performancePane != nil {stopPerformance();return}
+        guard let target=device,performanceAPI != nil else{return}
+        makePerformancePane()
         samplePerformance(target.id)
         let timer=Timer(timeInterval:5,repeats:true){[weak self] _ in DispatchQueue.main.async{self?.samplePerformance(target.id)}}
         performanceTimer=timer;RunLoop.main.add(timer,forMode:.common)
     }
+    private func makePerformancePane(){
+        guard let root=panel.contentView,performancePane==nil else{return}
+        let pane=ManagerCard(frame:NSRect(x:260,y:64,width:680,height:510))
+        let title=NSTextField(labelWithString:"Performance Monitor")
+        label(title,NSRect(x:18,y:458,width:390,height:28),21,weight:.semibold);pane.addSubview(title)
+        _ = caption("Live iPhone process telemetry · CPU % of one core · RAM footprint",NSRect(x:18,y:437,width:644,height:18),in:pane)
+        let back=button("Back to Apps",NSRect(x:528,y:458,width:134,height:30),#selector(backToApps(_:)),icon:"chevron.left")
+        pane.addSubview(back)
+        for (index,item) in [("Top CPU",perfCPU),("Highest RAM",perfRAM),("Processes shown",perfCount)].enumerated() {
+            let card=ManagerCard(frame:NSRect(x:18+index*216,y:357,width:212,height:66))
+            _ = caption(item.0,NSRect(x:12,y:42,width:188,height:15),in:card)
+            label(item.1,NSRect(x:12,y:9,width:188,height:28),20,weight:.semibold);card.addSubview(item.1);pane.addSubview(card)
+            item.1.stringValue="—";item.1.toolTip=nil
+        }
+        let scroll=NSScrollView(frame:NSRect(x:18,y:54,width:644,height:291))
+        scroll.hasVerticalScroller=true;scroll.autohidesScrollers=true;scroll.borderType = .noBorder;scroll.drawsBackground=false
+        let list=NSTableView();list.headerView=NSTableHeaderView();list.style = .inset;list.rowHeight=34;list.intercellSpacing=NSSize(width:6,height:2)
+        list.usesAlternatingRowBackgroundColors=true;list.backgroundColor = .clear;list.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        for (id,title,width) in [("process","Process",330.0),("pid","PID",74.0),("cpu","CPU",94.0),("ram","RAM",110.0)] {
+            let col=NSTableColumn(identifier:NSUserInterfaceItemIdentifier(id));col.title=title;col.width=CGFloat(width);list.addTableColumn(col)
+        }
+        performanceRows=[];performanceTable=list;list.dataSource=self;list.delegate=self;scroll.documentView=list;pane.addSubview(scroll)
+        label(perfStatus,NSRect(x:18,y:17,width:644,height:22),11,secondary:true);perfStatus.stringValue="Waiting for iPhone telemetry…";pane.addSubview(perfStatus)
+        appWorkspaceViews.forEach{$0.isHidden=true};root.addSubview(pane);performancePane=pane;syncControls()
+    }
+    private func performanceCell(_ column:NSTableColumn?,row:Int)->NSView? {
+        guard performanceRows.indices.contains(row),let column=column else{return nil}
+        let p=performanceRows[row],id=column.identifier.rawValue
+        let cell=NSTableCellView(frame:NSRect(x:0,y:0,width:column.width,height:34))
+        let content:String
+        switch id {
+        case "process":content=p.name
+        case "pid":content=String(p.pid)
+        case "cpu":content=p.cpu.map{String(format:"%.1f%%",$0)} ?? "—"
+        default:content=p.memory.map{ByteCountFormatter.string(fromByteCount:$0,countStyle:.memory)} ?? "—"
+        }
+        let field=NSTextField(labelWithString:content)
+        label(field,NSRect(x:6,y:8,width:max(0,column.width-12),height:18),12,weight:id=="process" ? .medium:.regular,secondary:id != "process")
+        if id=="cpu",(p.cpu ?? 0)>=80 {field.textColor = .systemOrange}
+        if id != "process" {field.alignment = .right}
+        field.autoresizingMask=[.width];field.toolTip=content;cell.addSubview(field);cell.textField=field;return cell
+    }
+    @objc private func backToApps(_ sender:Any?){stopPerformance()}
     private func stopPerformance(){
-        performanceTimer?.invalidate();performanceTimer=nil;performanceTask?.cancel();performanceTask=nil
-        performanceWindow?.close();performanceWindow=nil;performanceText=nil
+        performanceEpoch+=1;performanceTimer?.invalidate();performanceTimer=nil;performanceTask?.cancel();performanceTask=nil
+        guard let pane=performancePane else{return}
+        performancePane=nil;performanceTable=nil;performanceRows=[];pane.removeFromSuperview()
+        appWorkspaceViews.forEach{$0.isHidden=false};emptyList.isHidden = !visibleApps.isEmpty;syncControls()
     }
     private func samplePerformance(_ deviceID:String){
-        guard panel.isVisible,performanceWindow?.isVisible==true,device?.id==deviceID else{stopPerformance();return}
+        guard panel.isVisible,performancePane != nil,device?.id==deviceID else{stopPerformance();return}
         guard !busy,performanceTask==nil,let api=performanceAPI else{return}
+        let epoch=performanceEpoch
         performanceTask=api.send("/native-performance",method:"POST",timeout:22){[weak self] result in DispatchQueue.main.async{
-            guard let self=self,self.performanceWindow?.isVisible==true,self.device?.id==deviceID else{return}
+            guard let self=self,self.performanceEpoch==epoch,self.performancePane != nil,self.device?.id==deviceID else{return}
             self.performanceTask=nil
             do {
                 let sample=try JSONDecoder().decode(ManagerPerformance.self,from:result.get())
                 guard sample.deviceID==deviceID else{throw APIError(message:"Connected iPhone changed")}
                 self.performanceRows=sample.processes
-                var lines=["PID     CPU %       RAM         Process","────────────────────────────────────────────────────────"]
-                for p in sample.processes {
-                    let cpu=p.cpu.map{String(format:"%7.1f",$0)} ?? "      —"
-                    let ram=p.memory.map{ByteCountFormatter.string(fromByteCount:$0,countStyle:.memory)} ?? "—"
-                    lines.append(String(format:"%6d  ",p.pid)+cpu+"   "+ram.padding(toLength:11,withPad:" ",startingAt:0)+" "+p.name)
-                }
-                self.performanceText?.string=lines.joined(separator:"\n")
-            }catch{self.performanceText?.string="Telemetry unavailable on this iOS/device or connection.\n"+error.localizedDescription}
+                let cpu=sample.processes.filter{$0.cpu != nil}.max{($0.cpu ?? 0)<($1.cpu ?? 0)}
+                let ram=sample.processes.filter{$0.memory != nil}.max{($0.memory ?? 0)<($1.memory ?? 0)}
+                self.perfCPU.stringValue=cpu?.cpu.map{String(format:"%.1f%%",$0)} ?? "—";self.perfCPU.toolTip=cpu?.name
+                self.perfRAM.stringValue=ram?.memory.map{ByteCountFormatter.string(fromByteCount:$0,countStyle:.memory)} ?? "—";self.perfRAM.toolTip=ram?.name
+                self.perfCount.stringValue=String(sample.processes.count)
+                self.perfStatus.stringValue="Last sample · "+DateFormatter.localizedString(from:Date(),dateStyle:.none,timeStyle:.medium)+" · refresh every 5 seconds"
+            }catch{
+                self.performanceRows=[];self.perfCPU.stringValue="—";self.perfRAM.stringValue="—";self.perfCount.stringValue="—";self.perfCPU.toolTip=nil;self.perfRAM.toolTip=nil
+                self.perfStatus.stringValue="Telemetry unavailable · \(error.localizedDescription)"
+            }
+            self.perfStatus.toolTip=self.perfStatus.stringValue;self.performanceTable?.reloadData()
         }}
     }
     @objc private func cameraFiles(_ sender:Any?){
@@ -692,7 +747,7 @@ private struct ManagerEvent: Decodable {
     @objc private func refreshAction(_ sender:Any?){refresh()}
     private func refresh(note:String?=nil){
         guard !busy else{return}
-        device=nil;apps=[];clearDeviceMetrics();updateFilteredApps(preserveSelection:false);deviceLabel.stringValue="Checking USB…";detailLabel.stringValue="Unlock and trust if prompted."
+        stopPerformance();device=nil;apps=[];clearDeviceMetrics();updateFilteredApps(preserveSelection:false);deviceLabel.stringValue="Checking USB…";detailLabel.stringValue="Unlock and trust if prompted."
         run("snapshot",arguments:["--icons"]){[weak self] ok in
             guard let self=self else{return}
             if ok, self.device != nil {self.status.stringValue=note.map{$0+" · \(self.apps.count) user apps"} ?? "\(self.apps.count) user apps"}
@@ -905,7 +960,7 @@ private struct ManagerEvent: Decodable {
         for field in [batteryLabel,storageLabel,modeLabel]{field.stringValue="—";field.toolTip=nil}
         deviceLabel.toolTip=nil;detailLabel.toolTip=nil
     }
-    private func invalidateDevice(){device=nil;apps=[];clearDeviceMetrics();updateFilteredApps(preserveSelection:false);deviceLabel.stringValue="Refresh required";detailLabel.stringValue="Check iPhone and refresh.";detailLabel.toolTip="Check the iPhone before retrying a change."}
+    private func invalidateDevice(){stopPerformance();device=nil;apps=[];clearDeviceMetrics();updateFilteredApps(preserveSelection:false);deviceLabel.stringValue="Refresh required";detailLabel.stringValue="Check iPhone and refresh.";detailLabel.toolTip="Check the iPhone before retrying a change."}
     private func apply(_ event:ManagerEvent){
         switch event.event {
         case "progress":
@@ -1101,6 +1156,19 @@ private struct ManagerEvent: Decodable {
         filter.selectItem(at:3);updateFilteredApps();checks.append(("manager-expired-filter",visibleApps.map{$0.bundleID}==["test.b"]))
         filter.selectItem(at:5);updateFilteredApps();checks.append(("manager-expiry-sort",visibleApps.map{$0.bundleID}==["test.b","test.a","test.c"]))
         filter.selectItem(at:0);updateFilteredApps()
+        makePerformancePane()
+        if let pane=performancePane {
+            checks.append(("manager-performance-integrated",pane.superview === root && root.bounds.contains(pane.frame) && appWorkspaceViews.allSatisfy{$0.isHidden}))
+            checks.append(("manager-performance-actions-locked",!autoButton.isEnabled && !renewButton.isEnabled && !duplicateButton.isEnabled && !removeButton.isEnabled && !backupButton.isEnabled))
+            performanceRows=[ManagerProcess(pid:1,name:"Test process",cpu:8.5,memory:1024)]
+            if let list=performanceTable {
+                list.reloadData()
+                let cell=tableView(list,viewFor:list.tableColumns[2],row:0) as? NSTableCellView
+                checks.append(("manager-performance-cell",list.numberOfRows==1 && cell?.textField?.stringValue=="8.5%"))
+            }else{checks.append(("manager-performance-table",false))}
+        }else{checks.append(("manager-performance-pane",false))}
+        stopPerformance()
+        checks.append(("manager-performance-back-to-apps",performancePane==nil && !search.isHidden && table.numberOfRows==3))
         ipa=ManagerIPA(name:"Demo",bundleID:"test.demo",version:"1",size:1024,profile:false,resources:false)
         ipaURL=URL(fileURLWithPath:"/tmp/fixture.ipa");syncControls()
         checks.append(("manager-quick-ready-with-ipa",quickButton.isEnabled && canChangeIPA))
