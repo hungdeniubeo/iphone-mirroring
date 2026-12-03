@@ -1,3 +1,8 @@
+# 2.1.0
+
+- Redesign App Manager with device overview, three profile counters, wider searchable app table, inline Renew, and dedicated device tools. Add per-app opt-in Auto Renew for matching saved IPAs due within 24 hours (one automatic attempt per expiry while connected and open; manual retry on failure).
+- Duplicate a saved original into a unique independently renewable bundle without copying its data. Backup and restore exposed shared Documents as a local validated archive (same device/app/version, no intentional overwrite). Browse, preview and export accessible crash reports without deleting them. Add a bounded native iPhone CPU/physical-memory process monitor inside App Manager using the active USB developer session.
+
 # 2.0.3
 
 - Add compact labeled Notifications, Settings and Network shortcuts above the existing dock, preserving window width and all original controls. Add Device/More shortcuts for Control Center (including Home-button models), full Wi-Fi settings and LTE/5G settings guidance.

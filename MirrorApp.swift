@@ -699,10 +699,11 @@ private final class MirrorPhoneStage:NSView {
         }
     }
     private func pollExpiryAlerts() {
-        guard expiryAlerts,connected,!closing,window.attachedSheet==nil else{return}
+        guard (expiryAlerts || DeviceManager.hasAutoRenew),connected,!closing,!recording,!phone.playingTouches,!phone.recordingTouches,window.attachedSheet==nil else{return}
         let uptime=ProcessInfo.processInfo.systemUptime
         guard lastExpiryCheck==0 || uptime-lastExpiryCheck>=900 else{return}
         if deviceManager==nil {deviceManager=DeviceManager()}
+        deviceManager?.autoAllowed={[weak self] in guard let self=self else{return false};return self.connected && !self.closing && !self.recording && !self.phone.playingTouches && !self.phone.recordingTouches}
         if deviceManager?.checkExpiry(completion:{[weak self] values in
             guard let self=self,self.expiryAlerts,self.connected,!self.closing else{return}
             let now=Date().timeIntervalSince1970
@@ -837,6 +838,8 @@ private final class MirrorPhoneStage:NSView {
     @objc private func showDeviceManager(_ sender:Any?) {
         guard window.attachedSheet==nil else{return}
         if deviceManager==nil {deviceManager=DeviceManager()}
+        deviceManager?.performanceAPI=connected ? api:nil
+        deviceManager?.autoAllowed={[weak self] in guard let self=self else{return false};return self.connected && !self.closing && !self.recording && !self.phone.playingTouches && !self.phone.recordingTouches}
         deviceManager?.show(in:window)
     }
     private func readSetup()->SetupStatus? {
@@ -1145,6 +1148,9 @@ private final class MirrorPhoneStage:NSView {
     func windowWillClose(_ notification:Notification){NSApp.terminate(nil)}
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool {true}
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
+        if deviceManager?.hasActiveRenewal==true {
+            let alert=NSAlert();alert.messageText="IPA renewal is running";alert.informativeText="Wait for the current signing/install operation to finish before quitting.";alert.addButton(withTitle:"OK");alert.runModal();return .terminateCancel
+        }
         guard recording else{return .terminateNow}
         pendingRecordingQuit=true;recordingStopping=true;stream?.stopRecording()
         // Large MP4 remuxes may take longer than the old video-only

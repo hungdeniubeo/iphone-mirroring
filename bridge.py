@@ -346,6 +346,51 @@ async def capture_screenshot(server, timeout=15):
             return 503, b'screenshot unavailable on this device'
 
 
+def process_metrics(rows):
+    import math
+    result=[]
+    for row in rows:
+        if not isinstance(row,dict):continue
+        pid=row.get('pid');name=row.get('name')
+        if type(pid) is not int or pid<0 or not isinstance(name,str):continue
+        cpu=row.get('cpuUsage');memory=row.get('physFootprint')
+        cpu=float(cpu) if type(cpu) in (int,float) and math.isfinite(cpu) and 0<=cpu<=100000 else None
+        memory=memory if type(memory) is int and 0<=memory<2**63 else None
+        if cpu is None and memory is None:continue
+        result.append(dict(pid=pid,name=name[:120],cpu=cpu,memory=memory))
+    return sorted(result,key=lambda x:(-(x['cpu'] or 0),-(x['memory'] or 0),x['pid']))[:100]
+
+
+async def read_process_metrics(rsd):
+    from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
+    from pymobiledevice3.services.dvt.instruments.sysmontap import Sysmontap
+    async with DvtProvider(rsd) as provider:
+        tap=await Sysmontap.create(provider,interval=1000)
+        async with tap:
+            sample=[]
+            async for rows in tap.iter_processes():
+                sample=process_metrics(rows)
+                if sample:return sample
+    return []
+
+
+async def capture_performance(server,timeout=15):
+    if server._active_service is None or server._device_disconnected.is_set():
+        return 503,b'device not ready'
+    if server._native_performance_lock.locked():
+        return 409,b'performance sample already running'
+    session=server._active_session_id;rsd=server._rsd
+    async with server._native_performance_lock:
+        try:
+            rows=await asyncio.wait_for(read_process_metrics(rsd),timeout)
+            if not rows or not rsd.udid or server._device_disconnected.is_set() or server._active_session_id!=session:
+                return 503,b'no current telemetry'
+            return 200,encode(dict(deviceID=rsd.udid,processes=rows))
+        except Exception as exc:
+            LOG.warning('Performance sample unavailable (%s)',type(exc).__name__)
+            return 503,b'performance telemetry unavailable'
+
+
 def install_patch(module, token, port, parent=0):
     cls = module.ScreenStreamServer
     orig_init, orig_serve, orig_refuse = cls.__init__, cls.serve, cls._refuse_request
@@ -391,7 +436,8 @@ def install_patch(module, token, port, parent=0):
                 writer.close()
             return
 '''
-    source = replace_once(source, anchor, capture_route + insert + anchor)
+    performance_route=capture_route.replace('/native-screenshot','/native-performance').replace('_native_capture(self)','_native_performance(self)').replace('image/png','application/json')
+    source = replace_once(source, anchor, performance_route + capture_route + insert + anchor)
     # Delete the now-unreachable old HID branch entirely (including old raw
     # body debug logging). Keep all other upstream endpoints unchanged.
     start = source.index(anchor, source.index('return\n', source.index('403 Native Control Only')))
@@ -440,6 +486,7 @@ def install_patch(module, token, port, parent=0):
     module._native_audio_next = audio_next
     module._native_dispatch_job = dispatch_job
     module._native_capture = capture_screenshot
+    module._native_performance = capture_performance
     module._native_media_next = media_next
     module._native_media_queue = NativeMediaQueue
     exec(compile(source, '<native-http>', 'exec'), vars(module), namespace)
@@ -449,6 +496,7 @@ def install_patch(module, token, port, parent=0):
         self._native_lock = asyncio.Lock()
         self._native_clip_lock = asyncio.Lock()
         self._native_capture_lock = asyncio.Lock()
+        self._native_performance_lock = asyncio.Lock()
         self._native_touch = None
         self._native_hid_ms = 0.0
 
@@ -602,7 +650,8 @@ def main():
         from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
         from pymobiledevice3.services.dvt.instruments.screenshot import Screenshot
         from pymobiledevice3.remote.core_device.app_service import AppServiceService
-        if not all(callable(x) for x in (pmd_main, list_devices, auto_mount, DvtProvider, Screenshot.get_screenshot, AppServiceService.launch_application)):
+        from pymobiledevice3.services.dvt.instruments.sysmontap import Sysmontap
+        if not all(callable(x) for x in (pmd_main, list_devices, auto_mount, DvtProvider, Screenshot.get_screenshot, AppServiceService.launch_application,Sysmontap.create,Sysmontap.iter_processes)):
             raise SystemExit('Missing USB/CLI entrypoints')
         print('Native bridge source and CLI compatibility PASS'); return 0
     for k in tuple(os.environ):

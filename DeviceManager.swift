@@ -67,6 +67,13 @@ struct ManagerRenewalTarget:Equatable {
         return apps.first{$0.bundleID==bundleID && $0.version==version && $0.canRenew}
     }
 }
+struct AutoRenewPolicy {
+    static func due(_ app:ManagerApp,now:Date=Date())->Bool {
+        guard app.canRenew,let expiry=app.knownExpiry else{return false}
+        return expiry<=now.timeIntervalSince1970+86400
+    }
+    static func key(device:String,bundle:String)->String {device+":"+bundle}
+}
 private struct ManagerIPA: Decodable {
     let name:String, bundleID:String, version:String
     let size:Int64, profile:Bool, resources:Bool
@@ -75,6 +82,8 @@ private struct ManagerIPA: Decodable {
 private struct ManagerTeam: Decodable {
     let id:String, name:String, identity:String
 }
+private struct ManagerProcess:Decodable {let pid:Int,name:String,cpu:Double?,memory:Int64?}
+private struct ManagerPerformance:Decodable {let deviceID:String,processes:[ManagerProcess]}
 private struct ManagerRemoteFile:Decodable {let name:String,directory:Bool,size:Int64}
 private struct ManagerEvent: Decodable {
     let event:String
@@ -121,14 +130,24 @@ private struct ManagerEvent: Decodable {
 }
 
 @MainActor final class DeviceManager:NSObject,NSTableViewDataSource,NSTableViewDelegate,NSSearchFieldDelegate {
-    private let panel=NSWindow(contentRect:NSRect(x:0,y:0,width:768,height:520),styleMask:[.titled],backing:.buffered,defer:false)
+    private let panel=NSWindow(contentRect:NSRect(x:0,y:0,width:960,height:650),styleMask:[.titled],backing:.buffered,defer:false)
     private weak var parent:NSWindow?
     private let table=NSTableView()
-    private let search=NSSearchField(frame:NSRect(x:260,y:394,width:488,height:27))
+    private let search=NSSearchField(frame:NSRect(x:278,y:432,width:644,height:28))
     private let countLabel=NSTextField(labelWithString:"0 apps")
-    private let filter=NSPopUpButton(frame:NSRect(x:410,y:422,width:108,height:26),pullsDown:false)
+    private let filter=NSPopUpButton(frame:NSRect(x:473,y:466,width:124,height:26),pullsDown:false)
     private var renewButton:NSButton!, renewAllButton:NSButton!, libraryButton:NSButton!
     private var backgroundRefresh=false
+    private static let autoKey="iPhoneMirror.autoRenew.allowed.v1",attemptKey="iPhoneMirror.autoRenew.attempts.v1",resultKey="iPhoneMirror.autoRenew.result.v1"
+    static var hasAutoRenew:Bool {!(UserDefaults.standard.stringArray(forKey:autoKey) ?? []).isEmpty}
+    var autoAllowed:()->Bool = {false}
+    var performanceAPI:NativeAPI?
+    private var autoButton:NSButton!,duplicateButton:NSButton!,backupButton:NSButton!,crashButton:NSButton!,performanceButton:NSButton!
+    private let signedCount=NSTextField(labelWithString:"—"),dueCount=NSTextField(labelWithString:"—"),readyCount=NSTextField(labelWithString:"—"),autoStatus=NSTextField(labelWithString:"Auto Renew is off by default")
+    private var crashPreview="", performanceTask:URLSessionDataTask?
+    private var performanceWindow:NSPanel?, performanceText:NSTextView?, performanceTimer:Timer?
+    private var performanceRows=[ManagerProcess]()
+    var hasActiveRenewal:Bool {!renewingBundles.isEmpty}
     private var remoteFiles=[ManagerRemoteFile](), remoteMore=false
     private var logWindow:NSPanel?, logText:NSTextView?, batteryTimer:Timer?
     private let emptyList=NSTextField(labelWithString:"Connect an iPhone to see its apps.")
@@ -141,7 +160,7 @@ private struct ManagerEvent: Decodable {
     private let ipaDetail=NSTextField(labelWithString:"Drop an IPA to sign and install. Set up a free Xcode account once.")
     private let status=NSTextField(labelWithString:"Ready")
     private let progress=NSProgressIndicator()
-    private let drop=IPADropArea(frame:NSRect(x:20,y:60,width:224,height:180))
+    private let drop=IPADropArea(frame:NSRect(x:20,y:234,width:224,height:180))
     private var developerPackage=true, preparedForManualInstall=false
     private var chooseButton:NSButton!, quickButton:NSButton!, setupButton:NSButton!, advancedButton:NSButton!, removeButton:NSButton!, refreshButton:NSButton!, doneButton:NSButton!, errorButton:NSButton!
     private var teams=[ManagerTeam]()
@@ -179,23 +198,23 @@ private struct ManagerEvent: Decodable {
     }
     private func makePanel(){
         panel.title="iPhoneMirror — Apps & Device";panel.isReleasedWhenClosed=false
-        let root=NSView(frame:NSRect(x:0,y:0,width:768,height:520));panel.contentView=root
+        let root=NSView(frame:NSRect(x:0,y:0,width:960,height:650));panel.contentView=root
         let title=NSTextField(labelWithString:"App Manager")
-        label(title,NSRect(x:20,y:478,width:360,height:29),24,weight:.semibold)
-        root.addSubview(title);_ = caption("Manage your iPhone over USB",NSRect(x:20,y:458,width:400,height:17),in:root)
-        refreshButton=button("Refresh",NSRect(x:636,y:476,width:112,height:30),#selector(refreshAction(_:)),icon:"arrow.clockwise")
+        label(title,NSRect(x:20,y:606,width:450,height:33),28,weight:.semibold)
+        root.addSubview(title);_ = caption("Manage your iPhone over USB",NSRect(x:20,y:586,width:460,height:18),in:root)
+        refreshButton=button("Refresh",NSRect(x:824,y:602,width:116,height:32),#selector(refreshAction(_:)),icon:"arrow.clockwise")
 
-        let card=ManagerCard(frame:NSRect(x:20,y:252,width:224,height:196))
+        let card=ManagerCard(frame:NSRect(x:20,y:426,width:224,height:148))
         root.addSubview(card)
-        card.addSubview(symbol("iphone",NSRect(x:12,y:151,width:28,height:34),size:25))
-        label(deviceLabel,NSRect(x:48,y:164,width:164,height:19),13,weight:.semibold)
-        label(detailLabel,NSRect(x:48,y:145,width:164,height:16),10,secondary:true)
+        card.addSubview(symbol("iphone",NSRect(x:12,y:105,width:28,height:34),size:25))
+        label(deviceLabel,NSRect(x:48,y:118,width:164,height:19),13,weight:.semibold)
+        label(detailLabel,NSRect(x:48,y:99,width:164,height:16),10,secondary:true)
         card.addSubview(deviceLabel);card.addSubview(detailLabel)
-        let divider=NSBox(frame:NSRect(x:12,y:132,width:200,height:1));divider.boxType = .separator;card.addSubview(divider)
-        for (icon,title,field,y) in [("battery.100","Battery",batteryLabel,106.0),("internaldrive","Storage free",storageLabel,68.0),("hammer","Developer Mode",modeLabel,30.0)] {
+        let divider=NSBox(frame:NSRect(x:12,y:92,width:200,height:1));divider.boxType = .separator;card.addSubview(divider)
+        for (icon,title,field,y) in [("battery.100","Battery",batteryLabel,72.0),("internaldrive","Storage free",storageLabel,44.0),("hammer","Developer Mode",modeLabel,16.0)] {
             card.addSubview(symbol(icon,NSRect(x:13,y:y-8,width:23,height:24),size:16))
-            _ = caption(title,NSRect(x:44,y:y,width:166,height:14),in:card)
-            label(field,NSRect(x:44,y:y-19,width:166,height:18),13,weight:.medium);card.addSubview(field)
+            _ = caption(title,NSRect(x:44,y:y+4,width:166,height:12),in:card)
+            label(field,NSRect(x:44,y:y-10,width:166,height:14),11,weight:.medium);card.addSubview(field)
         }
 
         drop.addSubview(symbol("shippingbox",NSRect(x:12,y:142,width:25,height:25),size:20))
@@ -215,36 +234,53 @@ private struct ManagerEvent: Decodable {
         drop.accept={[weak self] url in self?.inspect(url,quick:true)}
         for v in [ipaLabel,ipaDetail,chooseButton!,quickButton!,setupButton!,advancedButton!] as [NSView] {drop.addSubview(v)}
 
+        let tools=ManagerCard(frame:NSRect(x:20,y:64,width:224,height:158));root.addSubview(tools)
+        let toolTitle=NSTextField(labelWithString:"Device tools");label(toolTitle,NSRect(x:14,y:126,width:190,height:22),15,weight:.semibold);tools.addSubview(toolTitle)
+        backupButton=button("App Data Backup…",NSRect(x:12,y:88,width:200,height:30),#selector(backupOptions(_:)),icon:"externaldrive")
+        crashButton=button("Crash Logs…",NSRect(x:12,y:50,width:200,height:30),#selector(openCrashLogs(_:)),icon:"doc.text.magnifyingglass")
+        performanceButton=button("Performance Monitor…",NSRect(x:12,y:12,width:200,height:30),#selector(openPerformance(_:)),icon:"waveform.path.ecg")
+        for v in [backupButton!,crashButton!,performanceButton!] {tools.addSubview(v)}
+        let listCard=ManagerCard(frame:NSRect(x:260,y:64,width:680,height:510));root.addSubview(listCard)
+        for (index,item) in [("Signed apps",signedCount),("Due in 24h",dueCount),("Renew ready",readyCount)].enumerated() {
+            let x=278+index*216
+            let metric=ManagerCard(frame:NSRect(x:x,y:506,width:212,height:52));root.addSubview(metric)
+            _ = caption(item.0,NSRect(x:12,y:31,width:188,height:15),in:metric)
+            label(item.1,NSRect(x:12,y:5,width:188,height:24),21,weight:.semibold)
+            metric.addSubview(item.1)
+        }
         let listTitle=NSTextField(labelWithString:"Installed apps")
-        label(listTitle,NSRect(x:260,y:425,width:150,height:23),17,weight:.semibold);root.addSubview(listTitle)
+        label(listTitle,NSRect(x:278,y:465,width:180,height:23),17,weight:.semibold);root.addSubview(listTitle)
         filter.addItems(withTitles:["All apps","Signed","Expiring","Expired","IPA library","Expiry order"]);filter.target=self;filter.action=#selector(searchChanged(_:));filter.toolTip="Filter apps or sort by expiry (earliest first)"
-        label(countLabel,NSRect(x:604,y:427,width:144,height:19),11,weight:.medium,secondary:true);countLabel.alignment = .right
+        label(countLabel,NSRect(x:778,y:469,width:144,height:19),11,weight:.medium,secondary:true);countLabel.alignment = .right
         search.placeholderString="Search apps, bundle IDs or versions";search.sendsSearchStringImmediately=true
         search.delegate=self;search.target=self;search.action=#selector(searchChanged(_:))
         search.setAccessibilityLabel("Search installed apps")
-        let scroll=NSScrollView(frame:NSRect(x:260,y:96,width:488,height:290))
-        renewButton=button("Renew",NSRect(x:260,y:60,width:100,height:30),#selector(renewSelected(_:)),icon:"arrow.clockwise")
-        renewAllButton=button("Renew All",NSRect(x:364,y:60,width:112,height:30),#selector(renewAll(_:)))
-        libraryButton=button("IPA Library…",NSRect(x:480,y:60,width:268,height:30),#selector(openLibrary(_:)),icon:"folder")
+        let scroll=NSScrollView(frame:NSRect(x:278,y:160,width:644,height:264))
+        renewButton=button("Renew",NSRect(x:278,y:122,width:100,height:30),#selector(renewSelected(_:)),icon:"arrow.clockwise")
+        renewAllButton=button("Renew All",NSRect(x:382,y:122,width:112,height:30),#selector(renewAll(_:)))
+        libraryButton=button("IPA Library…",NSRect(x:640,y:122,width:282,height:30),#selector(openLibrary(_:)),icon:"folder")
+        duplicateButton=button("Duplicate…",NSRect(x:498,y:122,width:138,height:30),#selector(duplicateSelected(_:)),icon:"plus.square.on.square")
+        autoButton=NSButton(checkboxWithTitle:"Auto Renew selected app",target:self,action:#selector(toggleAutoRenew(_:)));autoButton.frame=NSRect(x:278,y:86,width:216,height:25)
+        label(autoStatus,NSRect(x:500,y:90,width:422,height:18),11,secondary:true)
         scroll.hasVerticalScroller=true;scroll.autohidesScrollers=true;scroll.borderType = .noBorder
         scroll.drawsBackground=false
-        table.headerView=NSTableHeaderView();table.style = .inset;table.rowHeight=38;table.intercellSpacing=NSSize(width:6,height:2)
-        table.backgroundColor = .clear;table.usesAlternatingRowBackgroundColors=false;table.allowsMultipleSelection=false
+        table.headerView=NSTableHeaderView();table.style = .inset;table.rowHeight=44;table.intercellSpacing=NSSize(width:6,height:2)
+        table.backgroundColor = .clear;table.usesAlternatingRowBackgroundColors=true;table.allowsMultipleSelection=false
         table.allowsEmptySelection=true;table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
-        for (id,title,width) in [("app","Application",200.0),("version","Version",64.0),("expiry","Profile expiry",196.0)] {
+        for (id,title,width) in [("app","Application",330.0),("version","Version",80.0),("expiry","Profile expiry",204.0)] {
             let c=NSTableColumn(identifier:NSUserInterfaceItemIdentifier(id));c.title=title;c.width=CGFloat(width);c.minWidth=id=="expiry" ? 184:CGFloat(width)/2;table.addTableColumn(c)
         }
         scroll.documentView=table
-        label(emptyList,NSRect(x:272,y:202,width:464,height:26),12,secondary:true);emptyList.alignment = .center
-        let footerDivider=NSBox(frame:NSRect(x:20,y:52,width:728,height:1));footerDivider.boxType = .separator;root.addSubview(footerDivider)
-        label(status,NSRect(x:20,y:26,width:260,height:19),11,secondary:true)
-        errorButton=button("Error Details…",NSRect(x:282,y:12,width:122,height:30),#selector(showError(_:)),icon:"exclamationmark.circle")
+        label(emptyList,NSRect(x:290,y:282,width:620,height:26),12,secondary:true);emptyList.alignment = .center
+        let footerDivider=NSBox(frame:NSRect(x:20,y:52,width:920,height:1));footerDivider.boxType = .separator;root.addSubview(footerDivider)
+        label(status,NSRect(x:20,y:26,width:430,height:19),11,secondary:true)
+        errorButton=button("Error Details…",NSRect(x:460,y:12,width:130,height:30),#selector(showError(_:)),icon:"exclamationmark.circle")
         errorButton.toolTip="Read or copy the original device error";errorButton.isHidden=true
-        progress.frame=NSRect(x:20,y:12,width:380,height:9);progress.style = .bar;progress.minValue=0;progress.maxValue=100;progress.isIndeterminate=true;progress.isHidden=true
-        removeButton=button("Remove…",NSRect(x:512,y:12,width:136,height:30),#selector(remove(_:)),icon:"trash")
+        progress.frame=NSRect(x:20,y:12,width:430,height:9);progress.style = .bar;progress.minValue=0;progress.maxValue=100;progress.isIndeterminate=true;progress.isHidden=true
+        removeButton=button("Remove…",NSRect(x:704,y:12,width:136,height:30),#selector(remove(_:)),icon:"trash")
         removeButton.toolTip="Uninstall the selected application after confirmation"
-        doneButton=button("Done",NSRect(x:662,y:12,width:86,height:30),#selector(done(_:)))
-        for v in [refreshButton!,drop,countLabel,filter,search,scroll,emptyList,renewButton!,renewAllButton!,libraryButton!,status,progress,errorButton!,removeButton!,doneButton!] as [NSView] {root.addSubview(v)}
+        doneButton=button("Done",NSRect(x:854,y:12,width:86,height:30),#selector(done(_:)))
+        for v in [refreshButton!,drop,countLabel,filter,search,scroll,emptyList,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,status,progress,errorButton!,removeButton!,doneButton!] as [NSView] {root.addSubview(v)}
         table.dataSource=self;table.delegate=self
         updateFilteredApps(preserveSelection:false)
     }
@@ -267,6 +303,16 @@ private struct ManagerEvent: Decodable {
         renewAllButton.isEnabled = !busy && device != nil && !renewableApps.isEmpty
         removeButton.isEnabled = !busy && device != nil && selectedApp != nil
         removeButton.toolTip=selectedApp.map{"Remove \($0.name) (\($0.bundleID)) after confirmation"} ?? "Select an installed app first"
+        duplicateButton.isEnabled = !busy && device != nil && selectedApp?.librarySaved==true
+        backupButton.isEnabled = !busy && device != nil && selectedApp != nil
+        crashButton.isEnabled = !busy && device != nil
+        performanceButton.isEnabled = !busy && device != nil && performanceAPI != nil
+        let key=autoSelectionKey
+        autoButton.isEnabled = !busy && key != nil && (selectedApp?.canRenew==true || (key.map{Self.autoConsent.contains($0)} ?? false))
+        autoButton.state = key.map{Self.autoConsent.contains($0)}==true ? .on:.off
+        let last=UserDefaults.standard.string(forKey:Self.resultKey)
+        autoStatus.stringValue=last ?? "Opt in per app · renew when due in 24h"
+        autoStatus.toolTip=autoStatus.stringValue
         syncRowRenewButtons()
     }
     private func configureRowRenew(_ button:ManagerRenewButton,app:ManagerApp){
@@ -303,6 +349,9 @@ private struct ManagerEvent: Decodable {
         if let previous=previous,let row=visibleApps.firstIndex(where:{$0.bundleID==previous}) {
             table.selectRowIndexes(IndexSet(integer:row),byExtendingSelection:false)
         }
+        signedCount.stringValue=device==nil ? "—":String(apps.filter{$0.knownExpiry != nil}.count)
+        dueCount.stringValue=device==nil ? "—":String(apps.filter{app in app.knownExpiry.map{$0<=Date().timeIntervalSince1970+86400} ?? false}.count)
+        readyCount.stringValue=device==nil ? "—":String(renewableApps.count)
         countLabel.stringValue=visibleApps.count==apps.count ? "\(apps.count) apps":"\(visibleApps.count) of \(apps.count) apps"
         emptyList.isHidden = !visibleApps.isEmpty
         emptyList.stringValue=device==nil ? "Connect an iPhone to see its apps.":(apps.isEmpty ? "No installed user apps":"No apps match your search")
@@ -316,10 +365,10 @@ private struct ManagerEvent: Decodable {
         if column.identifier.rawValue=="expiry" {
             let expiry=NSTextField(labelWithString:app.expiryLabel())
             let textWidth=max(0,width-(app.showsRenew ? 92:8))
-            label(expiry,NSRect(x:3,y:19,width:textWidth,height:17),12,weight:.medium,secondary:true)
+            label(expiry,NSRect(x:3,y:24,width:textWidth,height:17),12,weight:.medium,secondary:true)
             expiry.autoresizingMask = [.width]
             let detail=NSTextField(labelWithString:"")
-            label(detail,NSRect(x:3,y:3,width:textWidth,height:14),10,secondary:true)
+            label(detail,NSRect(x:3,y:7,width:textWidth,height:14),10,secondary:true)
             detail.autoresizingMask = [.width]
             if let seconds=app.profileExpiry,expiry.stringValue != "Unknown" {
                 let date=Date(timeIntervalSince1970:seconds)
@@ -328,13 +377,13 @@ private struct ManagerEvent: Decodable {
                 detail.stringValue=DateFormatter.localizedString(from:date,dateStyle:.short,timeStyle:.none)
                 expiry.toolTip="Matching device profile: "+DateFormatter.localizedString(from:date,dateStyle:.medium,timeStyle:.short)+" · Not a signature or revocation check."
             }else{
-                expiry.frame.origin.y=10
+                expiry.frame.origin.y=13
                 expiry.toolTip="No unambiguous matching device profile available. Store apps, inaccessible profiles and ambiguous matches are not assigned an expiry."
             }
             detail.toolTip=expiry.toolTip;cell.toolTip=expiry.toolTip
             cell.addSubview(expiry);cell.addSubview(detail);cell.textField=expiry
             if app.showsRenew {
-                let renew=ManagerRenewButton(frame:NSRect(x:width-82,y:7,width:78,height:24))
+                let renew=ManagerRenewButton(frame:NSRect(x:width-82,y:10,width:78,height:24))
                 renew.setButtonType(.momentaryPushIn);renew.bezelStyle = .rounded;renew.controlSize = .small
                 renew.font = .systemFont(ofSize:11,weight:.semibold)
                 renew.autoresizingMask = [.minXMargin]
@@ -348,15 +397,15 @@ private struct ManagerEvent: Decodable {
         }
         if column.identifier.rawValue=="version" {
             let version=NSTextField(labelWithString:app.version)
-            label(version,NSRect(x:3,y:10,width:max(0,width-8),height:18),11,secondary:true)
+            label(version,NSRect(x:3,y:13,width:max(0,width-8),height:18),11,secondary:true)
             version.alignment = .right;version.autoresizingMask = [.width];version.toolTip=app.version
             cell.addSubview(version);cell.textField=version;return cell
         }
-        let icon=symbol("app",NSRect(x:6,y:8,width:23,height:23),size:19)
+        let icon=symbol("app",NSRect(x:6,y:8,width:28,height:28),size:22)
         if let encoded=app.iconPNG,let data=Data(base64Encoded:encoded),data.count<=131072,let image=NSImage(data:data){icon.image=image;icon.contentTintColor=nil}
         let name=NSTextField(labelWithString:app.name),bundle=NSTextField(labelWithString:app.bundleID)
-        label(name,NSRect(x:38,y:19,width:max(0,width-44),height:17),12,weight:.medium)
-        label(bundle,NSRect(x:38,y:3,width:max(0,width-44),height:14),10,secondary:true)
+        label(name,NSRect(x:44,y:24,width:max(0,width-50),height:17),12,weight:.medium)
+        label(bundle,NSRect(x:44,y:7,width:max(0,width-50),height:14),10,secondary:true)
         name.autoresizingMask = [.width];bundle.autoresizingMask = [.width]
         name.toolTip=app.name;bundle.toolTip=app.bundleID
         cell.addSubview(icon);cell.addSubview(name);cell.addSubview(bundle);cell.textField=name;cell.imageView=icon
@@ -388,7 +437,7 @@ private struct ManagerEvent: Decodable {
         guard alert.runModal() == .alertFirstButtonReturn else{return}
         startRenewal(selection,target:target)
     }
-    private func startRenewal(_ selection:[ManagerApp],target:ManagerDevice){
+    private func startRenewal(_ selection:[ManagerApp],target:ManagerDevice,automatic:Bool=false){
         guard !busy,device?.id==target.id,!selection.isEmpty,selection.count<=32,
               Set(selection.map(\.bundleID)).count==selection.count,
               selection.allSatisfy({chosen in
@@ -397,9 +446,13 @@ private struct ManagerEvent: Decodable {
         renewingBundles=Set(selection.map(\.bundleID))
         let action=selection.count==1 ? "renew":"renew-all"
         let items=selection.flatMap{[action=="renew" ? "--bundle":"--renew-bundle",$0.bundleID]}
-        run(action,arguments:["--device",target.id,"--approve-provisioning"]+items){[weak self] ok in
+        run(action,arguments:["--device",target.id,"--approve-provisioning"]+items+(automatic ? ["--auto-renew"]:[])){[weak self] ok in
             guard let self=self else{return}
             self.renewingBundles.removeAll()
+            if automatic {
+                let result=(ok ? "Auto Renew complete: ":"Auto Renew failed; retry manually: ")+selection.map(\.name).joined(separator:", ")
+                UserDefaults.standard.set(result,forKey:Self.resultKey)
+            }
             if ok{self.refresh(note:"Renewal complete")}else{self.invalidateDevice()}
         }
     }
@@ -415,14 +468,155 @@ private struct ManagerEvent: Decodable {
                 return (target.id+":"+app.bundleID,app.name,expiry)
             }:[]
             completion(values)
+            if ok{self.attemptAutoRenewal()}
         }
         return true
     }
     private func pollBattery(){
         guard panel.isVisible,!busy,lastFailure==nil,let target=device else{return}
         run("battery",arguments:["--device",target.id]){[weak self] ok in
-            if ok{self?.status.stringValue="Battery updated"}else{self?.invalidateDevice()}
+            if ok{self?.status.stringValue="Battery updated";self?.attemptAutoRenewal()}else{self?.invalidateDevice()}
         }
+    }
+    private static var autoConsent:[String] {UserDefaults.standard.stringArray(forKey:autoKey) ?? []}
+    private var autoSelectionKey:String? {
+        guard let target=device,let app=selectedApp else{return nil}
+        return AutoRenewPolicy.key(device:target.id,bundle:app.bundleID)
+    }
+    @objc private func toggleAutoRenew(_ sender:NSButton){
+        guard !busy,let key=autoSelectionKey,let app=selectedApp else{syncControls();return}
+        var allowed=Self.autoConsent
+        if sender.state == .off {allowed.removeAll{$0==key}}
+        else {
+            guard app.canRenew else{syncControls();return}
+            let alert=NSAlert();alert.messageText="Enable Auto Renew for \(app.name)?"
+            alert.informativeText="While iPhoneMirror is open and this trusted iPhone is connected, automatically sign and reinstall this saved IPA when the known profile has 24 hours or less remaining. No uninstall. Apple may refuse a new profile. One automatic attempt per expiry; retry manually if it fails. Back up important data. Disable this checkbox to stop future attempts."
+            alert.addButton(withTitle:"Enable Auto Renew");alert.addButton(withTitle:"Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else{syncControls();return}
+            if !allowed.contains(key){allowed.append(key)}
+        }
+        UserDefaults.standard.set(allowed,forKey:Self.autoKey);syncControls()
+    }
+    private func attemptAutoRenewal(){
+        guard !busy,autoAllowed(),NSApp.modalWindow==nil,let target=device else{return}
+        let allowed=Set(Self.autoConsent)
+        let defaults=UserDefaults.standard
+        var attempts=defaults.stringArray(forKey:Self.attemptKey) ?? []
+        let due=renewableApps.filter{AutoRenewPolicy.due($0)}.sorted{($0.knownExpiry ?? .infinity)<($1.knownExpiry ?? .infinity)}
+        for app in due {
+            let key=AutoRenewPolicy.key(device:target.id,bundle:app.bundleID)
+            guard allowed.contains(key),let expiry=app.knownExpiry else{continue}
+            let token=key+":"+String(expiry)
+            guard !attempts.contains(token) else{continue}
+            attempts.append(token);defaults.set(Array(attempts.suffix(1024)),forKey:Self.attemptKey)
+            startRenewal([app],target:target,automatic:true);return
+        }
+    }
+    @objc private func duplicateSelected(_ sender:Any?){
+        guard !busy,let target=device,let app=selectedApp,app.librarySaved==true else{return}
+        let alert=NSAlert();alert.messageText="Duplicate \(app.name)?"
+        alert.informativeText="Install the saved original IPA as a separate app with a new Bundle ID and empty app data. The source stays installed. Apple development app limits and app capabilities still apply. Both apps may have the same display name."
+        alert.addButton(withTitle:"Duplicate & Install");alert.addButton(withTitle:"Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else{return}
+        run("duplicate",arguments:["--device",target.id,"--bundle",app.bundleID,"--approve-provisioning"]){[weak self] ok in
+            if ok{self?.refresh(note:"Separate copy installed")}else{self?.invalidateDevice()}
+        }
+    }
+    @objc private func backupOptions(_ sender:Any?){
+        guard !busy,let target=device,let app=selectedApp else{return}
+        let alert=NSAlert();alert.messageText="App Data · \(app.name)"
+        alert.informativeText="Backup and restore only the shared Documents exposed by iOS File Sharing (up to 2 GiB). Close the iPhone app before copying. Private databases, Library, Keychain, credentials and app settings may not be accessible. Restore requires the same iPhone, app and version, and refuses existing files."
+        alert.addButton(withTitle:"Create Backup…");alert.addButton(withTitle:"Restore Missing Files…");alert.addButton(withTitle:"Cancel")
+        let choice=alert.runModal(),args=["--device",target.id,"--bundle",app.bundleID,"--app-version",app.version]
+        if choice == .alertFirstButtonReturn {
+            let save=NSSavePanel();save.allowedFileTypes=["zip"];save.nameFieldStringValue="\(app.bundleID)-documents-\(UUID().uuidString.prefix(8)).zip";save.message="Choose a new private local backup file."
+            guard save.runModal() == .OK,let url=save.url else{return}
+            run("backup",arguments:args+["--output",url.path]){[weak self] ok in
+                if ok{self?.status.stringValue="Backup saved";NSWorkspace.shared.activateFileViewerSelecting([url])}
+            }
+        }else if choice == .alertSecondButtonReturn {
+            let pick=NSOpenPanel();pick.allowedFileTypes=["zip"];pick.canChooseFiles=true;pick.canChooseDirectories=false;pick.allowsMultipleSelection=false
+            guard pick.runModal() == .OK,let url=pick.url else{return}
+            let confirm=NSAlert();confirm.messageText="Restore missing Documents?"
+            confirm.informativeText="The archive is checked before writing. Existing files will not be intentionally replaced. A transfer interruption can leave a partial restore. The backup must match this exact iPhone, bundle and version."
+            confirm.addButton(withTitle:"Restore");confirm.addButton(withTitle:"Cancel")
+            guard confirm.runModal() == .alertFirstButtonReturn else{return}
+            run("restore",arguments:args+["--path",url.path,"--approve-restore"]){[weak self] ok in if ok{self?.status.stringValue="Restore complete"}}
+        }
+    }
+    private func showTextWindow(title:String,content:String){
+        logWindow?.close()
+        let w=NSPanel(contentRect:NSRect(x:0,y:0,width:760,height:460),styleMask:[.titled,.closable,.resizable,.utilityWindow],backing:.buffered,defer:false)
+        w.title=title;w.isReleasedWhenClosed=false;w.hidesOnDeactivate=false
+        let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:760,height:460));scroll.hasVerticalScroller=true;scroll.autoresizingMask=[.width,.height]
+        let text=NSTextView(frame:scroll.bounds);text.isEditable=false;text.isSelectable=true;text.font = .monospacedSystemFont(ofSize:12,weight:.regular);text.autoresizingMask=[.width];text.string=content
+        scroll.documentView=text;w.contentView=scroll;logWindow=w;logText=text;w.center();w.makeKeyAndOrderFront(nil)
+    }
+    @objc private func openCrashLogs(_ sender:Any?){
+        guard !busy,let target=device else{return}
+        remoteFiles=[];remoteMore=false
+        run("crash-list",arguments:["--device",target.id]){[weak self] ok in
+            guard let self=self,ok,self.device?.id==target.id else{return}
+            let entries=self.remoteFiles
+            guard !entries.isEmpty else{self.status.stringValue="No accessible crash reports";return}
+            let alert=NSAlert();alert.messageText="Crash Logs"
+            alert.informativeText="\(entries.count) accessible reports"+(self.remoteMore ? " (bounded list)":"")+". Reports can contain private information. Preview or export locally; nothing is deleted from iPhone."
+            let picker=NSPopUpButton(frame:NSRect(x:0,y:0,width:520,height:30),pullsDown:false);picker.addItems(withTitles:entries.map{$0.name+" · "+ByteCountFormatter.string(fromByteCount:$0.size,countStyle:.file)})
+            alert.accessoryView=picker;alert.addButton(withTitle:"Preview");alert.addButton(withTitle:"Export…");alert.addButton(withTitle:"Cancel")
+            let response=alert.runModal(),index=picker.indexOfSelectedItem
+            guard entries.indices.contains(index) else{return}
+            let report=entries[index],args=["--device",target.id,"--remote",report.name]
+            if response == .alertFirstButtonReturn {
+                self.crashPreview=""
+                self.run("crash-view",arguments:args){[weak self] ok in if ok,let self=self{self.showTextWindow(title:"Crash report · "+report.name,content:self.crashPreview)}}
+            }else if response == .alertSecondButtonReturn {
+                let save=NSSavePanel();save.nameFieldStringValue=URL(fileURLWithPath:report.name).lastPathComponent
+                guard save.runModal() == .OK,let url=save.url else{return}
+                self.run("crash-export",arguments:args+["--output",url.path]){[weak self] ok in if ok{self?.status.stringValue="Crash report exported";NSWorkspace.shared.activateFileViewerSelecting([url])}}
+            }
+        }
+    }
+    @objc private func openPerformance(_ sender:Any?){
+        guard !busy,let target=device,performanceAPI != nil else{return}
+        stopPerformance()
+        let w=NSPanel(contentRect:NSRect(x:0,y:0,width:660,height:460),styleMask:[.titled,.closable,.resizable,.utilityWindow],backing:.buffered,defer:false)
+        w.title="Performance Monitor · "+target.name;w.isReleasedWhenClosed=false;w.hidesOnDeactivate=false
+        let root=NSView(frame:NSRect(x:0,y:0,width:660,height:460))
+        let title=NSTextField(labelWithString:"iPhone process usage")
+        label(title,NSRect(x:18,y:416,width:620,height:25),20,weight:.semibold);title.autoresizingMask=[.width,.minYMargin];root.addSubview(title)
+        let hint=NSTextField(labelWithString:"CPU: % of one core · RAM: physical footprint · refresh every 5 seconds")
+        label(hint,NSRect(x:18,y:394,width:624,height:18),11,secondary:true);hint.autoresizingMask=[.width,.minYMargin];root.addSubview(hint)
+        let scroll=NSScrollView(frame:NSRect(x:18,y:18,width:624,height:366));scroll.hasVerticalScroller=true;scroll.autoresizingMask=[.width,.height]
+        let text=NSTextView(frame:scroll.bounds);text.isEditable=false;text.isSelectable=true;text.font = .monospacedSystemFont(ofSize:12,weight:.regular);text.autoresizingMask=[.width];text.string="Reading iPhone telemetry…"
+        scroll.documentView=text;root.addSubview(scroll);w.contentView=root
+        performanceWindow=w;performanceText=text;w.center();w.makeKeyAndOrderFront(nil)
+        samplePerformance(target.id)
+        let timer=Timer(timeInterval:5,repeats:true){[weak self] _ in DispatchQueue.main.async{self?.samplePerformance(target.id)}}
+        performanceTimer=timer;RunLoop.main.add(timer,forMode:.common)
+    }
+    private func stopPerformance(){
+        performanceTimer?.invalidate();performanceTimer=nil;performanceTask?.cancel();performanceTask=nil
+        performanceWindow?.close();performanceWindow=nil;performanceText=nil
+    }
+    private func samplePerformance(_ deviceID:String){
+        guard panel.isVisible,performanceWindow?.isVisible==true,device?.id==deviceID else{stopPerformance();return}
+        guard !busy,performanceTask==nil,let api=performanceAPI else{return}
+        performanceTask=api.send("/native-performance",method:"POST",timeout:22){[weak self] result in DispatchQueue.main.async{
+            guard let self=self,self.performanceWindow?.isVisible==true,self.device?.id==deviceID else{return}
+            self.performanceTask=nil
+            do {
+                let sample=try JSONDecoder().decode(ManagerPerformance.self,from:result.get())
+                guard sample.deviceID==deviceID else{throw APIError(message:"Connected iPhone changed")}
+                self.performanceRows=sample.processes
+                var lines=["PID     CPU %       RAM         Process","────────────────────────────────────────────────────────"]
+                for p in sample.processes {
+                    let cpu=p.cpu.map{String(format:"%7.1f",$0)} ?? "      —"
+                    let ram=p.memory.map{ByteCountFormatter.string(fromByteCount:$0,countStyle:.memory)} ?? "—"
+                    lines.append(String(format:"%6d  ",p.pid)+cpu+"   "+ram.padding(toLength:11,withPad:" ",startingAt:0)+" "+p.name)
+                }
+                self.performanceText?.string=lines.joined(separator:"\n")
+            }catch{self.performanceText?.string="Telemetry unavailable on this iOS/device or connection.\n"+error.localizedDescription}
+        }}
     }
     @objc private func cameraFiles(_ sender:Any?){
         guard let target=device else{return}
@@ -494,7 +688,7 @@ private struct ManagerEvent: Decodable {
             self?.logText?.textStorage?.append(NSAttributedString(string:ok ? "\n— Capture finished —":"\n— Capture interrupted —"))
         }
     }
-    @objc private func done(_ sender:Any?){guard !busy else{return};batteryTimer?.invalidate();batteryTimer=nil;parent?.endSheet(panel);panel.orderOut(nil)}
+    @objc private func done(_ sender:Any?){guard !busy else{return};stopPerformance();batteryTimer?.invalidate();batteryTimer=nil;parent?.endSheet(panel);panel.orderOut(nil)}
     @objc private func refreshAction(_ sender:Any?){refresh()}
     private func refresh(note:String?=nil){
         guard !busy else{return}
@@ -728,6 +922,8 @@ private struct ManagerEvent: Decodable {
             }else{storageLabel.stringValue="Unavailable";storageLabel.toolTip=nil}
             modeLabel.stringValue=target.developerMode.map{$0 ? "Enabled":"Disabled"} ?? "Unavailable"
             updateFilteredApps(preserveSelection:false)
+        case "crash":
+            crashPreview=event.text ?? "";receivedResult=true
         case "files":
             guard let files=event.files else{return};remoteFiles=files;remoteMore=event.more==true;receivedResult=true
         case "log":
@@ -755,6 +951,9 @@ private struct ManagerEvent: Decodable {
         case "file-list","file-upload","file-download":return "File operation failed"
         case "logs":return "Device log capture failed"
         case "battery":return "Battery update unavailable"
+        case "duplicate":return "Duplicate installation failed"
+        case "backup","restore":return "App data operation failed"
+        case "crash-list","crash-view","crash-export":return "Crash report operation failed"
         case "teams":return "Signing setup failed"
         case "authorize-signing":return "Signing access test failed"
         case "sign":return "IPA signing failed"
@@ -822,7 +1021,7 @@ private struct ManagerEvent: Decodable {
             let exitCode=code,launchError=launchFailure
             DispatchQueue.main.async {[weak self] in
                 guard let self=self else{return}
-                let needsResult=["inspect","snapshot","sign","teams","file-list","battery"].contains(action)
+                let needsResult=["inspect","snapshot","sign","teams","file-list","battery","crash-list","crash-view"].contains(action)
                 let ok=exitCode==0 && self.receivedDone && self.lastError==nil && (!needsResult || self.receivedResult)
                 self.busy=false;self.progress.stopAnimation(nil);self.progress.isHidden=true
                 if ok {
@@ -842,6 +1041,7 @@ private struct ManagerEvent: Decodable {
          ("manager-setup-available",setupButton.isEnabled),
          ("manager-advanced-available",advancedButton.isEnabled),
          ("manager-no-device-no-remove",!removeButton.isEnabled),
+         ("manager-offline-new-actions-disabled",!duplicateButton.isEnabled && !autoButton.isEnabled && !backupButton.isEnabled && !crashButton.isEnabled && !performanceButton.isEnabled),
          ("manager-offline-no-renew",!renewButton.isEnabled && !renewAllButton.isEnabled && libraryButton.isEnabled),
          ("manager-offline-choose",chooseButton.isEnabled),
          ("manager-offline-refresh",refreshButton.isEnabled),
@@ -855,9 +1055,10 @@ private struct ManagerEvent: Decodable {
          ("manager-no-credentials",ipaDetail.stringValue.contains("free Xcode account"))]
         guard let root=panel.contentView else{return checks+[("manager-layout",false)]}
         root.layoutSubtreeIfNeeded()
+        checks.append(("manager-dashboard-size",root.bounds.width>=960 && root.bounds.height>=650))
         for appearance in [NSAppearance.Name.aqua,.darkAqua] {
             root.appearance=NSAppearance(named:appearance);root.layoutSubtreeIfNeeded()
-            let views:[NSView]=[search,countLabel,filter,drop,refreshButton!,chooseButton!,quickButton!,setupButton!,advancedButton!,renewButton!,renewAllButton!,libraryButton!,removeButton!,doneButton!,status,progress,errorButton!]
+            let views:[NSView]=[search,countLabel,filter,drop,refreshButton!,chooseButton!,quickButton!,setupButton!,advancedButton!,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,backupButton!,crashButton!,performanceButton!,removeButton!,doneButton!,status,progress,errorButton!]
             checks.append(("manager-\(appearance.rawValue)-controls-fit",views.allSatisfy{root.bounds.contains($0.convert($0.bounds,to:root))}))
             checks.append(("manager-\(appearance.rawValue)-separate-columns",drop.frame.maxX < search.frame.minX))
             let buttons=[chooseButton!,quickButton!,setupButton!,advancedButton!]
@@ -886,6 +1087,8 @@ private struct ManagerEvent: Decodable {
             busy=false;renewingBundles.removeAll();configureRowRenew(b,app:apps[0])
             checks.append(("manager-row-renew-restored",b.isEnabled && b.title=="Renew"))
         }else{checks.append(("manager-row-renew-layout",false))}
+        table.selectRowIndexes(IndexSet(integer:0),byExtendingSelection:false);syncControls()
+        checks.append(("manager-selected-eligible-actions",duplicateButton.isEnabled && autoButton.isEnabled && backupButton.isEnabled && crashButton.isEnabled))
         table.selectRowIndexes(IndexSet(integer:1),byExtendingSelection:false)
         search.stringValue="test.b";updateFilteredApps()
         checks.append(("manager-filter-keeps-selected-bundle",visibleApps.count==1 && table.selectedRow==0 && selectedApp?.bundleID=="test.b" && removeButton.isEnabled))

@@ -387,13 +387,16 @@ DEVICE_ID = re.compile(r'[A-Za-z0-9-]{8,80}\Z')
 IDENTITY_RE = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"((?:Apple Development|iPhone Developer):[^"\r\n]+)"', re.MULTILINE)
 
 
-def quick_bundle_id(bundle, team):
+def quick_bundle_id(bundle, team, clone=None):
     validate_bundle_id(bundle)
     if not isinstance(team, str) or not TEAM_ID.fullmatch(team):
         raise DeviceError('Select a valid Apple Development team in Signing Setup.')
     # Stable per original bundle and team; never reuse the IPASigner test ID
     # for a different app. Do not silently fall back to somebody else's profile.
-    digest = hashlib.sha256(bundle.encode('ascii')).hexdigest()[:32]
+    if clone is not None and (not isinstance(clone,str) or not re.fullmatch(r'[0-9a-f]{32}',clone)):
+        raise DeviceError('Invalid clone slot.')
+    key = bundle if clone is None else bundle+'\0'+clone
+    digest = hashlib.sha256(key.encode('ascii')).hexdigest()[:32]
     return f'com.iphonemirror.personal.{team.lower()}.a{digest}'
 
 
@@ -576,7 +579,7 @@ async def get_quick_profile(work, bundle, team, serial, preferred=None, newer_th
 async def quick_install(args, serial, list_devices, connect, progress):
     if sys.platform != 'darwin':
         raise DeviceError('Quick Install requires macOS and Apple Development signing.')
-    target_bundle = quick_bundle_id(args.bundle, args.team)
+    target_bundle = quick_bundle_id(args.bundle, args.team, getattr(args,'clone',None))
     if not args.approve_provisioning:
         raise DeviceError('Confirm Quick Install and Apple provisioning before continuing.')
     preferred = getattr(args, 'preferred_identity', None)
@@ -606,6 +609,11 @@ async def quick_install(args, serial, list_devices, connect, progress):
         async with await asyncio.wait_for(connect(serial=serial, connection_type='USB', pair_timeout=20), 30) as lockdown:
             if lockdown.udid != serial:
                 raise DeviceError('Device identity changed. Refresh App Manager.')
+            if getattr(args,'clone',None) is not None and getattr(args,'renew_after',None) is None:
+                from pymobiledevice3.services.installation_proxy import InstallationProxyService
+                async with InstallationProxyService(lockdown=lockdown) as proxy:
+                    if target_bundle in await proxy.get_apps(application_type='User'):
+                        raise DeviceError('Clone ID is already installed. Nothing was overwritten.')
             emit('progress', text='Signed copy ready · installing over verified USB…')
             await verified_install(lockdown, signed, candidate, True, serial, list_devices, progress)
         return candidate
@@ -942,7 +950,7 @@ def library_entry(serial, bundle):
         if not isinstance(record, dict) or record.get('bundle') != bundle:
             return None
         original, team = record['original'], record['team']
-        if quick_bundle_id(original, team) != bundle:
+        if quick_bundle_id(original, team, record.get('clone')) != bundle:
             return None
         if not isinstance(record['identity'], str) or not re.fullmatch(r'[0-9A-F]{40}', record['identity']):
             return None
@@ -984,7 +992,7 @@ async def copy_library_source(source, destination):
 
 
 async def install_and_remember(args, serial, list_devices, connect, progress):
-    target = quick_bundle_id(args.bundle, args.team)
+    target = quick_bundle_id(args.bundle, args.team, getattr(args,'clone',None))
     if not getattr(args, 'remember', False):
         signed = await quick_install(args, serial, list_devices, connect, progress)
         # A successful non-archived replacement must not leave an old record
@@ -1022,6 +1030,8 @@ async def install_and_remember(args, serial, list_devices, connect, progress):
                       sha256=digest, file=filename, version=metadata['version'],
                       name=metadata['name'], allowReduced=bool(args.allow_reduced),
                       installedAt=datetime.now(timezone.utc).isoformat())
+        if getattr(args,'clone',None) is not None:
+            record['clone'] = args.clone
         try:
             if previous:
                 manifest.unlink(missing_ok=True)
@@ -1078,13 +1088,15 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
             row = next((r for r in rows if r['bundleID'] == bundle), None)
             if not row or row['version'] != record['version'] or 'profileExpiry' not in row:
                 raise DeviceError('Installed version or profile is no longer an exact known match. Refresh and check the original IPA.')
+            if getattr(args,'auto_renew',False) and row['profileExpiry'] > datetime.now(timezone.utc).timestamp()+86400:
+                raise DeviceError('Profile is no longer due for automatic renewal. Nothing was installed.')
             if file_digest(archive) != record['sha256']:
                 raise DeviceError('The saved IPA changed. Nothing was installed.')
             emit('progress', text=f'Renewing {completed + 1}/{len(targets)}: {row["name"]}…')
             renewal = argparse.Namespace(path=str(archive), bundle=record['original'], team=record['team'],
                                         preferred_identity=record['identity'], allow_reduced=record['allowReduced'],
                                         approve_provisioning=True, renew_after=row['profileExpiry'],
-                                        renew_identifier=record['identifier'])
+                                        renew_identifier=record['identifier'], clone=record.get('clone'))
             await quick_install(renewal, serial, list_devices, connect, progress)
             completed += 1
         except Exception as exc:
@@ -1092,15 +1104,45 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
     emit('progress', text=f'Renewed {completed} app(s). Refresh to read the device profiles.')
 
 
+async def duplicate_app(args, serial, list_devices, connect, proxy_type, progress):
+    if not args.approve_provisioning:
+        raise DeviceError('Confirm the separate app installation and Apple provisioning.')
+    source=validate_bundle_id(args.bundle)
+    saved=library_entry(serial,source)
+    if not saved:
+        raise DeviceError('Save the original IPA through Quick Install before duplicating.')
+    record,archive=saved
+    async with await asyncio.wait_for(connect(serial=serial,connection_type='USB',pair_timeout=20),30) as lockdown:
+        if lockdown.udid!=serial:
+            raise DeviceError('Device changed. Refresh App Manager.')
+        if lockdown.has_developer_mode and not await lockdown.get_developer_mode_status():
+            raise DeviceError('Enable Developer Mode first.')
+        async with proxy_type(lockdown=lockdown) as proxy:
+            raw=await proxy.get_apps(application_type='User')
+        row=next((r for r in normalize_apps(raw) if r['bundleID']==source),None)
+        if not row or row['version']!=record['version']:
+            raise DeviceError('Installed version is not the saved original. Refresh first.')
+    if file_digest(archive)!=record['sha256']:
+        raise DeviceError('Saved IPA has changed.')
+    clone=uuid.uuid4().hex
+    target=quick_bundle_id(record['original'],record['team'],clone)
+    if target==source or target in raw or library_entry(serial,target):
+        raise DeviceError('Clone ID collision. Nothing was installed.')
+    new=argparse.Namespace(path=str(archive),bundle=record['original'],team=record['team'],
+                           preferred_identity=record['identity'],allow_reduced=record['allowReduced'],
+                           approve_provisioning=True,remember=True,clone=clone)
+    await install_and_remember(new,serial,list_devices,connect,progress)
+
+
 def safe_remote_path(scope, raw):
-    roots = {'photos': '/DCIM', 'documents': '/Documents'}
+    roots = {'photos': '/DCIM', 'documents': '/Documents', 'crash': '/'}
     root = roots.get(scope)
     if not root or not isinstance(raw, str) or len(raw) > 1024 or not raw.startswith('/'):
         raise DeviceError('Invalid remote file path.')
     parts = raw[1:].split('/')
     if any(not p or p in ('.', '..') or '\\' in p or any(ord(c) < 32 for c in p) for p in parts):
         raise DeviceError('Unsafe remote path.')
-    if raw != root and not raw.startswith(root + '/'):
+    if root != '/' and raw != root and not raw.startswith(root + '/'):
         raise DeviceError('Path is outside the permitted user folder.')
     return raw
 
@@ -1177,7 +1219,7 @@ async def download_remote(afc, scope, remote, output):
         Path(tmp).unlink(missing_ok=True)
 
 
-async def upload_remote(afc, scope, directory, source):
+async def upload_remote(afc, scope, directory, source, exact_name=None):
     if scope!='documents':
         raise DeviceError('Camera roll is read-only. Upload only to an app that exposes shared Documents.')
     await remote_stat_tree(afc,scope,directory,directory=True)
@@ -1186,7 +1228,7 @@ async def upload_remote(afc, scope, directory, source):
         raise DeviceError('Choose a regular local file no larger than 2 GiB.')
     size=path.stat().st_size
     # Unique destination prevents accidental replacement by another transfer.
-    remote=remote_child(scope,directory,uuid.uuid4().hex[:8]+'-'+path.name)
+    remote=remote_child(scope,directory,exact_name if exact_name is not None else uuid.uuid4().hex[:8]+'-'+path.name)
     stage=remote_child(scope,directory,'.iphonemirror-'+uuid.uuid4().hex)
     handle=None
     created=False
@@ -1248,6 +1290,213 @@ async def file_operation(lockdown,args):
             await upload_remote(afc,args.scope,remote,args.path)
 
 
+# Backup only documents exposed by House Arrest. No keychain, preferences,
+# private Library, app binary or other apps. Opaque zip entry names avoid
+# host filesystem normalization/path traversal when reading a backup.
+BACKUP_LIMIT=2*1024**3
+BACKUP_COUNT=2000
+
+
+def backup_path(relative):
+    if not isinstance(relative,str) or not relative or relative.startswith('/'):
+        raise DeviceError('Invalid backup path.')
+    return safe_remote_path('documents','/Documents/'+relative)
+
+
+def backup_key(path):
+    return unicodedata.normalize('NFC',path).casefold()
+
+
+async def document_tree(afc):
+    queue=['/Documents'];entries=[];seen=set();total=0
+    while queue:
+        directory=queue.pop(0)
+        await remote_stat_tree(afc,'documents',directory,directory=True)
+        names=await asyncio.wait_for(afc.listdir(directory),10)
+        for name in sorted(names):
+            path=remote_child('documents',directory,name)
+            key=backup_key(path)
+            if key in seen or len(seen)>=BACKUP_COUNT or path.count('/')>24:
+                raise DeviceError('Backup folder is too large or has ambiguous paths.')
+            seen.add(key)
+            info=await remote_stat_tree(afc,'documents',path)
+            kind=info.get('st_ifmt')
+            if kind=='S_IFDIR':
+                entries.append(dict(path=path[11:],directory=True));queue.append(path)
+            elif kind=='S_IFREG':
+                size=info.get('st_size')
+                if type(size) is not int or size<0 or total+size>BACKUP_LIMIT:
+                    raise DeviceError('Shared Documents exceed the 2 GiB backup limit.')
+                total+=size;entries.append(dict(path=path[11:],directory=False,size=size))
+            else:
+                raise DeviceError('Special files cannot be backed up.')
+    return entries
+
+
+async def create_documents_backup(afc,output,serial,bundle,version):
+    target=Path(output)
+    if target.exists() or target.is_symlink() or not target.parent.is_dir():
+        raise DeviceError('Choose a new backup filename.')
+    entries=await document_tree(afc)
+    with tempfile.TemporaryDirectory(prefix='.iphonemirror-backup-',dir=target.parent) as work:
+        work=Path(work);temp=work/'backup.zip'
+        with zipfile.ZipFile(temp,'w',compression=zipfile.ZIP_STORED,allowZip64=True) as archive:
+            for i,entry in enumerate(entries):
+                if entry['directory']:continue
+                local=work/'data'
+                await download_remote(afc,'documents',backup_path(entry['path']),local)
+                if local.stat().st_size!=entry['size']:
+                    raise DeviceError('Document changed during backup.')
+                entry['sha256']=file_digest(local);entry['member']=f'files/{i}'
+                archive.write(local,entry['member']);local.unlink()
+            manifest=dict(schema=1,device=serial,bundle=bundle,version=version,entries=entries)
+            archive.writestr('manifest.json',json.dumps(manifest,ensure_ascii=True))
+        os.chmod(temp,0o600);os.link(temp,target)
+    emit('progress',text=f'Backup saved · {len(entries)} documents and folders')
+
+
+def validate_backup(archive,serial,bundle,version):
+    infos=archive.infolist()
+    if len(infos)>BACKUP_COUNT+1 or len({i.filename for i in infos})!=len(infos):
+        raise DeviceError('Invalid backup archive entries.')
+    info=archive.getinfo('manifest.json')
+    if info.file_size>4*1024**2:
+        raise DeviceError('Backup manifest is too large.')
+    record=json.loads(archive.read(info))
+    if not isinstance(record,dict) or record.get('schema')!=1 or record.get('device')!=serial or record.get('bundle')!=bundle or record.get('version')!=version:
+        raise DeviceError('Backup belongs to a different device, app or version.')
+    entries=record.get('entries')
+    if not isinstance(entries,list) or len(entries)>BACKUP_COUNT:
+        raise DeviceError('Invalid backup manifest.')
+    seen=set();members={'manifest.json'};dirs={'/Documents'};total=0
+    for entry in entries:
+        if not isinstance(entry,dict) or type(entry.get('directory')) is not bool:
+            raise DeviceError('Invalid backup item.')
+        path=backup_path(entry.get('path'))
+        key=backup_key(path)
+        if key in seen or path.count('/')>24:
+            raise DeviceError('Duplicate or nested backup path.')
+        seen.add(key)
+        if entry['directory']:
+            dirs.add(path)
+        else:
+            size=entry.get('size');member=entry.get('member');digest=entry.get('sha256')
+            if type(size) is not int or size<0 or total+size>BACKUP_LIMIT or not isinstance(member,str) or not re.fullmatch(r'files/[0-9]+',member) or member in members or not isinstance(digest,str) or not re.fullmatch(r'[0-9a-f]{64}',digest):
+                raise DeviceError('Invalid backup file metadata.')
+            item=archive.getinfo(member)
+            if item.file_size!=size or item.compress_type!=zipfile.ZIP_STORED or item.flag_bits&1:
+                raise DeviceError('Invalid backup file entry.')
+            members.add(member);total+=size
+    if members!={i.filename for i in infos} or any(backup_path(e['path']).rsplit('/',1)[0] not in dirs for e in entries):
+        raise DeviceError('Unexpected backup members or missing parent folders.')
+    return entries
+
+
+async def restore_documents_backup(afc,source,serial,bundle,version):
+    # Validate all bytes and paths before creating any remote file. Restore
+    # only into the same app/version on the same iPhone; no destructive merge.
+    with zipfile.ZipFile(source) as archive,tempfile.TemporaryDirectory(prefix='iphonemirror-restore-') as temp:
+        entries=validate_backup(archive,serial,bundle,version)
+        local=Path(temp)
+        for e in entries:
+            if e['directory']:continue
+            path=local/e['member'].split('/')[1]
+            with archive.open(e['member']) as src,path.open('xb') as dst:
+                shutil.copyfileobj(src,dst,TRANSFER_CHUNK)
+            if path.stat().st_size!=e['size'] or file_digest(path)!=e['sha256']:
+                raise DeviceError('Backup file hash does not match.')
+        await remote_stat_tree(afc,'documents','/Documents',directory=True)
+        # Check all existing destinations, including parent types, first.
+        for e in sorted(entries,key=lambda x:x['path'].count('/')):
+            path=backup_path(e['path'])
+            if await afc.exists(path):
+                if not e['directory']:
+                    raise DeviceError('Restore would overwrite '+e['path']+'. Nothing restored.')
+                await remote_stat_tree(afc,'documents',path,directory=True)
+        restored=0
+        try:
+            for e in sorted((x for x in entries if x['directory']),key=lambda x:x['path'].count('/')):
+                path=backup_path(e['path'])
+                if not await afc.exists(path):
+                    await remote_stat_tree(afc,'documents',path.rsplit('/',1)[0],directory=True)
+                    await afc.makedirs(path)
+                await remote_stat_tree(afc,'documents',path,directory=True)
+            for e in entries:
+                if e['directory']:continue
+                remote=backup_path(e['path']);directory,name=remote.rsplit('/',1)
+                await upload_remote(afc,'documents',directory,local/e['member'].split('/')[1],exact_name=name)
+                restored+=1
+        except Exception as exc:
+            raise DeviceError(f'Restored {restored} file(s) before stopping. Existing files were not intentionally replaced. Check the app before retrying: '+str(exc)) from exc
+    emit('progress',text=f'Restored {restored} file(s)')
+
+
+async def backup_operation(lockdown,args,serial,proxy_type):
+    from pymobiledevice3.services.house_arrest import HouseArrestService
+    bundle=validate_bundle_id(args.bundle)
+    async with proxy_type(lockdown=lockdown) as proxy:
+        rows=normalize_apps(await proxy.get_apps(application_type='User'))
+    row=next((r for r in rows if r['bundleID']==bundle),None)
+    if not row or row['version']!=args.app_version:
+        raise DeviceError('App or version changed. Refresh before backup or restore.')
+    async with await HouseArrestService.create(lockdown,bundle,documents_only=True) as afc:
+        if args.action=='backup':
+            if not args.output:raise DeviceError('Choose a backup destination.')
+            await create_documents_backup(afc,args.output,serial,bundle,row['version'])
+        else:
+            if not args.path or not args.approve_restore:raise DeviceError('Confirm restoring missing Documents first.')
+            await restore_documents_backup(afc,args.path,serial,bundle,row['version'])
+
+
+CRASH_EXTENSIONS=('.ips','.crash','.panic','.diag')
+
+
+async def crash_operation(lockdown,args):
+    from pymobiledevice3.services.crash_reports import CrashReportsManager
+    async with CrashReportsManager(lockdown) as manager:
+        afc=manager.afc
+        if args.action=='crash-list':
+            # Bounded directory scan; never flush, erase or change crash reports.
+            queue=[('',0)];items=[];visited=0
+            while queue and visited<1500:
+                directory,depth=queue.pop(0)
+                names=await asyncio.wait_for(afc.listdir(directory or '/'),10)
+                for name in sorted(names,reverse=True):
+                    if visited>=1500:break
+                    visited+=1
+                    try:
+                        path=safe_remote_path('crash',directory+'/'+name)
+                        info=await asyncio.wait_for(afc.stat(path),3)
+                        if info.get('st_ifmt')=='S_IFDIR' and depth<2:
+                            queue.append((path,depth+1))
+                        elif info.get('st_ifmt')=='S_IFREG' and path.lower().endswith(CRASH_EXTENSIONS):
+                            size=info.get('st_size')
+                            if type(size) is int and 0<=size<=32*1024**2:
+                                items.append(dict(name=path,directory=False,size=size))
+                    except Exception:
+                        continue
+            items.sort(key=lambda r:r['name'].rsplit('/',1)[-1],reverse=True)
+            emit('files',files=items[:300],more=visited>=1500 or len(items)>300)
+            return
+        path=safe_remote_path('crash',args.remote)
+        info=await remote_stat_tree(afc,'crash',path)
+        size=info.get('st_size')
+        if not path.lower().endswith(CRASH_EXTENSIONS) or info.get('st_ifmt')!='S_IFREG' or type(size) is not int or not 0<=size<=32*1024**2:
+            raise DeviceError('Not a supported crash report (maximum 32 MiB).')
+        if args.action=='crash-export':
+            if not args.output:raise DeviceError('Choose an export filename.')
+            await download_remote(afc,'crash',path,args.output)
+        else:
+            with tempfile.TemporaryDirectory() as temp:
+                local=Path(temp)/'report'
+                await download_remote(afc,'crash',path,local)
+                with local.open('rb') as stream:
+                    data=stream.read(1024**2)
+                text=data.decode('utf-8',errors='replace')
+                if size>len(data):text+='\n\n[Preview truncated; export for the complete report.]'
+                emit('crash',text=text)
+
+
 async def live_logs(lockdown, query):
     from pymobiledevice3.services.syslog import SyslogService
     query=(query or '')[:200].casefold()
@@ -1283,7 +1532,7 @@ async def run_action(args):
     from pymobiledevice3.lockdown import create_using_usbmux
     from pymobiledevice3.services.installation_proxy import InstallationProxyService
     from pymobiledevice3.services.streaming_zip_conduit import StreamingZipConduitService
-    if args.action in ('install', 'uninstall', 'sign', 'quick-install', 'renew', 'renew-all', 'file-list', 'file-download', 'file-upload', 'logs', 'battery') and not args.device:
+    if args.action in ('install', 'uninstall', 'sign', 'quick-install', 'renew', 'renew-all', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export') and not args.device:
         raise DeviceError('Refresh device information before changing installed apps.')
     serial = choose_usb(await asyncio.wait_for(list_devices(), 5), args.device)
     candidate = inspect_ipa(args.path) if args.action in ('install', 'quick-install') else None
@@ -1292,6 +1541,12 @@ async def run_action(args):
     if args.action == 'uninstall':
         validate_bundle_id(args.bundle)
     emit('progress', text='Connecting to the selected iPhone…')
+    if args.action=='duplicate':
+        def duplicate_progress(percent):
+            if isinstance(percent,(int,float)) and 0<=percent<=100:
+                emit('progress',text='Installing separate copy…',percent=90+float(percent)/10)
+        await duplicate_app(args,serial,list_devices,create_using_usbmux,InstallationProxyService,duplicate_progress)
+        return
     if args.action in ('renew', 'renew-all'):
         def renewal_progress(percent):
             if isinstance(percent, (int, float)) and 0 <= percent <= 100:
@@ -1315,6 +1570,12 @@ async def run_action(args):
         # Check both transport enumeration and the paired endpoint, never a Wi-Fi device.
         if lockdown.udid != serial:
             raise DeviceError('Device identity changed. Refresh App Manager.')
+        if args.action in ('backup','restore'):
+            await backup_operation(lockdown,args,serial,InstallationProxyService)
+            return
+        if args.action in ('crash-list','crash-view','crash-export'):
+            await crash_operation(lockdown,args)
+            return
         if args.action in ('file-list','file-download','file-upload'):
             await file_operation(lockdown,args)
             return
@@ -1365,7 +1626,7 @@ async def run_action(args):
 
 async def with_parent(args):
     task = asyncio.create_task(run_action(args))
-    limit = 2400 * min(32, max(1, len(getattr(args, 'renew_bundle', []) or []))) if args.action == 'renew-all' else (2400 if args.action in ('quick-install', 'renew') else (1800 if args.action in ('install', 'sign','file-download','file-upload') else 120))
+    limit = 2400 * min(32, max(1, len(getattr(args, 'renew_bundle', []) or []))) if args.action == 'renew-all' else (2400 if args.action in ('quick-install', 'renew','duplicate') else (1800 if args.action in ('install', 'sign','file-download','file-upload','backup','restore','crash-list','crash-export') else 120))
     deadline = asyncio.get_running_loop().time() + limit
     try:
         while not task.done():
@@ -1433,7 +1694,7 @@ def describe_error(exc, action):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'quick-install', 'authorize-signing', 'renew', 'renew-all', 'file-list', 'file-download', 'file-upload', 'logs', 'battery'])
+    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'quick-install', 'authorize-signing', 'renew', 'renew-all', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export'])
     parser.add_argument('--path')
     parser.add_argument('--device')
     parser.add_argument('--bundle')
@@ -1445,6 +1706,9 @@ def main(argv=None):
     parser.add_argument('--approve-provisioning', action='store_true')
     parser.add_argument('--allow-reduced', action='store_true')
     parser.add_argument('--remember', action='store_true')
+    parser.add_argument('--auto-renew', action='store_true')
+    parser.add_argument('--app-version')
+    parser.add_argument('--approve-restore',action='store_true')
     parser.add_argument('--icons', action='store_true')
     parser.add_argument('--scope',choices=['photos','documents'])
     parser.add_argument('--remote')
@@ -1476,7 +1740,7 @@ def main(argv=None):
         else:
             if args.action in ('inspect', 'install', 'sign', 'quick-install') and not args.path:
                 raise DeviceError('Choose an IPA file.')
-            if args.action in ('install', 'uninstall', 'sign', 'quick-install', 'renew') and not args.bundle:
+            if args.action in ('install', 'uninstall', 'sign', 'quick-install', 'renew','duplicate','backup','restore') and not args.bundle:
                 raise DeviceError('Missing application identifier.')
             if args.action == 'sign' and not (args.profile and args.output and args.new_bundle):
                 raise DeviceError('Choose a profile, new IPA output and matching bundle identifier.')
@@ -1484,6 +1748,8 @@ def main(argv=None):
                 quick_bundle_id(args.bundle, args.team)
                 if not args.device or not args.approve_provisioning:
                     raise DeviceError('Confirm the target iPhone and Apple provisioning first.')
+            if args.action in ('backup','restore') and not args.app_version:
+                raise DeviceError('Refresh app version before backup or restore.')
             # Never inherit a remote device override from a shell environment.
             for key in tuple(os.environ):
                 if key.startswith('PYMOBILEDEVICE3_'):

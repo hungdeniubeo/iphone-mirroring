@@ -360,5 +360,15 @@ test("manager-renew/eligibility") {
     try expect(!unknown.canRenew && unknown.showsRenew,"unknown expiry must not enable renewal")
     try expect(!store.canRenew && !store.showsRenew,"no action on unrelated store app")
 }
+test("manager-auto-renew/due-and-eligible") {
+    let now=Date(timeIntervalSince1970:2000000000)
+    let due=ManagerApp(bundleID:"a",name:"Due",version:"1",profileExpiry:now.timeIntervalSince1970+86400,librarySaved:true,renewable:true)
+    let later=ManagerApp(bundleID:"b",name:"Later",version:"1",profileExpiry:now.timeIntervalSince1970+86401,librarySaved:true,renewable:true)
+    let missing=ManagerApp(bundleID:"c",name:"Missing",version:"1",profileExpiry:now.timeIntervalSince1970+1)
+    try expect(AutoRenewPolicy.due(due,now:now),"24h inclusive")
+    try expect(!AutoRenewPolicy.due(later,now:now),"not early")
+    try expect(!AutoRenewPolicy.due(missing,now:now),"no original")
+    try expect(AutoRenewPolicy.key(device:"one",bundle:"a") != AutoRenewPolicy.key(device:"two",bundle:"a"),"device scoped")
+}
 print("Swift protocol: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }
