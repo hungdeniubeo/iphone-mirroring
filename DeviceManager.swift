@@ -10,6 +10,14 @@ private struct ManagerDevice: Decodable {
 // Foundation-only filtering: used by both the native table and portable tests.
 struct ManagerApp: Decodable {
     let bundleID:String, name:String, version:String
+    var profileExpiry:Double?
+    func expiryLabel(now:Date = Date())->String {
+        guard let seconds=profileExpiry,seconds.isFinite else{return "Unknown"}
+        let remaining=seconds-now.timeIntervalSince1970
+        if remaining<=0{return "Expired"}
+        if remaining<86400{return "<1 day"}
+        return "\(Int(ceil(remaining/86400))) days"
+    }
     static func filtered(_ apps:[ManagerApp], query:String)->[ManagerApp] {
         let terms=query.split(whereSeparator: \.isWhitespace).map(String.init)
         guard !terms.isEmpty else{return apps}
@@ -165,10 +173,10 @@ private struct ManagerEvent: Decodable {
         let scroll=NSScrollView(frame:NSRect(x:260,y:60,width:400,height:326))
         scroll.hasVerticalScroller=true;scroll.autohidesScrollers=true;scroll.borderType = .noBorder
         scroll.drawsBackground=false
-        table.headerView=nil;table.style = .inset;table.rowHeight=38;table.intercellSpacing=NSSize(width:6,height:2)
+        table.headerView=NSTableHeaderView();table.style = .inset;table.rowHeight=38;table.intercellSpacing=NSSize(width:6,height:2)
         table.backgroundColor = .clear;table.usesAlternatingRowBackgroundColors=false;table.allowsMultipleSelection=false
         table.allowsEmptySelection=true;table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
-        for (id,title,width) in [("app","Application",296.0),("version","Version",76.0)] {
+        for (id,title,width) in [("app","Application",216.0),("version","Version",65.0),("expiry","Profile expiry",91.0)] {
             let c=NSTableColumn(identifier:NSUserInterfaceItemIdentifier(id));c.title=title;c.width=CGFloat(width);c.minWidth=CGFloat(width)/2;table.addTableColumn(c)
         }
         scroll.documentView=table
@@ -221,6 +229,18 @@ private struct ManagerEvent: Decodable {
         guard visibleApps.indices.contains(row),let column=tableColumn else{return nil}
         let app=visibleApps[row],width=max(1,column.width)
         let cell=NSTableCellView(frame:NSRect(x:0,y:0,width:width,height:table.rowHeight))
+        if column.identifier.rawValue=="expiry" {
+            let expiry=NSTextField(labelWithString:app.expiryLabel())
+            label(expiry,NSRect(x:3,y:10,width:max(0,width-8),height:18),11,secondary:true)
+            expiry.autoresizingMask = [.width]
+            if let seconds=app.profileExpiry,seconds.isFinite {
+                let date=Date(timeIntervalSince1970:seconds)
+                let remaining=date.timeIntervalSinceNow
+                expiry.textColor = remaining<=0 ? .systemRed:(remaining<=3*86400 ? .systemOrange:.systemGreen)
+                expiry.toolTip="Matching device profile: "+DateFormatter.localizedString(from:date,dateStyle:.medium,timeStyle:.short)+" · Not a signature or revocation check."
+            }else{expiry.toolTip="No unambiguous matching device profile available."}
+            cell.addSubview(expiry);cell.textField=expiry;return cell
+        }
         if column.identifier.rawValue=="version" {
             let version=NSTextField(labelWithString:app.version)
             label(version,NSRect(x:3,y:10,width:max(0,width-8),height:18),11,secondary:true)

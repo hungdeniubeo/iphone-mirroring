@@ -700,6 +700,44 @@ def normalize_apps(raw):
     return sorted(rows, key=lambda row: (row['name'].casefold(), row['bundleID']))
 
 
+def annotate_profile_expiry(rows, raw, profiles):
+    """Only report an exact, unambiguous device profile candidate, not signature validity."""
+    for row in rows:
+        metadata = raw.get(row['bundleID'], {})
+        app_id = metadata.get('ApplicationIdentifier') or metadata.get('application-identifier')
+        if not isinstance(app_id, str):
+            continue
+        if app_id.partition('.')[2] != row['bundleID']:
+            continue
+        dates = set()
+        for profile in profiles:
+            if not isinstance(profile, dict):
+                continue
+            grants = profile.get('Entitlements')
+            if not isinstance(grants, dict) or grants.get('application-identifier') != app_id:
+                continue
+            expiry = profile.get('ExpirationDate')
+            if isinstance(expiry, datetime):
+                expiry = expiry.replace(tzinfo=timezone.utc) if expiry.tzinfo is None else expiry.astimezone(timezone.utc)
+                dates.add(expiry)
+        if len(dates) == 1:
+            row['profileExpiry'] = next(iter(dates)).timestamp()
+    return rows
+
+
+async def device_profile_expiry(lockdown, rows, raw):
+    try:
+        from pymobiledevice3.services.misagent import MisagentService
+        async def read():
+            async with MisagentService(lockdown) as service:
+                return [profile.plist for profile in await service.copy_all()]
+        profiles = await asyncio.wait_for(read(), 8)
+        return annotate_profile_expiry(rows, raw, profiles)
+    except Exception:
+        # Some iOS versions refuse profile enumeration; keep App Manager usable.
+        return rows
+
+
 async def optional_value(lockdown, domain, key):
     try:
         return await asyncio.wait_for(lockdown.get_value(domain, key), 3)
@@ -841,7 +879,9 @@ async def run_action(args):
         if args.action == 'snapshot':
             info = await device_info(lockdown, serial)
             async with InstallationProxyService(lockdown=lockdown) as proxy:
-                apps = normalize_apps(await proxy.get_apps(application_type='User'))
+                raw = await proxy.get_apps(application_type='User')
+                apps = normalize_apps(raw)
+            apps = await device_profile_expiry(lockdown, apps, raw)
             emit('snapshot', device=info, apps=apps)
             return
         choose_usb(await asyncio.wait_for(list_devices(), 5), serial)
