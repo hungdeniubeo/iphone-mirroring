@@ -127,3 +127,7 @@ A release is not considered hardware-validated until these results are recorded.
 ## v1.9.0 device tools and playback
 
 - Browse DCIM read-only and a file-sharing app's Documents; test inaccessible apps, pagination, Unicode filenames, symlinks, disconnect, 0-byte and large transfers, unique uploads and local no-overwrite. Confirm uploaded hash matches and no changes to other app data. Capture filtered and unfiltered logs; check timeout and privacy. Check battery/charging changes. Toggle audio with music, silence, disconnect and reconnect; test bounded latency, no subscriber accumulation and Mac output device. Compare Balanced and Low Latency on a real device; record skip/queue/ACK values, not assumed speed improvements.
+
+## v2.0.0 touch gestures and shortcuts
+
+- Record two taps and a drag, stop and replay once on the same screen. Confirm coordinates and release order; abort via mouse, keyboard, focus loss, rotation, disconnect and reconnect. Do not replay on a different device or record keyboard/clipboard data. Verify no gesture stuck after cancellation, and that the original controls still respond. Configure unique shortcuts, reject duplicates/invalid keys, restart and reset defaults. Validate large file transfer, readback errors and icon fallback again.

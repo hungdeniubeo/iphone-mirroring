@@ -788,7 +788,7 @@ async def device_icons(lockdown, rows):
             for row in ordered[:32]:
                 try:
                     data = await asyncio.wait_for(service.get_icon_pngdata(row['bundleID']), 0.8)
-                    if isinstance(data, bytes) and data.startswith(b'\x89PNG\r\n\x1a\n') and len(data) <= 131072 and total+len(data) <= 1024**2:
+                    if isinstance(data, bytes) and 24 <= len(data) <= 131072 and data.startswith(b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR') and all(0 < d <= 512 for d in struct.unpack('>II', data[16:24])) and total+len(data) <= 1024**2:
                         row['iconPNG'] = base64.b64encode(data).decode('ascii')
                         total += len(data)
                 except Exception:
@@ -1165,8 +1165,9 @@ async def download_remote(afc, scope, remote, output):
                     raise DeviceError('Remote file changed or download was interrupted.')
                 stream.write(chunk);copied+=len(chunk)
                 emit('progress',text='Downloading file…',percent=100*copied/max(1,size))
-            if await afc.fread(handle,1):
-                raise DeviceError('Remote file grew during download.')
+            after=await asyncio.wait_for(afc.stat(remote),5)
+            if after.get('st_size')!=size or after.get('st_mtime')!=info.get('st_mtime'):
+                raise DeviceError('Remote file changed during download.')
         await afc.fclose(handle);handle=None
         os.link(tmp,target)
     finally:
@@ -1188,11 +1189,12 @@ async def upload_remote(afc, scope, directory, source):
     remote=remote_child(scope,directory,uuid.uuid4().hex[:8]+'-'+path.name)
     stage=remote_child(scope,directory,'.iphonemirror-'+uuid.uuid4().hex)
     handle=None
+    created=False
     try:
         if await afc.exists(stage) or await afc.exists(remote):
             raise DeviceError('Destination already exists.')
         digest=hashlib.sha256();copied=0
-        handle=await afc.fopen(stage,'w')
+        handle=await afc.fopen(stage,'w');created=True
         with path.open('rb') as stream:
             while chunk:=stream.read(TRANSFER_CHUNK):
                 copied+=len(chunk)
@@ -1221,7 +1223,7 @@ async def upload_remote(afc, scope, directory, source):
             with contextlib.suppress(Exception):
                 await afc.fclose(handle)
         with contextlib.suppress(Exception):
-            if await afc.exists(stage):
+            if created and await afc.exists(stage):
                 await afc.rm_single(stage)
 
 

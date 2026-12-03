@@ -20,7 +20,7 @@ class RemoteFileTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_download_and_no_overwrite(self):
         service=AsyncMock()
-        service.stat.side_effect=[{'st_ifmt':'S_IFDIR'},{'st_ifmt':'S_IFREG','st_size':4}]*2
+        service.stat.side_effect=[{'st_ifmt':'S_IFDIR'},{'st_ifmt':'S_IFREG','st_size':4},{'st_ifmt':'S_IFREG','st_size':4},{'st_ifmt':'S_IFDIR'},{'st_ifmt':'S_IFREG','st_size':4}]
         service.fopen.return_value=1;service.fread.side_effect=[b'abcd',b'']
         with tempfile.TemporaryDirectory() as folder,patch.object(dt,'emit'):
             output=pathlib.Path(folder)/'new'

@@ -208,6 +208,9 @@ private final class MirrorPhoneStage:NSView {
     private var miniMode=false, showLiveStats=false
     private var recording=false, recordingStopping=false, pendingRecordingQuit=false
     private var lastRecording:URL?
+    private let shortcutNames=["Home","Lock","Rotate Right","Screenshot","Screen Recording","Apps & Device"]
+    private var shortcutItems=[NSMenuItem]()
+    private let shortcutPreference="iPhoneMirror.shortcuts.v1"
     private var nativeAudio:NativeAudio?, audioEpoch=0,lowLatencyMode=false
     private var chromeViews=[NSView](), normalStageConstraints=[NSLayoutConstraint](), miniStageConstraints=[NSLayoutConstraint]()
     private struct SetupStatus:Decodable {let state:String;let message:String}
@@ -234,6 +237,7 @@ private final class MirrorPhoneStage:NSView {
         let appMenu=NSMenu(title:"iPhoneMirror Unified")
         appMenu.addItem(NSMenuItem(title:"About iPhoneMirror",action:#selector(NSApplication.orderFrontStandardAboutPanel(_:)),keyEquivalent:""))
         let update=NSMenuItem(title:"Check for Updates…",action:#selector(checkUpdate(_:)),keyEquivalent:"");update.target=self;appMenu.addItem(update)
+        appMenu.addItem(actionItem("Keyboard Shortcuts…",#selector(editShortcuts(_:))))
         appMenu.addItem(.separator());appMenu.addItem(NSMenuItem(title:"Quit iPhoneMirror Unified",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q"));appItem.submenu=appMenu
         let editItem=NSMenuItem();main.addItem(editItem);let edit=NSMenu(title:"Edit")
         edit.addItem(NSMenuItem(title:"Cut",action:#selector(NSText.cut(_:)),keyEquivalent:"x"))
@@ -267,12 +271,20 @@ private final class MirrorPhoneStage:NSView {
         let manager=actionItem("Apps & Device…",#selector(showDeviceManager(_:)))
         manager.keyEquivalent="a";manager.keyEquivalentModifierMask=[.command,.shift]
         deviceMenu.addItem(manager)
+        let home=actionItem("Home",#selector(shortcutHome(_:))),lock=actionItem("Lock",#selector(shortcutLock(_:))),rotate=actionItem("Rotate Right",#selector(rotateRight(_:)))
+        deviceMenu.addItem(home);deviceMenu.addItem(lock);deviceMenu.addItem(rotate)
+        deviceMenu.addItem(.separator())
+        deviceMenu.addItem(actionItem("Record Touch Gestures",#selector(toggleTouchRecording(_:))))
+        deviceMenu.addItem(actionItem("Play Recorded Touch Gestures…",#selector(playTouchMacro(_:))))
+        deviceMenu.addItem(actionItem("Stop Touch Playback",#selector(stopTouchMacro(_:))))
         deviceMenu.addItem(actionItem("IPA Expiry Notifications",#selector(toggleExpiryAlerts(_:))))
         deviceMenu.addItem(actionItem("Prepare / Reconnect iPhone",#selector(reconnect(_:))))
         deviceMenu.addItem(.separator())
         for item in audioMenuItems()+[siriMenuItem()] {deviceMenu.addItem(item)}
         deviceItem.submenu=deviceMenu
         NSApp.mainMenu=main
+        shortcutItems=[home,lock,rotate,capture,record,manager]
+        applyShortcuts(UserDefaults.standard.stringArray(forKey:shortcutPreference) ?? [])
     }
     private func label(_ text:String, size:CGFloat=11,mono:Bool=false)->NSTextField {
         let l=NSTextField(labelWithString:text);l.font=mono ? .monospacedSystemFont(ofSize:size,weight:.regular):.systemFont(ofSize:size)
@@ -334,7 +346,8 @@ private final class MirrorPhoneStage:NSView {
         phoneStage.setLive(ready,title:statusLabel.stringValue,subtitle:hint,detail:text)
     }
     private func setClipStatus(_ text:String) {
-        clipLabel.stringValue=recording && !text.contains("Recording") && !text.contains("recording") ? "● Recording · "+text:text;clipLabel.toolTip=text
+        let activePrefix=recording ? "● REC · ":(phone?.recordingTouches==true ? "● Touch REC · ":"")
+        clipLabel.stringValue=activePrefix+text;clipLabel.toolTip=text
     }
     private func makeWindow(present: Bool = true) {
         // Compact portrait window; preserve the phone's native aspect within it.
@@ -352,6 +365,7 @@ private final class MirrorPhoneStage:NSView {
         let root=MirrorWindowFrame(frame:.zero);window.contentView=root
         let contentTop=(window.contentLayoutGuide as? NSLayoutGuide)?.topAnchor ?? root.topAnchor
         phone=PhoneView(frame:.zero)
+        phone.onTouchStatus={[weak self] message in self?.setClipStatus(message)}
         phoneStage=MirrorPhoneStage(phone:phone);phoneStage.translatesAutoresizingMaskIntoConstraints=false
 
         statusDot=NSView();statusDot.wantsLayer=true;statusDot.layer?.cornerRadius=3.5
@@ -507,6 +521,52 @@ private final class MirrorPhoneStage:NSView {
         else {NSLayoutConstraint.deactivate(miniStageConstraints);NSLayoutConstraint.activate(normalStageConstraints)}
         chromeViews.forEach{$0.isHidden=miniMode};window.contentView?.layoutSubtreeIfNeeded();window.makeFirstResponder(phone)
     }
+    private func applyShortcuts(_ values:[String]){
+        let defaults=["","","","s","r","a"]
+        let keys=(values.count==shortcutNames.count ? ShortcutPolicy.normalized(values):nil) ?? Array(repeating:"",count:shortcutNames.count)
+        for i in shortcutItems.indices {
+            shortcutItems[i].keyEquivalent=keys[i].isEmpty ? defaults[i]:keys[i]
+            shortcutItems[i].keyEquivalentModifierMask=keys[i].isEmpty ? [.command,.shift]:[.command,.option]
+        }
+    }
+    @objc private func editShortcuts(_ sender:Any?){
+        guard window.attachedSheet==nil else{return}
+        let saved=UserDefaults.standard.stringArray(forKey:shortcutPreference) ?? []
+        let keys=saved.count==shortcutNames.count ? saved:Array(repeating:"",count:shortcutNames.count)
+        let alert=NSAlert();alert.messageText="Keyboard Shortcuts"
+        alert.informativeText="Custom shortcuts use ⌘ + Option + a letter or number. Leave blank to keep the original shortcut. Duplicate keys are not allowed."
+        let accessory=NSView(frame:NSRect(x:0,y:0,width:340,height:CGFloat(shortcutNames.count*30)))
+        var fields=[NSTextField]()
+        for i in shortcutNames.indices {
+            let y=CGFloat(shortcutNames.count-i-1)*30
+            let title=NSTextField(labelWithString:shortcutNames[i]);title.frame=NSRect(x:0,y:y+4,width:240,height:20);accessory.addSubview(title)
+            let field=NSTextField(frame:NSRect(x:254,y:y,width:72,height:24));field.stringValue=keys[i];field.placeholderString="Default";accessory.addSubview(field);fields.append(field)
+        }
+        alert.accessoryView=accessory;alert.addButton(withTitle:"Save");alert.addButton(withTitle:"Reset Defaults");alert.addButton(withTitle:"Cancel")
+        let result=alert.runModal()
+        if result == .alertSecondButtonReturn {UserDefaults.standard.removeObject(forKey:shortcutPreference);applyShortcuts([]);return}
+        guard result == .alertFirstButtonReturn else{return}
+        guard let normalized=ShortcutPolicy.normalized(fields.map{$0.stringValue}) else{setClipStatus("Invalid or duplicate custom shortcut");return}
+        UserDefaults.standard.set(normalized,forKey:shortcutPreference);applyShortcuts(normalized);setClipStatus("Keyboard shortcuts saved")
+    }
+    @objc private func shortcutHome(_ sender:Any?){if connected && window.attachedSheet==nil{phone.button("home");window.makeFirstResponder(phone)}}
+    @objc private func shortcutLock(_ sender:Any?){if connected && window.attachedSheet==nil{phone.button("lock");window.makeFirstResponder(phone)}}
+    @objc private func toggleTouchRecording(_ sender:Any?){
+        guard connected,window.attachedSheet==nil else{return}
+        if phone.recordingTouches{phone.finishTouchRecording();return}
+        window.makeFirstResponder(phone)
+        if !phone.startTouchRecording(){setClipStatus("Cannot record touch gestures right now")}
+    }
+    @objc private func playTouchMacro(_ sender:Any?){
+        guard connected,window.attachedSheet==nil,phone.hasTouchMacro,!phone.recordingTouches,!phone.playingTouches else{return}
+        let alert=NSAlert();alert.messageText="Replay recorded gestures?"
+        alert.informativeText="Only replay on the same iPhone and screen orientation, with the app in the expected state. Gestures may tap buttons or change data. Any manual input, connection change or loss of focus stops playback."
+        alert.addButton(withTitle:"Play Once");alert.addButton(withTitle:"Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else{return}
+        window.makeKeyAndOrderFront(nil);window.makeFirstResponder(phone)
+        if !phone.playTouchMacro(){setClipStatus("Touch playback is unavailable")}
+    }
+    @objc private func stopTouchMacro(_ sender:Any?){phone.stopTouchPlayback()}
     @objc private func toggleLowLatency(_ sender:Any?) {
         lowLatencyMode.toggle();stream?.setLowLatency(lowLatencyMode)
         setClipStatus(lowLatencyMode ? "Low latency mode · more aggressive frame recovery":"Balanced video mode")
@@ -600,6 +660,10 @@ private final class MirrorPhoneStage:NSView {
         })==true {lastExpiryCheck=uptime}
     }
     func validateMenuItem(_ menuItem:NSMenuItem)->Bool {
+        if menuItem.action == #selector(toggleTouchRecording(_:)){menuItem.title=phone.recordingTouches ? "Stop Touch Recording":"Record Touch Gestures";return connected && window.attachedSheet==nil && !phone.playingTouches}
+        if menuItem.action == #selector(playTouchMacro(_:)){return connected && window.attachedSheet==nil && phone.hasTouchMacro && !phone.playingTouches && !phone.recordingTouches}
+        if menuItem.action == #selector(stopTouchMacro(_:)){return phone.playingTouches}
+        if menuItem.action == #selector(shortcutHome(_:)) || menuItem.action == #selector(shortcutLock(_:)){return connected && window.attachedSheet==nil}
         if menuItem.action == #selector(toggleMiniMode(_:)){menuItem.state=miniMode ? .on:.off;return window.attachedSheet==nil}
         if menuItem.action == #selector(toggleLiveStats(_:)){menuItem.state=showLiveStats ? .on:.off;return true}
         if menuItem.action == #selector(toggleLowLatency(_:)){menuItem.state=lowLatencyMode ? .on:.off;return true}
@@ -812,7 +876,7 @@ private final class MirrorPhoneStage:NSView {
         guard let s=stats else{return}
         statsLabel.stringValue=String(format:"%d×%d · RX %.0f · %.1f Mb/s",s.width,s.height,s.rx,s.mbps)
         statsLabel.toolTip=String(format:"%d × %d coded pixels\nRX %.0f AU/s · Enqueue %.0f samples/s\nHEVC %.1f Mb/s · Video Q %d · Skipped %d\nHID wait %.0f ms · ACK %.0f ms · Q %d",s.width,s.height,s.rx,s.enqueued,s.mbps,s.wait,s.skipped,hidWait,hidAck,hidQ)
-        if showLiveStats && connected {clipLabel.stringValue=(recording ? "● REC · ":"")+String(format:"RX %.0f · %.1f Mb/s · Q %d · ACK %.0f ms",s.rx,s.mbps,s.wait,hidAck);clipLabel.toolTip=statsLabel.toolTip}
+        if showLiveStats && connected {clipLabel.stringValue=(recording ? "● REC · ":(phone.recordingTouches ? "● Touch REC · ":""))+String(format:"RX %.0f · %.1f Mb/s · Q %d · ACK %.0f ms",s.rx,s.mbps,s.wait,hidAck);clipLabel.toolTip=statsLabel.toolTip}
     }
     @objc private func reconnect(_ sender:Any?) {
         phone.stopInputLocally();pump?.reset();clipboard?.setConnected(false);connected=false;setControls(false);setStatus("Reconnecting…")

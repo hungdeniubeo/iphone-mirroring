@@ -1,3 +1,8 @@
+# 2.0.0
+
+- Add local manual touch gesture capture and confirmed one-shot replay on the same connected device/orientation. Keep recordings in memory only, cap duration/event count, and stop on user input, focus loss or disconnect. Add native custom Command-Option keyboard shortcuts with duplicate validation and reset.
+- Harden file download change detection, staged upload cleanup and icon bounds. Includes the 1.7–1.9 IPA library/renewal, expiry alerts, desktop tools, video-only screen recording, file sharing, device logs, battery, opt-in audio and low-latency controls. USB-only single-device support remains intentional until multi-device and wireless routing can be hardware-validated.
+
 # 1.9.0
 
 - Browse read-only camera-roll files and shared Documents for supported apps; download to new local files and upload verified copies with unique filenames. No arbitrary device filesystem access, deletion or overwrite.

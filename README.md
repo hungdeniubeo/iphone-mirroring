@@ -89,6 +89,12 @@ Choose **View → Start Screen Recording** (⌘⇧R). The original compressed HE
 - **Advanced… → Live Device Logs…** displays up to 30 seconds or 600 matching lines in a local selectable window. Logs are not saved automatically or uploaded. Battery status refreshes each minute while the manager is visible and idle.
 - **View → Low Latency Mode** limits the render queue more aggressively (may skip more frames), with the balanced default unchanged. **Play iPhone Audio on Mac** subscribes to the pinned service's 48 kHz stereo PCM feed. Recording remains video-only.
 
+## Touch gestures and shortcuts (v2.0.0)
+
+- **Device → Record Touch Gestures** captures manual taps and drags (not keyboard, clipboard, scroll wheel or passwords) in memory. Stop recording, return to the expected device screen, then choose **Play Recorded Touch Gestures…** and confirm a single replay. Same connection and geometry only, bounded to 120 seconds/1024 events; any manual input, focus loss or connection change cancels playback. A disconnect clears the recording. Use only on apps and workflows you are authorized to test.
+- **iPhoneMirror Unified → Keyboard Shortcuts…** configures Command-Option-letter/number shortcuts for Home, Lock, Rotate, Screenshot, Recording and Apps & Device. Blank fields preserve the original defaults; duplicates are rejected.
+- Wireless mirroring and simultaneous multiple-device control are not implemented; current USB routing deliberately requires one trusted iPhone. They need separate connection and physical-device safety validation. Video recording does not include sound or click overlays.
+
 ## Updates
 
 Click **Update** to check this repository's latest stable Release. If a newer matching build exists, approve **Download & Install**. The updater checks the release asset's SHA-256 digest, bundle identifier, version, architecture metadata and macOS code signature before replacing the app and relaunching it. The previous bundle and installer log are retained in a hidden `.iPhoneMirror-update-*` folder beside the app for manual rollback. Remove old backups only after verifying the new version. Install the app in a writable location; app translocation or a read-only disk image will prevent self-updates.

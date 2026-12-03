@@ -293,5 +293,21 @@ test("audio-pcm/invalid-length") {
     do{_ = try parser.append(Data([0,0,0,3]));throw TestFailure(description:"Accepted non-stereo record")}
     catch WireError.invalidLength{}
 }
+test("touch-macro/validation") {
+    let start=TouchMacroStep(offset:0,release:false,x:100,y:200)
+    let end=TouchMacroStep(offset:0.1,release:true,x:200,y:300)
+    try expect(TouchMacro.valid([start,end]),"valid complete tap")
+    try expect(!TouchMacro.valid([start]),"must release")
+    try expect(!TouchMacro.valid([end,start,end]),"unexpected initial release")
+    try expect(!TouchMacro.valid([start,end,end]),"duplicate release")
+    try expect(!TouchMacro.valid([start,TouchMacroStep(offset:121,release:true,x:0,y:0)]),"duration bound")
+    try expect(!TouchMacro.valid([start,TouchMacroStep(offset:0.1,release:true,x:65536,y:0)]),"coordinate bound")
+}
+test("shortcuts/validation") {
+    try expect(ShortcutPolicy.normalized([" H ","","1"])==["h","","1"],"valid normalized keys")
+    try expect(ShortcutPolicy.normalized(["A","a"])==nil,"duplicate")
+    try expect(ShortcutPolicy.normalized(["!"])==nil,"unsupported character")
+    try expect(ShortcutPolicy.normalized(["ab"])==nil,"multi-character")
+}
 print("Swift protocol: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }

@@ -176,6 +176,10 @@ final class PhoneView:NSView {
     }
     private var pressed=Set<Int>(),mods=Set<Int>()
     private var down=false,gesture=0,lastTouch:(Int,Int)?
+    private var touchSteps=[TouchMacroStep](),macroGeometry:VideoGeometry?,touchOrigin:Double?,touchStarted=0.0,touchEpoch=0
+    private(set) var recordingTouches=false,playingTouches=false
+    var onTouchStatus:((String)->Void)?
+    var hasTouchMacro:Bool {TouchMacro.valid(touchSteps) && macroGeometry==geometry}
     private var wheelTimer:Timer?,wheelStop:Timer?,wheelPoint:CGPoint?,wheelAxis=0,wheelAccum:Double=0
     private var wheelActive=false,wheelWaiting=false,wheelEpoch=0,wheelStep=0,wheelStart=CGPoint.zero,wheelEnd=CGPoint.zero,wheelSteps=7
     private var lastWheelTime:TimeInterval = -100,wheelDirection:Double=0
@@ -208,50 +212,100 @@ final class PhoneView:NSView {
         if !clamp && !contentRect.contains(p) {return nil}
         return CGPoint(x:min(1,max(0,(p.x-contentRect.minX)/contentRect.width)),y:min(1,max(0,(contentRect.maxY-p.y)/contentRect.height)))
     }
+    func startTouchRecording()->Bool {
+        guard pump?.ready==true,let geometry=geometry,!down,!playingTouches,!recordingTouches else{return false}
+        cancelWheel();touchSteps=[];macroGeometry=geometry;touchOrigin=nil;touchStarted=ProcessInfo.processInfo.systemUptime
+        recordingTouches=true;onTouchStatus?("● Recording manual touch gestures");return true
+    }
+    func finishTouchRecording(){
+        guard recordingTouches else{return};recordingTouches=false
+        if let last=touchSteps.last,!last.release,touchSteps.count<TouchMacro.maxSteps {
+            touchSteps.append(TouchMacroStep(offset:min(TouchMacro.maxDuration,last.offset+0.05),release:true,x:last.x,y:last.y))
+        }
+        if !TouchMacro.valid(touchSteps){touchSteps=[];macroGeometry=nil}
+        onTouchStatus?(touchSteps.isEmpty ? "No completed touch gestures":"Touch recording saved in memory · \(touchSteps.count) events")
+    }
+    private func rememberTouch(_ point:(Int,Int),release:Bool){
+        guard recordingTouches,down,geometry==macroGeometry else{return}
+        let now=ProcessInfo.processInfo.systemUptime
+        if touchOrigin==nil{touchOrigin=now}
+        if now-touchStarted>TouchMacro.maxDuration || touchSteps.count>=TouchMacro.maxSteps-1 {
+            finishTouchRecording();return
+        }
+        touchSteps.append(TouchMacroStep(offset:now-(touchOrigin ?? now),release:release,x:point.0,y:point.1))
+    }
+    func playTouchMacro()->Bool {
+        guard pump?.ready==true,!recordingTouches,!playingTouches,!down,hasTouchMacro,window?.isKeyWindow==true else{return false}
+        cancelInput();playingTouches=true;touchEpoch+=1
+        let epoch=touchEpoch,started=ProcessInfo.processInfo.systemUptime
+        onTouchStatus?("Playing recorded touch gestures")
+        playStep(0,epoch:epoch,started:started)
+        return true
+    }
+    private func playStep(_ index:Int,epoch:Int,started:Double){
+        guard playingTouches,touchEpoch==epoch else{return}
+        guard pump?.ready==true,geometry==macroGeometry,window?.isKeyWindow==true,!down else{stopTouchPlayback();return}
+        guard touchSteps.indices.contains(index) else{playingTouches=false;onTouchStatus?("Touch playback complete");return}
+        let step=touchSteps[index],delay=max(0,started+step.offset-ProcessInfo.processInfo.systemUptime)
+        DispatchQueue.main.asyncAfter(deadline:.now()+delay){[weak self] in
+            guard let self=self,self.playingTouches,self.touchEpoch==epoch else{return}
+            guard self.pump?.ready==true,self.geometry==self.macroGeometry,self.window?.isKeyWindow==true,!self.down else{self.stopTouchPlayback();return}
+            self.pump?.enqueue(["op":"touch","type":step.release ? "release":"contact","x":step.x,"y":step.y]){[weak self] ok in
+                guard let self=self,self.playingTouches,self.touchEpoch==epoch else{return}
+                if ok{self.playStep(index+1,epoch:epoch,started:started)}else{self.stopTouchPlayback()}
+            }
+        }
+    }
+    func stopTouchPlayback(){
+        guard playingTouches else{return}
+        playingTouches=false;touchEpoch+=1
+        if pump?.ready==true {pump?.enqueue(["op":"release-all"])}
+        onTouchStatus?("Touch playback stopped")
+    }
     private func contact(_ point:CGPoint,move:Bool=false) {
         guard let g=geometry else{return};let p=inverseTouch(Double(point.x),Double(point.y),rotation:g.rotation)
         if move,let old=lastTouch,old==p{return}
-        lastTouch=p;pump?.enqueue(["op":"touch","type":"contact","x":p.0,"y":p.1],kind:move ? "move":"edge",gesture:gesture)
+        lastTouch=p;rememberTouch(p,release:false);pump?.enqueue(["op":"touch","type":"contact","x":p.0,"y":p.1],kind:move ? "move":"edge",gesture:gesture)
     }
     private func release() {
-        if let p=lastTouch {pump?.enqueue(["op":"touch","type":"release","x":p.0,"y":p.1])};lastTouch=nil
+        if let p=lastTouch {rememberTouch(p,release:true);pump?.enqueue(["op":"touch","type":"release","x":p.0,"y":p.1])};lastTouch=nil
     }
     override func mouseDown(with event:NSEvent) {
-        window?.makeFirstResponder(self);cancelWheel();guard pump?.ready==true,let p=uv(convert(event.locationInWindow,from:nil),clamp:false) else{return}
+        stopTouchPlayback();window?.makeFirstResponder(self);cancelWheel();guard pump?.ready==true,let p=uv(convert(event.locationInWindow,from:nil),clamp:false) else{return}
         gesture+=1;down=true;contact(p)
     }
     override func mouseDragged(with event:NSEvent) {if down,let p=uv(convert(event.locationInWindow,from:nil)){contact(p,move:true)}}
     override func mouseUp(with event:NSEvent) {if down{if let p=uv(convert(event.locationInWindow,from:nil)){contact(p,move:true)};release();down=false}}
     override func rightMouseDown(with event:NSEvent){button("home")}
-    func button(_ name:String){cancelWheel();if down{release();down=false};pump?.enqueue(["op":"button","name":name])}
+    func button(_ name:String){stopTouchPlayback();finishTouchRecording();cancelWheel();if down{release();down=false};pump?.enqueue(["op":"button","name":name])}
     func cancelInput() {
-        cancelWheel();if down{release();down=false};pressed.removeAll();mods.removeAll()
+        stopTouchPlayback();cancelWheel();if down{release();down=false};finishTouchRecording();pressed.removeAll();mods.removeAll()
         if pump?.ready==true {pump?.enqueue(["op":"release-all"])}
     }
     override func resignFirstResponder()->Bool {cancelInput();return super.resignFirstResponder()}
-    func stopInputLocally(){cancelWheel(sendRelease:false);down=false;lastTouch=nil;pressed.removeAll();mods.removeAll()}
+    func stopInputLocally(){touchEpoch+=1;playingTouches=false;recordingTouches=false;touchSteps=[];macroGeometry=nil;touchOrigin=nil;cancelWheel(sendRelease:false);down=false;lastTouch=nil;pressed.removeAll();mods.removeAll()}
     private func reportKeys(){pump?.enqueue(["op":"key","usages":Array(pressed.union(mods)).sorted()])}
     private func updateModifiers(_ flags:NSEvent.ModifierFlags) {
         var next=Set<Int>();if flags.contains(.control){next.insert(224)};if flags.contains(.shift){next.insert(225)}
         if flags.contains(.option){next.insert(226)};if flags.contains(.command){next.insert(227)}
         if next != mods {mods=next;reportKeys()}
     }
-    override func flagsChanged(with event:NSEvent){updateModifiers(event.modifierFlags)}
+    override func flagsChanged(with event:NSEvent){stopTouchPlayback();updateModifiers(event.modifierFlags)}
     private func command(_ event:NSEvent)->Bool {
-        guard event.modifierFlags.contains(.command),!event.modifierFlags.contains(.option),!event.modifierFlags.contains(.control) else{return false}
+        stopTouchPlayback();guard event.modifierFlags.contains(.command),!event.modifierFlags.contains(.option),!event.modifierFlags.contains(.control) else{return false}
         let key=event.charactersIgnoringModifiers?.lowercased()
         if key=="v" || key=="c" {
             if !event.isARepeat {cancelWheel();pressed.removeAll();mods.removeAll();reportKeys();if key=="v"{clipboard?.paste()}else{clipboard?.copyFromPhone()}}
             return true
         };return false
     }
-    @objc func paste(_ sender:Any?){cancelWheel();pressed.removeAll();mods.removeAll();reportKeys();clipboard?.paste()}
-    @objc func copy(_ sender:Any?){cancelWheel();pressed.removeAll();mods.removeAll();reportKeys();clipboard?.copyFromPhone()}
+    @objc func paste(_ sender:Any?){stopTouchPlayback();finishTouchRecording();cancelWheel();pressed.removeAll();mods.removeAll();reportKeys();clipboard?.paste()}
+    @objc func copy(_ sender:Any?){stopTouchPlayback();finishTouchRecording();cancelWheel();pressed.removeAll();mods.removeAll();reportKeys();clipboard?.copyFromPhone()}
     @objc func cut(_ sender:Any?){cancelWheel();pump?.enqueue(["op":"key","usages":[227,27]]);pump?.enqueue(["op":"key","usages":[]])}
     @objc override func selectAll(_ sender:Any?){cancelWheel();pump?.enqueue(["op":"key","usages":[227,4]]);pump?.enqueue(["op":"key","usages":[]])}
     override func performKeyEquivalent(with event:NSEvent)->Bool {if command(event){return true};return super.performKeyEquivalent(with:event)}
     override func keyDown(with event:NSEvent) {
-        if command(event){return};guard let usage=macHID[event.keyCode] else{return}
+        stopTouchPlayback();finishTouchRecording();if command(event){return};guard let usage=macHID[event.keyCode] else{return}
         cancelWheel();updateModifiers(event.modifierFlags)
         if pressed.insert(usage).inserted{reportKeys()}
     }
@@ -262,7 +316,7 @@ final class PhoneView:NSView {
         if wheelActive {pump?.discardMoves(gesture);if sendRelease{release()}};wheelActive=false;wheelDirection=0
     }
     override func scrollWheel(with event:NSEvent) {
-        guard pump?.ready==true,!down,let p=uv(convert(event.locationInWindow,from:nil),clamp:false) else{return}
+        stopTouchPlayback();finishTouchRecording();guard pump?.ready==true,!down,let p=uv(convert(event.locationInWindow,from:nil),clamp:false) else{return}
         // Ignore native inertial tail: iOS supplies its own gesture inertia.
         if !event.momentumPhase.isEmpty{return}
         let dx=event.scrollingDeltaX,dy=event.scrollingDeltaY
@@ -277,7 +331,7 @@ final class PhoneView:NSView {
         if !wheelActive && !wheelWaiting{beginWheel()}
     }
     func swipe(_ direction:String) {
-        guard pump?.ready==true,!down else{return};cancelWheel();wheelPoint=CGPoint(x:0.5,y:0.5)
+        stopTouchPlayback();finishTouchRecording();guard pump?.ready==true,!down else{return};cancelWheel();wheelPoint=CGPoint(x:0.5,y:0.5)
         wheelAxis=(direction=="left"||direction=="right") ? 1:0
         wheelDirection=swipeDirectionSign(direction)
         wheelAccum=wheelDirection*0.42;lastWheelTime=ProcessInfo.processInfo.systemUptime;beginWheel()

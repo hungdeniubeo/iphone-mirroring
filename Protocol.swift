@@ -170,3 +170,33 @@ struct PCMRecordParser {
         return output
     }
 }
+
+
+// Manual, in-memory touch macro. No keyboard, clipboard or background capture.
+struct TouchMacroStep:Equatable {
+    let offset:Double, release:Bool, x:Int, y:Int
+}
+struct TouchMacro {
+    static let maxSteps=1024, maxDuration=120.0
+    static func valid(_ steps:[TouchMacroStep])->Bool {
+        guard !steps.isEmpty,steps.count<=maxSteps,steps.first?.release==false,steps.last?.release==true else{return false}
+        var down=false,previous=0.0
+        for step in steps {
+            guard step.offset.isFinite,step.offset>=previous,step.offset<=maxDuration,(0...65535).contains(step.x),(0...65535).contains(step.y) else{return false}
+            if step.release && !down{return false}
+            down = !step.release;previous=step.offset
+        }
+        return !down
+    }
+}
+
+// User-defined native command-option shortcuts, with the existing defaults
+// preserved when a field is blank. Reject ambiguous or duplicate bindings.
+struct ShortcutPolicy {
+    static func normalized(_ values:[String])->[String]? {
+        let keys=values.map{$0.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()}
+        let nonempty=keys.filter{!$0.isEmpty}
+        guard Set(nonempty).count==nonempty.count,nonempty.allSatisfy({$0.utf8.count==1 && $0.utf8.allSatisfy{(97...122).contains($0)||(48...57).contains($0)}}) else{return nil}
+        return keys
+    }
+}
