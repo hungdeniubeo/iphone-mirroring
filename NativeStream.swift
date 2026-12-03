@@ -215,7 +215,7 @@ private final class RecordingAudioFile {
         var block:CMBlockBuffer?
         var status=CMBlockBufferCreateWithMemoryBlock(allocator:kCFAllocatorDefault,memoryBlock:nil,blockLength:size,blockAllocator:kCFAllocatorDefault,customBlockSource:nil,offsetToData:0,dataLength:size,flags:kCMBlockBufferAssureMemoryNowFlag,blockBufferOut:&block)
         guard status==0,let block=block else{throw APIError(message:"Audio block \(status)")}
-        status=data.withUnsafeBytes{raw in CMBlockBufferReplaceDataBytes(with:raw.baseAddress!,blockBuffer:block,offsetToDestination:0,dataLength:size)}
+        status=data.withUnsafeBytes{raw in CMBlockBufferReplaceDataBytes(with:raw.baseAddress!,blockBuffer:block,offsetIntoDestination:0,dataLength:size)}
         guard status==0 else{throw APIError(message:"Audio buffer \(status)")}
         var timing=CMSampleTimingInfo(duration:CMTime(value:1,timescale:48000),presentationTimeStamp:CMTime(value:position,timescale:48000),decodeTimeStamp:.invalid)
         var sampleSize=4,sample:CMSampleBuffer?
@@ -377,7 +377,7 @@ private final class HEVCRecorder {
         let count=data.count;var block:CMBlockBuffer?
         var code=CMBlockBufferCreateWithMemoryBlock(allocator:kCFAllocatorDefault,memoryBlock:nil,blockLength:count,blockAllocator:kCFAllocatorDefault,customBlockSource:nil,offsetToData:0,dataLength:count,flags:kCMBlockBufferAssureMemoryNowFlag,blockBufferOut:&block)
         guard code==0,let block=block else{throw APIError(message:"Recording buffer \(code)")}
-        code=data.withUnsafeBytes {raw in CMBlockBufferReplaceDataBytes(with:raw.baseAddress!,blockBuffer:block,offsetToDestination:0,dataLength:count)}
+        code=data.withUnsafeBytes {raw in CMBlockBufferReplaceDataBytes(with:raw.baseAddress!,blockBuffer:block,offsetIntoDestination:0,dataLength:count)}
         guard code==0 else{throw APIError(message:"Recording copy \(code)")}
         var timing=CMSampleTimingInfo(duration:.invalid,presentationTimeStamp:pts,decodeTimeStamp:.invalid)
         var size=count,sample:CMSampleBuffer?
