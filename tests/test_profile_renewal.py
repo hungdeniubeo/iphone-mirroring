@@ -128,6 +128,22 @@ class ProfileMutationTests(unittest.IsolatedAsyncioTestCase):
         dt.install_profile_refresh.assert_not_awaited()
         dt.quick_install.assert_not_awaited()
 
+    async def test_auth_failure_never_uses_ipa_fallback(self):
+        dt.prepare_profile_refresh.side_effect=dt.XcodeAccountRequired('login rejected')
+        with self.assertRaisesRegex(dt.XcodeAccountRequired,'login rejected'):
+            await self.run_renew()
+        dt.library_entry.assert_not_called()
+        dt.quick_install.assert_not_awaited()
+        dt.install_profile_refresh.assert_not_awaited()
+
+    async def test_repair_request_preserves_error_code_without_mutation(self):
+        dt.prepare_profile_refresh.side_effect=dt.ProfileFolderRepairRequired('misplaced archive')
+        with self.assertRaises(dt.ProfileFolderRepairRequired):
+            await self.run_renew()
+        dt.library_entry.assert_not_called()
+        dt.quick_install.assert_not_awaited()
+        dt.install_profile_refresh.assert_not_awaited()
+
     async def test_auto_not_due(self):
         self.args.auto_renew=True
         with self.assertRaisesRegex(dt.DeviceError,'no longer due'):await self.run_renew()

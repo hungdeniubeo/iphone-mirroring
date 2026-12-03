@@ -1,3 +1,7 @@
+# 2.1.6
+
+- Start normal single-app Renew immediately; defer optional misplaced-IPA repair until actual provisioning failure. Recover cached profiles first. Classify Xcode account rejection before trimming diagnostics, stop redundant IPA fallback on login failure, retain the app row after single-app preflight failures, and offer Open Xcode for account recovery. No password collection or Apple authentication bypass. Auto Renew avoids modal alerts and pauses further automatic attempts on that device after rejected login until successful manual renewal or app restart.
+
 # 2.1.5
 
 - Smart Renew recovers newer compatible profiles from local cached signed IPAs and rechecks the Xcode profile cache after a failed build. Retains exact app identity, certificate family, capabilities, device authorization and newer-expiry checks; never silently reinstalls an unverified external cached executable. Existing managed IPA fallback is retained without a duplicate provisioning request.

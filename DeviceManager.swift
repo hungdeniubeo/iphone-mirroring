@@ -141,6 +141,7 @@ private struct ManagerEvent: Decodable {
     let text:String?, percent:Double?, device:ManagerDevice?, apps:[ManagerApp]?, ipa:ManagerIPA?, teams:[ManagerTeam]?
     let files:[ManagerRemoteFile]?,more:Bool?,battery:Int?,charging:Bool?
     let installedBundle:String?,librarySaved:Bool?
+    let code:String?
 }
 
 #if !MIRROR_PORTABLE_TESTS
@@ -330,7 +331,10 @@ private struct ManagerEvent: Decodable {
     private let teamPreference="iPhoneMirror.quickSigningTeam.v1"
     private let signingTestPreference="iPhoneMirror.signingTestIdentity.v1"
     private var canChangeIPA:Bool {!busy && device != nil && ipa != nil && ipaURL != nil}
-    private var lastFailure:(action:String,message:String)?
+    private var lastFailure:(action:String,message:String,code:String?)?
+    private var lastErrorCode:String?
+    private var renewalRepairTarget:(apps:[ManagerApp],device:ManagerDevice)?
+    private var autoAuthPaused=Set<String>()
     private var apps=[ManagerApp](), visibleApps=[ManagerApp](), device:ManagerDevice?, ipa:ManagerIPA?, ipaURL:URL?
     private var busy=false, receivedResult=false, receivedDone=false, lastError:String?
     private var selectedApp:ManagerApp? {visibleApps.indices.contains(table.selectedRow) ? visibleApps[table.selectedRow]:nil}
@@ -718,37 +722,36 @@ private struct ManagerEvent: Decodable {
         }
         return result
     }
-    private func startRenewal(_ selection:[ManagerApp],target:ManagerDevice,automatic:Bool=false){
+    private func startRenewal(_ selection:[ManagerApp],target:ManagerDevice,automatic:Bool=false,repair:Bool=false){
         guard !busy,device?.id==target.id,!selection.isEmpty,selection.count<=32,
               Set(selection.map(\.bundleID)).count==selection.count,
               selection.allSatisfy({chosen in
                   apps.contains{$0.bundleID==chosen.bundleID && $0.version==chosen.version && $0.canRenew}
-              }) else{return}
-        var repair=false
-        if !automatic {
-            let misplaced=misplacedProfileIPAs()
-            if !misplaced.isEmpty {
-                let alert=NSAlert()
-                alert.messageText="Repair Xcode profile folder?"
-                alert.informativeText="Xcode may reject IPA archives stored in its provisioning-profile folder.\n\n"+misplaced.prefix(5).map(\.lastPathComponent).joined(separator:"\n")+(misplaced.count>5 ? "\n…and \(misplaced.count-5) more":"")+"\n\nIf Xcode needs a new profile, move valid misplaced IPAs to iPhoneMirror Unified/Recovered IPAs in Application Support. All files are kept, no profiles deleted. Continue without moving if you prefer."
-                alert.addButton(withTitle:"Move & Renew");alert.addButton(withTitle:"Renew Without Moving");alert.addButton(withTitle:"Cancel")
-                let choice=alert.runModal()
-                guard choice == .alertFirstButtonReturn || choice == .alertSecondButtonReturn else{return}
-                repair=choice == .alertFirstButtonReturn
-                guard !busy,device?.id==target.id else{return}
-            }
-        }
+              }),!automatic || !repair else{return}
+        // Normal Renew starts immediately. Folder repair is only offered
+        // after the actual provisioning attempt failed; never before cache lookup.
+        renewalRepairTarget=nil
         renewingBundles=Set(selection.map(\.bundleID))
         let action=selection.count==1 ? "renew":"renew-all"
         let items=selection.flatMap{[action=="renew" ? "--bundle":"--renew-bundle",$0.bundleID]}
         run(action,arguments:["--device",target.id,"--approve-provisioning"]+items+(automatic ? ["--auto-renew"]:[])+(repair ? ["--repair-profile-folder"]:[])){[weak self] ok in
             guard let self=self else{return}
             self.renewingBundles.removeAll()
+            let auth=self.lastErrorCode=="xcode_account_required"
+            let folder=self.lastErrorCode=="profile_folder_repair_required"
+            if auth {self.autoAuthPaused.insert(target.id)}
+            if ok && !automatic {self.autoAuthPaused.remove(target.id)}
             if automatic {
-                let result=(ok ? "Auto Renew complete: ":"Auto Renew failed; retry manually: ")+selection.map(\.name).joined(separator:", ")
+                let result=auth ? "Auto Renew paused · sign in to Xcode, then Renew manually":((ok ? "Auto Renew complete: ":"Auto Renew failed; retry manually: ")+selection.map(\.name).joined(separator:", "))
                 UserDefaults.standard.set(result,forKey:Self.resultKey)
             }
-            if ok{self.refresh(note:"Renewal complete · launch app to confirm")}else{self.invalidateDevice()}
+            if ok{self.refresh(note:"Renewal complete · launch app to confirm")}
+            else if selection.count==1 && (auth || folder) {
+                // Structured preflight failures have not touched this app.
+                // Keep its row visible; the helper verifies the device again
+                // on the next click. Never retry automatically on sign-in.
+                if folder && !automatic && !repair {self.renewalRepairTarget=(selection,target)}
+            }else{self.invalidateDevice()}
         }
     }
     func checkExpiry(completion:@escaping ([(String,String,Double)])->Void)->Bool {
@@ -793,7 +796,7 @@ private struct ManagerEvent: Decodable {
         UserDefaults.standard.set(allowed,forKey:Self.autoKey);table.reloadData();syncControls()
     }
     private func attemptAutoRenewal(){
-        guard !busy,!installerMode,performancePane==nil,autoAllowed(),NSApp.modalWindow==nil,let target=device else{return}
+        guard !busy,!installerMode,performancePane==nil,autoAllowed(),NSApp.modalWindow==nil,let target=device,!autoAuthPaused.contains(target.id) else{return}
         let allowed=Set(Self.autoConsent)
         let defaults=UserDefaults.standard
         var attempts=defaults.stringArray(forKey:Self.attemptKey) ?? []
@@ -1301,7 +1304,7 @@ private struct ManagerEvent: Decodable {
             ipaDetail.stringValue="\(package.name) · v\(package.version)\n\(package.bundleID) · \(ByteCountFormatter.string(fromByteCount:package.size,countStyle:.file))"
             ipaDetail.toolTip=ipaDetail.stringValue+" · CodeResources \(package.resources ? "present":"not found"). Metadata is not signature verification."
         case "done":receivedDone=true
-        case "error":lastError=event.text ?? "Device operation failed."
+        case "error":lastError=event.text ?? "Device operation failed.";lastErrorCode=event.code
         default:break
         }
     }
@@ -1326,32 +1329,56 @@ private struct ManagerEvent: Decodable {
         default:return "Could not refresh iPhone"
         }
     }
-    private func recordFailure(_ action:String,_ message:String,present:Bool=true){
+    private func recordFailure(_ action:String,_ message:String,present:Bool=true,code:String?=nil){
         let detail=message.isEmpty ? "No error details were returned. Refresh before retrying.":message
-        lastFailure=(action,detail);status.stringValue=failureTitle(action);status.textColor = .systemRed;status.toolTip=detail
+        lastFailure=(action,detail,code);status.stringValue=code=="xcode_account_required" ? "Sign in to Xcode · Renew paused":failureTitle(action);status.textColor = .systemRed;status.toolTip=detail
         syncControls()
         if present,action != "snapshot",action != "battery",activeSheet.isVisible {showError(nil)}
     }
     @objc private func showError(_ sender:Any?){
         guard !busy,let failure=lastFailure else{return}
         let alert=NSAlert();alert.alertStyle = .warning;alert.messageText=failureTitle(failure.action)
+        let auth=failure.code=="xcode_account_required"
+        let repair=failure.code=="profile_folder_repair_required" && renewalRepairTarget != nil && !misplacedProfileIPAs().isEmpty
+        if auth {alert.messageText="Sign in to Xcode"}
+        else if repair {alert.messageText="Repair Xcode profile folder?"}
         let detail=NSTextView(frame:NSRect(x:0,y:0,width:516,height:230))
         detail.isEditable=false;detail.isSelectable=true;detail.font = .systemFont(ofSize:12);detail.string=failure.message
         detail.isVerticallyResizable=true;detail.isHorizontallyResizable=false;detail.autoresizingMask=[.width]
         detail.textContainer?.widthTracksTextView=true
         let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:516,height:230))
         scroll.hasVerticalScroller=true;scroll.borderType = .bezelBorder;scroll.documentView=detail
-        alert.informativeText="The full error is available below. Copy Error retains all details."
+        if auth {
+            alert.informativeText="Apple rejected the saved Xcode login. Open Xcode → Settings → Accounts and sign in to the original Apple Account again. Return here and click Renew. Your installed app has not been reinstalled by this preflight failure."
+            alert.addButton(withTitle:"Open Xcode")
+        }else if repair {
+            let files=misplacedProfileIPAs()
+            alert.informativeText="Xcode failed to create a profile. Move valid misplaced IPA files to Recovered IPAs without deleting them or any profiles, then retry?\n\n"+files.prefix(5).map(\.lastPathComponent).joined(separator:"\n")
+            alert.addButton(withTitle:"Move & Renew")
+        }else{
+            alert.informativeText="The full error is available below. Copy Error retains all details."
+            alert.addButton(withTitle:"Done")
+        }
         alert.accessoryView=scroll
-        alert.addButton(withTitle:"Done");alert.addButton(withTitle:"Copy Error")
-        if alert.runModal() == .alertSecondButtonReturn {
+        alert.addButton(withTitle:"Copy Error")
+        if auth || repair {alert.addButton(withTitle:"Cancel")}
+        let response=alert.runModal()
+        if response == .alertFirstButtonReturn {
+            if auth {
+                if let url=NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.apple.dt.Xcode"),NSWorkspace.shared.open(url) {
+                    status.stringValue="Sign in under Xcode → Settings → Accounts, then Renew"
+                }else{status.stringValue="Open Xcode manually → Settings → Accounts"}
+            }else if repair,let pending=renewalRepairTarget {
+                renewalRepairTarget=nil;startRenewal(pending.apps,target:pending.device,repair:true)
+            }
+        }else if response == .alertSecondButtonReturn {
             let pb=NSPasteboard.general;pb.clearContents()
             if pb.setString(failureTitle(failure.action)+"\n"+failure.message,forType:.string){status.stringValue="Error copied to clipboard"}
         }
     }
     private func run(_ action:String,arguments:[String],completion:@escaping (Bool)->Void){
         guard !busy else{return}
-        lastFailure=nil;status.textColor = .secondaryLabelColor;status.toolTip=nil;syncControls()
+        lastFailure=nil;lastErrorCode=nil;renewalRepairTarget=nil;status.textColor = .secondaryLabelColor;status.toolTip=nil;syncControls()
         guard let resources=Bundle.main.resourceURL,let script=Bundle.main.url(forResource:"device_tools",withExtension:"py") else{completion(false);recordFailure(action,"Missing device tools. Reinstall the app.");return}
         let runtime=resources.appendingPathComponent("runtime",isDirectory:true),python=runtime.appendingPathComponent("bin/python3.13")
         let embedded=FileManager.default.isExecutableFile(atPath:python.path)
@@ -1399,7 +1426,8 @@ private struct ManagerEvent: Decodable {
                     completion(true);if self.status.toolTip==nil {self.status.toolTip=self.status.stringValue};self.syncControls()
                 } else {
                     let message=self.lastError ?? launchError.map{"Could not start the USB helper: \($0)"} ?? "USB helper exited with status \(exitCode) without a complete result. Check the connected iPhone and refresh before retrying."
-                    completion(false);self.recordFailure(action,message)
+                    let failureCode=self.lastErrorCode
+                    completion(false);self.recordFailure(action,message,present:!arguments.contains("--auto-renew"),code:failureCode)
                 }
             }
         }

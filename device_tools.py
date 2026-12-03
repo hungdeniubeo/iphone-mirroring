@@ -45,6 +45,14 @@ class DeviceError(Exception):
     pass
 
 
+class XcodeAccountRequired(DeviceError):
+    code = 'xcode_account_required'
+
+
+class ProfileFolderRepairRequired(DeviceError):
+    code = 'profile_folder_repair_required'
+
+
 def emit(event, **fields):
     print(EVENT_PREFIX + json.dumps(dict(event=event, **fields), ensure_ascii=True), flush=True)
 
@@ -202,6 +210,21 @@ def make_entitlements(original, identifier, team, grants, allow_reduced=False):
     return result, omitted
 
 
+def xcode_account_rejected(text):
+    # Inspect the complete output, before trimming diagnostics. A subsequent
+    # 'No profiles found' is often just the consequence of a rejected login.
+    return any(re.search(pattern,text,re.I) for pattern in (
+        r'unable to log in with account',
+        r'login details for account[^\n]*were rejected',
+        r'authentication session (?:has )?expired',
+        r'your session has expired',
+        r'please (?:sign|log) in (?:again|to your apple account)',
+        r'no accounts? (?:have been|has been|are) configured',
+        r'no account for team',
+        r'no apple accounts? (?:found|configured)',
+    ))
+
+
 def xcode_failure_detail(stderr, stdout):
     # Provisioning-cache warnings are often very long. Prefer actual compiler
     # and account/provisioning errors; do not hide them behind repeated warnings.
@@ -234,7 +257,11 @@ async def apple_tool(tool, *arguments, unsigned_ok=False, timeout=300):
     if process.returncode:
         detail = stderr.decode('utf-8', errors='replace')
         if tool == '/usr/bin/xcodebuild':
-            raise DeviceError('xcodebuild failed:\n'+xcode_failure_detail(detail,stdout.decode('utf-8',errors='replace')))
+            output=stdout.decode('utf-8',errors='replace')
+            diagnostic=xcode_failure_detail(detail,output)
+            if xcode_account_rejected(detail+'\n'+output):
+                raise XcodeAccountRequired('Apple rejected or requires the Xcode account login. Sign in again in Xcode → Settings → Accounts using the original signing account, then click Renew. No new IPA is needed for direct profile renewal.\n\n'+diagnostic)
+            raise DeviceError('xcodebuild failed:\n'+diagnostic)
         if unsigned_ok and 'code object is not signed at all' in detail.casefold():
             return b''
         raise DeviceError(Path(tool).name + ' failed: ' + ' '.join(detail.split())[:700])
@@ -727,9 +754,15 @@ async def get_quick_profile(work, bundle, team, serial, preferred=None, newer_th
         except (DeviceError,OSError,ValueError,TypeError,KeyError,plistlib.InvalidFileException):
             pass
     if build_error is not None:
+        # Cache recovery above is still allowed even after authentication
+        # failed. If none is usable, do not prompt for an unrelated IPA move
+        # or try another signing request with the same rejected account.
+        if isinstance(build_error,XcodeAccountRequired):
+            raise build_error
         misplaced=misplaced_ipas()
-        hint=('\nIPA files are in the Xcode provisioning folders. For manual Renew, choose Move & Renew to keep them in Recovered IPAs. No existing profile will be deleted.' if misplaced else '')
-        raise DeviceError('Xcode did not issue a usable profile. Check the actual error below.'+hint+'\n\n'+str(build_error)) from build_error
+        if misplaced and not repair and newer_than is not None:
+            raise ProfileFolderRepairRequired('Xcode could not issue a profile. IPA archives in its profile folder may contribute. Move them only with explicit consent, then retry.\n\n'+str(build_error)) from build_error
+        raise DeviceError('Xcode did not issue a usable profile. Check the actual error below.\n\n'+str(build_error)) from build_error
     raise DeviceError('Xcode did not produce a device provisioning profile. Check account and device settings.')
 
 
@@ -1447,6 +1480,10 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
                 attempted_profile=True
                 data,new=await prepare_profile_refresh(old,team,identity,bundle,serial,
                     repair=getattr(args,'repair_profile_folder',False) and not getattr(args,'auto_renew',False))
+            except (XcodeAccountRequired,ProfileFolderRepairRequired):
+                # These failures occur before any device write. A cached IPA
+                # cannot fix a rejected Apple login. Do not start fallback.
+                raise
             except (DeviceError,OSError,ValueError,TimeoutError) as exc:
                 # Only pre-install failure may use the original archive.
                 # No fallback after any profile mutation, failed ACK or readback.
@@ -1479,13 +1516,16 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
                                            display_name=record.get('displayName'),cached_only=attempted_profile)
                 try:
                     await quick_install(renewal,serial,list_devices,connect,progress)
+                except (XcodeAccountRequired,ProfileFolderRepairRequired):
+                    raise
                 except (DeviceError,OSError,ValueError,TimeoutError) as fallback:
                     raise DeviceError(str(exc)+'\n\nCached IPA fallback: '+str(fallback)) from fallback
             else:
                 await install_profile_refresh(serial,bundle,row['version'],old,data,new,list_devices,connect,proxy_type)
             completed+=1
         except Exception as exc:
-            raise DeviceError(f'Renewed {completed} of {len(targets)} apps. Stopped at {bundle}. No automatic retry.\n\n'+describe_error(exc,'renew')) from exc
+            error_type=type(exc) if isinstance(exc,(XcodeAccountRequired,ProfileFolderRepairRequired)) else DeviceError
+            raise error_type(f'Renewed {completed} of {len(targets)} apps. Stopped at {bundle}. No automatic retry.\n\n'+describe_error(exc,'renew')) from exc
     emit('progress',text=f'Renewed {completed} app(s). Refresh to read device profiles; launch the app to confirm.')
 
 
@@ -2158,7 +2198,7 @@ def main(argv=None):
         emit('done')
         return 0
     except Exception as exc:
-        emit('error', text=describe_error(exc, args.action))
+        emit('error', text=describe_error(exc, args.action), code=getattr(exc,'code',None) if isinstance(exc,(XcodeAccountRequired,ProfileFolderRepairRequired)) else None)
         return 1
 
 

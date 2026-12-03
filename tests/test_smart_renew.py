@@ -63,6 +63,34 @@ class SmartRenewTests(unittest.IsolatedAsyncioTestCase):
                 result=await dt.get_quick_profile(work,BUNDLE,TEAM,SERIAL,preferred=FINGERPRINT,newer_than=1)
             self.assertEqual(result,cached);self.assertEqual(lookup.await_count,2);build.assert_awaited_once()
 
+    async def test_rejected_login_does_not_prompt_for_folder_or_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work=pathlib.Path(tmp)
+            with patch.object(dt,'signing_teams',AsyncMock(return_value=[{'id':TEAM}])),patch.object(dt,'matching_cached_profile',AsyncMock(return_value=None)),patch.object(dt,'apple_tool',AsyncMock(side_effect=dt.XcodeAccountRequired('login rejected'))) as build,patch.object(dt,'misplaced_ipas') as misplaced,patch.object(dt,'emit'):
+                with self.assertRaises(dt.XcodeAccountRequired):
+                    await dt.get_quick_profile(work,BUNDLE,TEAM,SERIAL,preferred=FINGERPRINT,newer_than=1)
+                build.assert_awaited_once();misplaced.assert_not_called()
+
+    async def test_rejected_login_can_recover_new_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work=pathlib.Path(tmp);cached=work/'new.mobileprovision';cached.write_bytes(b'new')
+            with patch.object(dt,'signing_teams',AsyncMock(return_value=[{'id':TEAM}])),patch.object(dt,'matching_cached_profile',AsyncMock(side_effect=[None,cached])),patch.object(dt,'apple_tool',AsyncMock(side_effect=dt.XcodeAccountRequired('login rejected'))),patch.object(dt,'emit'):
+                self.assertEqual(await dt.get_quick_profile(work,BUNDLE,TEAM,SERIAL,preferred=FINGERPRINT,newer_than=1),cached)
+
+    async def test_login_error_is_detected_before_truncation(self):
+        msg="Unable to log in with account 'user@example.invalid'. The login details for account 'user@example.invalid' were rejected."
+        self.assertTrue(dt.xcode_account_rejected(msg+"\n"+("error: no profiles found\n"*100)))
+        self.assertFalse(dt.xcode_account_rejected("error: No profiles for 'com.example' were found"))
+        self.assertFalse(dt.xcode_account_rejected("No provisioning profile provider found for profile bad.ipa"))
+
+    async def test_repair_only_offered_after_failed_provisioning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work=pathlib.Path(tmp)
+            with patch.object(dt,'signing_teams',AsyncMock(return_value=[{'id':TEAM}])),patch.object(dt,'matching_cached_profile',AsyncMock(return_value=None)),patch.object(dt,'apple_tool',AsyncMock(side_effect=dt.DeviceError('build failed'))),patch.object(dt,'misplaced_ipas',return_value=[work/'bad.ipa']),patch.object(dt,'repair_misplaced_ipas') as move,patch.object(dt,'emit'):
+                with self.assertRaises(dt.ProfileFolderRepairRequired):
+                    await dt.get_quick_profile(work,BUNDLE,TEAM,SERIAL,preferred=FINGERPRINT,newer_than=1)
+                move.assert_not_called()
+
     async def test_cached_only_never_builds(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(dt,'signing_teams',AsyncMock(return_value=[{'id':TEAM}])),patch.object(dt,'matching_cached_profile',AsyncMock(return_value=None)),patch.object(dt,'apple_tool',AsyncMock()) as build:
