@@ -41,7 +41,8 @@ The main window has a rounded outer window frame with the native macOS title bar
 | Fit window | View → Fit Window to iPhone |
 | Stream metrics | View → Stream Diagnostics |
 | Update | Header button or application menu |
-| Apps & device management | Apps grid button, Device → Apps & Device… (⌘⇧A), or More (···) |
+| App Manager | Apps grid button, Device → App Manager… (⌘⇧A), or More (···) |
+| IPA Installer | Package button, Device → IPA Installer… (⌘⇧I), or More (···) |
 
 Clipboard sync is opt-in and currently text only. Device-side paste may require confirmation or a focused text field. Video and controls remain local; no cloud relay or VNC server is used. Enable **View → Play iPhone Audio on Mac** for supported devices (v1.9.0). Audio is opt-in, uses a separate authenticated PCM stream, and stops when the connection drops.
 
@@ -57,7 +58,7 @@ Click the camera button or press **⌘⇧S** while a compatible iPhone is connec
 
 ## Quick Install: free local IPA signing
 
-Use **Device → Apps & Device…** (⌘⇧A) to open App Manager. The Quick Install card is the default workflow for compatible, authorized, unencrypted IPAs. Every user uses their own Apple Account; do not distribute your account, certificates, private keys or device profiles with the Mac app.
+Use **Device → IPA Installer…** (⌘⇧I) to open the separate installer. Its Install button is the default workflow for compatible, authorized, unencrypted IPAs. Every user uses their own Apple Account; do not distribute your account, certificates, private keys or device profiles with the Mac app.
 
 ### One-time signing setup
 
@@ -96,8 +97,8 @@ Choose **View → Start Screen Recording** (⌘⇧R). The original compressed HE
 
 ## Device tools (v1.9.0)
 
-- In App Manager, **Advanced… → Camera Roll Files…** browses the exposed DCIM folder read-only. Select an app and choose **Shared Documents of Selected App…** to browse, download or upload files when iOS permits file sharing. Uploads get a unique name and are verified by readback; downloads require a new filename. No deletion, arbitrary sandbox access, overwrite or unsupported file type bypass.
-- **Advanced… → Live Device Logs…** displays up to 30 seconds or 600 matching lines in a local selectable window. Logs are not saved automatically or uploaded. Battery status refreshes each minute while the manager is visible and idle.
+- In App Manager, **More… → Camera Roll Files…** browses the exposed DCIM folder read-only. Select an app and choose **Shared Documents of Selected App…** to browse, download or upload files when iOS permits file sharing. Uploads get a unique name and are verified by readback; downloads require a new filename. No deletion, arbitrary sandbox access, overwrite or unsupported file type bypass.
+- **More… → Live Device Logs…** displays up to 30 seconds or 600 matching lines in a local selectable window. Logs are not saved automatically or uploaded. Battery status refreshes each minute while the manager is visible and idle.
 - **View → Low Latency Mode** limits the render queue more aggressively (may skip more frames), with the balanced default unchanged. **Play iPhone Audio on Mac** subscribes to the pinned service's 48 kHz stereo PCM feed. Recording captures the iPhone audio independently of this playback toggle.
 
 ## Touch gestures and shortcuts (v2.0.0)
@@ -105,6 +106,10 @@ Choose **View → Start Screen Recording** (⌘⇧R). The original compressed HE
 - **Device → Record Touch Gestures** captures manual taps and drags (not keyboard, clipboard, scroll wheel or passwords) in memory. Stop recording, return to the expected device screen, then choose **Play Recorded Touch Gestures…** and confirm a single replay. Same connection and geometry only, bounded to 120 seconds/1024 events; any manual input, focus loss or connection change cancels playback. A disconnect clears the recording. Use only on apps and workflows you are authorized to test.
 - **iPhoneMirror Unified → Keyboard Shortcuts…** configures Command-Option-letter/number shortcuts for Home, Lock, Rotate, Screenshot, Recording and Apps & Device. Blank fields preserve the original defaults; duplicates are rejected.
 - The app is intentionally USB-only and connects to one trusted iPhone. No wireless or simultaneous multi-device mode is planned.
+
+## IPA Installer & App Manager (2.1.1)
+
+Two separate native sheets share a single guarded device-operation coordinator. IPA Installer offers drag-and-drop or Choose IPA, a pencil to rename the actual local file (keeps `.ipa`, no overwrite or managed-archive edits), selected USB device, Xcode signing setup, optional app display name, separate-copy installation, saved-original and opt-in Auto Renew options. Choose Advanced for signing/export with an authorized provisioning profile and its exact Bundle ID or installing an already-signed IPA. Automatic signing uses the existing stable generated ID or a fresh clone ID, not an arbitrary user-supplied ID. App display name changes only in the temporary signing copy and is retained in the renewal record; local filename rename does not change the installed name. Auto Renew enrols the exact installed bundle only after a successful saved install. App Manager retains renew, duplicate, backup, crash logs, performance and a selected-app detail card with Copy ID and More device tools. No Apple password collection, wireless signing or tweak injection.
 
 ## App Manager 2.1.0
 

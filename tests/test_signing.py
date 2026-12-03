@@ -152,6 +152,19 @@ class SigningFiles(unittest.IsolatedAsyncioTestCase):
         with zipfile.ZipFile(output) as z:self.assertEqual(z.read('Payload/Demo.app/embedded.mobileprovision'),prov.read_bytes())
         with patch.object(dt.sys,'platform','darwin'),self.assertRaisesRegex(dt.DeviceError,'never overwritten'):
             await dt.sign_ipa(args,'DEVICE-A')
+    async def test_display_name_localized(self):
+        app=self.work/'Demo.app';app.mkdir()
+        lang=app/'en.lproj';lang.mkdir()
+        path=lang/'InfoPlist.strings'
+        path.write_bytes(plistlib.dumps({'CFBundleDisplayName':'Old','Other':'Keep'}))
+        info={'CFBundleIdentifier':BUNDLE}
+        await dt.apply_display_name(app,info,' QA Bản thử ')
+        self.assertEqual(info['CFBundleDisplayName'],'QA Bản thử')
+        self.assertEqual(info['CFBundleIdentifier'],BUNDLE)
+        self.assertEqual(plistlib.loads(path.read_bytes()),{'CFBundleDisplayName':'QA Bản thử','Other':'Keep'})
+        for value in ('a\nb','x'*81,'😀'*61):
+            with self.assertRaises(dt.DeviceError):dt.validated_display_name(value)
+
     async def test_unsupported_platform(self):
         with patch.object(dt.sys,'platform','linux'),self.assertRaisesRegex(dt.DeviceError,'requires macOS'):
             await dt.sign_ipa(argparse.Namespace(), 'DEVICE-A')

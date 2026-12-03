@@ -1,3 +1,8 @@
+# 2.1.1
+
+- Split IPA Installer and App Manager into separate native sheets with independent toolbar/menu entries and shared device-operation locking. Add selected-app details, Copy Bundle ID and More device tools to App Manager.
+- Add a pencil to rename the selected local IPA without changing its contents, optional signed app display name (including localized names), separate-copy installation, saved originals and explicit Auto Renew enrolment on successful installation. Preserve existing profile-based signing/export, original signing identity and renewal metadata. No wireless or tweak injection.
+
 # 2.1.0
 
 - Redesign App Manager with device overview, three profile counters, wider searchable app table, inline Renew, and dedicated device tools. Add per-app opt-in Auto Renew for matching saved IPAs due within 24 hours (one automatic attempt per expiry while connected and open; manual retry on failure).

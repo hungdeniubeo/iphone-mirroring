@@ -370,5 +370,34 @@ test("manager-auto-renew/due-and-eligible") {
     try expect(!AutoRenewPolicy.due(missing,now:now),"no original")
     try expect(AutoRenewPolicy.key(device:"one",bundle:"a") != AutoRenewPolicy.key(device:"two",bundle:"a"),"device scoped")
 }
+test("ipa-rename/filename-validation") {
+    try expect(IPARename.filename(" LobbyWorks QA ")=="LobbyWorks QA.ipa","append extension")
+    try expect(IPARename.filename("Bản thử.IPA")=="Bản thử.ipa","unicode extension")
+    for name in [""," ",".ipa","..","../test","folder/test","a\\b","a:b","a\nb",String(repeating:"x",count:256)] {
+        try expect(IPARename.filename(name)==nil,"reject invalid filename")
+    }
+}
+test("ipa-rename/preserves-bytes-and-library") {
+    let fm=FileManager.default
+    let folder=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+    try fm.createDirectory(at:folder,withIntermediateDirectories:false)
+    defer {try? fm.removeItem(at:folder)}
+    let library=folder.appendingPathComponent("Library",isDirectory:true)
+    try fm.createDirectory(at:library,withIntermediateDirectories:false)
+    let source=folder.appendingPathComponent("old.ipa"),existing=folder.appendingPathComponent("existing.ipa")
+    let data=Data([0,1,2,255]);try data.write(to:source);try Data([9]).write(to:existing)
+    do { _=try IPARename.move(source,to:"existing",library:library);throw TestFailure(description:"overwrote existing") }
+    catch IPARename.Failure.destinationExists {}
+    let renamed=try IPARename.move(source,to:"Bản QA.ipa",library:library)
+    try expect(renamed.lastPathComponent=="Bản QA.ipa" && !fm.fileExists(atPath:source.path),"move local IPA")
+    try expect((try? Data(contentsOf:renamed))==data && (try? Data(contentsOf:existing))==Data([9]),"preserve bytes")
+    let managed=library.appendingPathComponent("saved.ipa");try data.write(to:managed)
+    do { _=try IPARename.move(managed,to:"new",library:library);throw TestFailure(description:"renamed managed archive") }
+    catch IPARename.Failure.managedArchive {}
+    let alias=folder.appendingPathComponent("alias.ipa");try fm.createSymbolicLink(at:alias,withDestinationURL:managed)
+    do { _=try IPARename.move(alias,to:"new",library:library);throw TestFailure(description:"renamed managed link") }
+    catch IPARename.Failure.managedArchive {}
+    try expect((try? Data(contentsOf:managed))==data,"managed bytes unchanged")
+}
 print("Swift protocol: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }

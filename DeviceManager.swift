@@ -74,6 +74,46 @@ struct AutoRenewPolicy {
     }
     static func key(device:String,bundle:String)->String {device+":"+bundle}
 }
+// Local filename changes never modify the archive or a managed renewal record.
+struct IPARename {
+    enum Failure:LocalizedError {
+        case invalidName,invalidSource,managedArchive,destinationExists
+        var errorDescription:String? {
+            switch self {
+            case .invalidName:return "Enter a valid IPA filename without slashes, control characters or a leading dot."
+            case .invalidSource:return "Choose an existing regular IPA file, not a symbolic link."
+            case .managedArchive:return "This is a managed renewal archive. Rename a separate copy outside IPA Library."
+            case .destinationExists:return "A file with that name already exists. Choose another name."
+            }
+        }
+    }
+    static func filename(_ text:String)->String? {
+        var name=text.trimmingCharacters(in:.whitespacesAndNewlines)
+        if name.lowercased().hasSuffix(".ipa"){name=String(name.dropLast(4)).trimmingCharacters(in:.whitespacesAndNewlines)}
+        guard !name.isEmpty,!name.hasPrefix("."),name.rangeOfCharacter(from:CharacterSet(charactersIn:"/\\:").union(.controlCharacters))==nil,
+              (name+".ipa").decomposedStringWithCanonicalMapping.utf8.count<=255 else{return nil}
+        return name+".ipa"
+    }
+    static func isProtected(_ url:URL,library:URL)->Bool {
+        func inside(_ path:String,_ root:String)->Bool {path==root || path.hasPrefix(root+"/")}
+        return inside(url.standardizedFileURL.path,library.standardizedFileURL.path) ||
+               inside(url.resolvingSymlinksInPath().standardizedFileURL.path,library.resolvingSymlinksInPath().standardizedFileURL.path)
+    }
+    static func move(_ source:URL,to text:String,library:URL)throws->URL {
+        guard let name=filename(text) else{throw Failure.invalidName}
+        guard source.isFileURL,source.pathExtension.lowercased()=="ipa" else{throw Failure.invalidSource}
+        guard !isProtected(source,library:library) else{throw Failure.managedArchive}
+        let values=try source.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey])
+        guard values.isRegularFile==true,values.isSymbolicLink != true else{throw Failure.invalidSource}
+        if source.lastPathComponent==name{return source}
+        let target=source.deletingLastPathComponent().appendingPathComponent(name,isDirectory:false)
+        guard !isProtected(target,library:library) else{throw Failure.managedArchive}
+        let fm=FileManager.default
+        guard !fm.fileExists(atPath:target.path) else{throw Failure.destinationExists}
+        try fm.moveItem(at:source,to:target)
+        return target
+    }
+}
 private struct ManagerIPA: Decodable {
     let name:String, bundleID:String, version:String
     let size:Int64, profile:Bool, resources:Bool
@@ -89,10 +129,11 @@ private struct ManagerEvent: Decodable {
     let event:String
     let text:String?, percent:Double?, device:ManagerDevice?, apps:[ManagerApp]?, ipa:ManagerIPA?, teams:[ManagerTeam]?
     let files:[ManagerRemoteFile]?,more:Bool?,battery:Int?,charging:Bool?
+    let installedBundle:String?,librarySaved:Bool?
 }
 
 #if !MIRROR_PORTABLE_TESTS
-// Keep the manager as a native sheet. Styling is local; no changes to USB I/O.
+// Separate native sheets, with one device-operation coordinator.
 @MainActor private class ManagerCard:NSView {
     var targeted=false {didSet{needsDisplay=true}}
     override func draw(_ dirtyRect:NSRect) {
@@ -131,6 +172,9 @@ private struct ManagerEvent: Decodable {
 
 @MainActor final class DeviceManager:NSObject,NSTableViewDataSource,NSTableViewDelegate,NSSearchFieldDelegate {
     private let panel=NSWindow(contentRect:NSRect(x:0,y:0,width:960,height:650),styleMask:[.titled],backing:.buffered,defer:false)
+    private let installerPanel=NSWindow(contentRect:NSRect(x:0,y:0,width:560,height:536),styleMask:[.titled],backing:.buffered,defer:false)
+    private var installerMode=false
+    private var activeSheet:NSWindow {installerMode ? installerPanel:panel}
     private weak var parent:NSWindow?
     private let table=NSTableView()
     private let search=NSSearchField(frame:NSRect(x:278,y:432,width:644,height:28))
@@ -161,11 +205,24 @@ private struct ManagerEvent: Decodable {
     private let modeLabel=NSTextField(labelWithString:"—")
     private let ipaLabel=NSTextField(labelWithString:"Drop an IPA here")
     private let ipaDetail=NSTextField(labelWithString:"Drop an IPA to sign and install. Set up a free Xcode account once.")
-    private let status=NSTextField(labelWithString:"Ready")
-    private let progress=NSProgressIndicator()
-    private let drop=IPADropArea(frame:NSRect(x:20,y:234,width:224,height:180))
+    private let managerStatus=NSTextField(labelWithString:"Ready"),installerStatus=NSTextField(labelWithString:"Ready")
+    private let managerProgress=NSProgressIndicator(),installerProgress=NSProgressIndicator()
+    private var status:NSTextField {installerMode ? installerStatus:managerStatus}
+    private var progress:NSProgressIndicator {installerMode ? installerProgress:managerProgress}
+    private var managerErrorButton:NSButton!,installerErrorButton:NSButton!
+    private var errorButton:NSButton {installerMode ? installerErrorButton:managerErrorButton}
+    private let drop=IPADropArea(frame:NSRect(x:20,y:350,width:520,height:110))
+    private let appInfoCard=ManagerCard(frame:NSRect(x:20,y:234,width:224,height:180))
+    private let selectedName=NSTextField(labelWithString:"Select an app"),selectedBundle=NSTextField(labelWithString:"Bundle ID —"),selectedVersion=NSTextField(labelWithString:"Version —"),selectedArchive=NSTextField(labelWithString:"Renewal —")
+    private let installerDevice=NSTextField(labelWithString:"No iPhone connected"),installerTeam=NSTextField(labelWithString:"Set up Xcode signing")
+    private let displayNameField=NSTextField(string:"")
+    private var renameIPAButton:NSButton!,installerRefresh:NSButton!,installerDone:NSButton!,copyBundleButton:NSButton!,deviceToolsButton:NSButton!
+    private var copyOption:NSButton!,rememberOption:NSButton!,autoOption:NSButton!,reducedOption:NSButton!
+    private let activity=NSTextField(labelWithString:"Choose or drop an IPA to begin.")
+    private var installedBundle:String?
+    private var libraryURL:URL {FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/iPhoneMirror Unified/IPA Library",isDirectory:true)}
     private var developerPackage=true, preparedForManualInstall=false
-    private var chooseButton:NSButton!, quickButton:NSButton!, setupButton:NSButton!, advancedButton:NSButton!, removeButton:NSButton!, refreshButton:NSButton!, doneButton:NSButton!, errorButton:NSButton!
+    private var chooseButton:NSButton!, quickButton:NSButton!, setupButton:NSButton!, advancedButton:NSButton!, removeButton:NSButton!, refreshButton:NSButton!, doneButton:NSButton!
     private var teams=[ManagerTeam]()
     private let teamPreference="iPhoneMirror.quickSigningTeam.v1"
     private let signingTestPreference="iPhoneMirror.signingTestIdentity.v1"
@@ -200,11 +257,11 @@ private struct ManagerEvent: Decodable {
         return b
     }
     private func makePanel(){
-        panel.title="iPhoneMirror — Apps & Device";panel.isReleasedWhenClosed=false
+        panel.title="iPhoneMirror — App Manager";panel.isReleasedWhenClosed=false
         let root=NSView(frame:NSRect(x:0,y:0,width:960,height:650));panel.contentView=root
         let title=NSTextField(labelWithString:"App Manager")
         label(title,NSRect(x:20,y:606,width:450,height:33),28,weight:.semibold)
-        root.addSubview(title);_ = caption("Manage your iPhone over USB",NSRect(x:20,y:586,width:460,height:18),in:root)
+        root.addSubview(title);_ = caption("Installed apps · renewal · device diagnostics",NSRect(x:20,y:586,width:460,height:18),in:root)
         refreshButton=button("Refresh",NSRect(x:824,y:602,width:116,height:32),#selector(refreshAction(_:)),icon:"arrow.clockwise")
 
         let card=ManagerCard(frame:NSRect(x:20,y:426,width:224,height:148))
@@ -220,22 +277,15 @@ private struct ManagerEvent: Decodable {
             label(field,NSRect(x:44,y:y-10,width:166,height:14),11,weight:.medium);card.addSubview(field)
         }
 
-        drop.addSubview(symbol("shippingbox",NSRect(x:12,y:142,width:25,height:25),size:20))
-        let installTitle=NSTextField(labelWithString:"Quick Install")
-        label(installTitle,NSRect(x:43,y:145,width:168,height:23),15,weight:.semibold);drop.addSubview(installTitle)
-        label(ipaLabel,NSRect(x:12,y:112,width:200,height:20),13,weight:.medium)
-        label(ipaDetail,NSRect(x:12,y:67,width:200,height:40),11,secondary:true)
-        ipaDetail.maximumNumberOfLines=3;ipaDetail.lineBreakMode = .byWordWrapping
-        chooseButton=button("Choose IPA…",NSRect(x:8,y:38,width:104,height:28),#selector(chooseIPA(_:)))
-        quickButton=button("Install",NSRect(x:114,y:38,width:102,height:28),#selector(quickAction(_:)),icon:"arrow.down.to.line")
-        quickButton.bezelColor = .systemBlue
-        quickButton.toolTip="Automatically provision, sign and install the selected IPA on this iPhone"
-        setupButton=button("Setup…",NSRect(x:8,y:8,width:104,height:28),#selector(setupSigning(_:)))
-        setupButton.toolTip="Test Keychain access once for your Apple Development signing team"
-        advancedButton=button("Advanced…",NSRect(x:114,y:8,width:102,height:28),#selector(showAdvanced(_:)))
-        advancedButton.toolTip="Manually sign with a profile or install an already-signed IPA"
-        drop.accept={[weak self] url in self?.inspect(url,quick:true)}
-        for v in [ipaLabel,ipaDetail,chooseButton!,quickButton!,setupButton!,advancedButton!] as [NSView] {drop.addSubview(v)}
+        let selectionTitle=NSTextField(labelWithString:"Selected application")
+        label(selectionTitle,NSRect(x:12,y:146,width:200,height:23),15,weight:.semibold);appInfoCard.addSubview(selectionTitle)
+        label(selectedName,NSRect(x:12,y:117,width:200,height:21),14,weight:.semibold)
+        label(selectedBundle,NSRect(x:12,y:94,width:200,height:17),10,secondary:true)
+        label(selectedVersion,NSRect(x:12,y:73,width:200,height:17),11,secondary:true)
+        label(selectedArchive,NSRect(x:12,y:52,width:200,height:17),11,weight:.medium,secondary:true)
+        copyBundleButton=button("Copy ID",NSRect(x:8,y:10,width:102,height:30),#selector(copySelectedBundle(_:)),icon:"doc.on.doc")
+        deviceToolsButton=button("More…",NSRect(x:114,y:10,width:102,height:30),#selector(showDeviceTools(_:)),icon:"ellipsis")
+        for v in [selectedName,selectedBundle,selectedVersion,selectedArchive,copyBundleButton!,deviceToolsButton!] as [NSView] {appInfoCard.addSubview(v)}
 
         let tools=ManagerCard(frame:NSRect(x:20,y:64,width:224,height:158));root.addSubview(tools)
         let toolTitle=NSTextField(labelWithString:"Device tools");label(toolTitle,NSRect(x:14,y:126,width:190,height:22),15,weight:.semibold);tools.addSubview(toolTitle)
@@ -277,30 +327,115 @@ private struct ManagerEvent: Decodable {
         label(emptyList,NSRect(x:290,y:282,width:620,height:26),12,secondary:true);emptyList.alignment = .center
         let footerDivider=NSBox(frame:NSRect(x:20,y:52,width:920,height:1));footerDivider.boxType = .separator;root.addSubview(footerDivider)
         label(status,NSRect(x:20,y:26,width:430,height:19),11,secondary:true)
-        errorButton=button("Error Details…",NSRect(x:460,y:12,width:130,height:30),#selector(showError(_:)),icon:"exclamationmark.circle")
+        managerErrorButton=button("Error Details…",NSRect(x:460,y:12,width:130,height:30),#selector(showError(_:)),icon:"exclamationmark.circle")
         errorButton.toolTip="Read or copy the original device error";errorButton.isHidden=true
         progress.frame=NSRect(x:20,y:12,width:430,height:9);progress.style = .bar;progress.minValue=0;progress.maxValue=100;progress.isIndeterminate=true;progress.isHidden=true
         removeButton=button("Remove…",NSRect(x:704,y:12,width:136,height:30),#selector(remove(_:)),icon:"trash")
         removeButton.toolTip="Uninstall the selected application after confirmation"
         doneButton=button("Done",NSRect(x:854,y:12,width:86,height:30),#selector(done(_:)))
-        for v in [refreshButton!,drop,countLabel,filter,search,scroll,emptyList,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,status,progress,errorButton!,removeButton!,doneButton!] as [NSView] {root.addSubview(v)}
+        for v in [refreshButton!,appInfoCard,countLabel,filter,search,scroll,emptyList,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,status,progress,managerErrorButton!,removeButton!,doneButton!] as [NSView] {root.addSubview(v)}
         appWorkspaceViews += [countLabel,filter,search,scroll,emptyList,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus]
         table.dataSource=self;table.delegate=self
+        makeInstallerPanel()
         updateFilteredApps(preserveSelection:false)
     }
-    func show(in window:NSWindow){
-        guard (!busy || backgroundRefresh),window.attachedSheet==nil else{return}
-        parent=window;window.beginSheet(panel,completionHandler:nil);if !busy {refresh()}
+    private func makeInstallerPanel(){
+        installerPanel.title="iPhoneMirror — IPA Installer";installerPanel.isReleasedWhenClosed=false
+        let root=NSView(frame:NSRect(x:0,y:0,width:560,height:536));installerPanel.contentView=root
+        let title=NSTextField(labelWithString:"IPA Installer");label(title,NSRect(x:20,y:489,width:520,height:32),27,weight:.semibold);root.addSubview(title)
+        _ = caption("Sign and install using your Apple Development account",NSRect(x:20,y:467,width:520,height:17),in:root)
+        drop.addSubview(symbol("shippingbox",NSRect(x:14,y:61,width:32,height:32),size:28))
+        label(ipaLabel,NSRect(x:58,y:76,width:390,height:23),14,weight:.semibold)
+        renameIPAButton=button("",NSRect(x:476,y:75,width:30,height:26),#selector(renameIPA(_:)),icon:"pencil")
+        if renameIPAButton.image==nil{renameIPAButton.title="✎"}else{renameIPAButton.imagePosition = .imageOnly}
+        renameIPAButton.isBordered=false;renameIPAButton.contentTintColor = .secondaryLabelColor;renameIPAButton.setAccessibilityLabel("Rename IPA file")
+        label(ipaDetail,NSRect(x:58,y:17,width:332,height:54),11,secondary:true)
+        ipaDetail.maximumNumberOfLines=3;ipaDetail.lineBreakMode = .byWordWrapping
+        chooseButton=button("Choose IPA…",NSRect(x:395,y:14,width:112,height:30),#selector(chooseIPA(_:)))
+        drop.accept={[weak self] url in self?.inspect(url)}
+        for v in [ipaLabel,renameIPAButton!,ipaDetail,chooseButton!] as [NSView] {drop.addSubview(v)}
+        root.addSubview(drop)
+
+        let target=ManagerCard(frame:NSRect(x:20,y:245,width:520,height:94));root.addSubview(target)
+        _ = caption("TARGET IPHONE · USB",NSRect(x:14,y:70,width:360,height:15),in:target)
+        label(installerDevice,NSRect(x:14,y:47,width:362,height:20),13,weight:.medium);target.addSubview(installerDevice)
+        _ = caption("SIGNING TEAM",NSRect(x:14,y:29,width:360,height:14),in:target)
+        label(installerTeam,NSRect(x:14,y:8,width:362,height:19),12,weight:.medium);target.addSubview(installerTeam)
+        installerRefresh=button("Refresh",NSRect(x:395,y:48,width:112,height:30),#selector(refreshAction(_:)),icon:"arrow.clockwise")
+        setupButton=button("Setup…",NSRect(x:395,y:9,width:112,height:30),#selector(setupSigning(_:)),icon:"person.crop.circle")
+        setupButton.toolTip="Select your Xcode signing team and test Keychain access"
+        target.addSubview(installerRefresh);target.addSubview(setupButton)
+
+        let options=ManagerCard(frame:NSRect(x:20,y:116,width:520,height:118));root.addSubview(options)
+        _ = caption("APP DISPLAY NAME (OPTIONAL)",NSRect(x:14,y:94,width:492,height:16),in:options)
+        displayNameField.frame=NSRect(x:14,y:63,width:492,height:26);displayNameField.placeholderString="Original name · change for the installed app"
+        displayNameField.setAccessibilityLabel("App display name");options.addSubview(displayNameField)
+        copyOption=NSButton(checkboxWithTitle:"Install as separate copy",target:self,action:#selector(installerOptionsChanged(_:)));copyOption.frame=NSRect(x:14,y:36,width:236,height:24)
+        copyOption.toolTip="Generate a new Bundle ID and keep the original app installed"
+        reducedOption=NSButton(checkboxWithTitle:"Allow reduced capabilities",target:self,action:#selector(installerOptionsChanged(_:)));reducedOption.frame=NSRect(x:258,y:36,width:248,height:24)
+        reducedOption.toolTip="Leave off unless you accept losing unsupported app capabilities"
+        rememberOption=NSButton(checkboxWithTitle:"Save original for renewal",target:self,action:#selector(installerOptionsChanged(_:)));rememberOption.frame=NSRect(x:14,y:9,width:236,height:24);rememberOption.state = .on
+        autoOption=NSButton(checkboxWithTitle:"Auto Renew before expiry",target:self,action:#selector(installerOptionsChanged(_:)));autoOption.frame=NSRect(x:258,y:9,width:248,height:24)
+        autoOption.toolTip="Opt in for this exact installed app when its profile has 24 hours or less remaining"
+        for v in [copyOption!,reducedOption!,rememberOption!,autoOption!] {options.addSubview(v)}
+        label(activity,NSRect(x:20,y:87,width:520,height:17),11,secondary:true);root.addSubview(activity)
+        label(installerStatus,NSRect(x:20,y:64,width:520,height:19),12,weight:.medium);root.addSubview(installerStatus)
+        installerProgress.frame=NSRect(x:20,y:49,width:520,height:10);installerProgress.style = .bar;installerProgress.minValue=0;installerProgress.maxValue=100;installerProgress.isHidden=true;root.addSubview(installerProgress)
+        advancedButton=button("Advanced…",NSRect(x:20,y:10,width:112,height:32),#selector(showAdvanced(_:)),icon:"slider.horizontal.3")
+        advancedButton.toolTip="Sign with a selected provisioning profile, set its Bundle ID, export signed IPA or install an already-signed IPA"
+        installerErrorButton=button("Error…",NSRect(x:140,y:10,width:88,height:32),#selector(showError(_:)),icon:"exclamationmark.circle")
+        quickButton=button("Install",NSRect(x:316,y:10,width:126,height:32),#selector(quickAction(_:)),icon:"arrow.down.to.line");quickButton.bezelColor = .systemBlue
+        installerDone=button("Done",NSRect(x:450,y:10,width:90,height:32),#selector(done(_:)))
+        for v in [advancedButton!,installerErrorButton!,quickButton!,installerDone!] {root.addSubview(v)}
+    }
+    @objc private func installerOptionsChanged(_ sender:Any?){syncControls()}
+    @objc private func copySelectedBundle(_ sender:Any?){
+        guard !busy,let app=selectedApp else{return}
+        let paste=NSPasteboard.general;paste.clearContents()
+        if paste.setString(app.bundleID,forType:.string){status.stringValue="Bundle ID copied";status.toolTip=app.bundleID}
+    }
+    @objc private func showDeviceTools(_ sender:NSButton){
+        guard !busy else{return}
+        let menu=NSMenu();menu.autoenablesItems=false
+        for (title,action,enabled) in [("Camera Roll Files…",#selector(cameraFiles(_:)),device != nil),("Shared Documents of Selected App…",#selector(sharedFiles(_:)),device != nil && selectedApp != nil && performancePane==nil),("Live Device Logs…",#selector(openDeviceLogs(_:)),device != nil)] {
+            let item=NSMenuItem(title:title,action:action,keyEquivalent:"");item.target=self;item.isEnabled=enabled;menu.addItem(item)
+        }
+        menu.popUp(positioning:nil,at:NSPoint(x:0,y:sender.bounds.height),in:sender)
+    }
+    @discardableResult func show(in window:NSWindow,installer:Bool=false)->Bool {
+        guard !busy,window.attachedSheet==nil else{return false}
+        installerMode=installer;parent=window;syncControls();window.beginSheet(activeSheet,completionHandler:nil);refresh()
         batteryTimer?.invalidate()
-        let timer=Timer(timeInterval:60,repeats:true){[weak self] _ in DispatchQueue.main.async{self?.pollBattery()}}
-        batteryTimer=timer;RunLoop.main.add(timer,forMode:.common)
+        if !installer {
+            let timer=Timer(timeInterval:60,repeats:true){[weak self] _ in DispatchQueue.main.async{self?.pollBattery()}}
+            batteryTimer=timer;RunLoop.main.add(timer,forMode:.common)
+        }
+        return true
     }
     private func syncControls(){
         let appsVisible=performancePane==nil
-        refreshButton.isEnabled = !busy;chooseButton.isEnabled = !busy;doneButton.isEnabled = !busy
+        refreshButton.isEnabled = !busy;installerRefresh.isEnabled = !busy;chooseButton.isEnabled = !busy;doneButton.isEnabled = !busy;installerDone.isEnabled = !busy
         setupButton.isEnabled = !busy;advancedButton.isEnabled = !busy;drop.allowed = !busy;search.isEnabled = !busy && appsVisible
-        errorButton.isHidden=lastFailure==nil;errorButton.isEnabled = !busy && lastFailure != nil
+        for b in [managerErrorButton!,installerErrorButton!] {b.isHidden=lastFailure==nil;b.isEnabled = !busy && lastFailure != nil}
+        let protected=ipaURL.map{IPARename.isProtected($0,library:libraryURL)} ?? false
+        renameIPAButton.isEnabled = !busy && ipa != nil && ipaURL != nil && !protected
+        renameIPAButton.toolTip=protected ? "Managed renewal archive · rename a separate copy":"Rename the selected local IPA file"
+        let customize = !busy && ipa != nil && !preparedForManualInstall
+        displayNameField.isEnabled=customize;copyOption.isEnabled=customize;rememberOption.isEnabled=customize;reducedOption.isEnabled=customize
+        if rememberOption.state != .on {autoOption.state = .off}
+        autoOption.isEnabled=customize && rememberOption.state == .on
+        installerDevice.stringValue=device.map{"\($0.name) · iOS \($0.ios)"} ?? "Connect one trusted iPhone";installerDevice.toolTip=installerDevice.stringValue
+        installerTeam.stringValue=UserDefaults.standard.string(forKey:teamPreference).map{"Apple Development · "+$0} ?? "Choose your team in Setup";installerTeam.toolTip=installerTeam.stringValue
+        let selected=appsVisible ? selectedApp:nil
+        selectedName.stringValue=selected?.name ?? "Select an app";selectedName.toolTip=selected?.name
+        selectedBundle.stringValue=selected?.bundleID ?? "Bundle ID —";selectedBundle.toolTip=selected?.bundleID
+        selectedVersion.stringValue=selected.map{"Version \($0.version) · \($0.expiryLabel())"} ?? "Version —"
+        selectedArchive.stringValue=selected.map{$0.canRenew ? "Ready to renew":($0.librarySaved==true ? "Original IPA saved":"No saved original IPA")} ?? "Renewal —"
+        selectedArchive.textColor=selected?.canRenew==true ? .systemGreen:.secondaryLabelColor
+        copyBundleButton.isEnabled = !busy && selected != nil
+        deviceToolsButton.isEnabled = !busy && device != nil
         quickButton.isEnabled=canChangeIPA
+        quickButton.title=preparedForManualInstall ? "Install Signed":"Install"
         quickButton.toolTip=preparedForManualInstall ? "Install the signed copy you just saved":"Automatically provision, sign and install the selected IPA on this iPhone"
         filter.isEnabled = !busy && appsVisible;libraryButton.isEnabled = !busy && appsVisible
         renewButton.isEnabled = !busy && appsVisible && device != nil && selectedApp?.canRenew==true
@@ -426,7 +561,7 @@ private struct ManagerEvent: Decodable {
     func tableViewSelectionDidChange(_ notification:Notification){if notification.object as? NSTableView === table {syncControls()}}
     @objc private func openLibrary(_ sender:Any?) {
         guard !busy else{return}
-        let url=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/iPhoneMirror Unified/IPA Library",isDirectory:true)
+        let url=libraryURL
         do {
             try FileManager.default.createDirectory(at:url,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
             NSWorkspace.shared.open(url)
@@ -469,7 +604,7 @@ private struct ManagerEvent: Decodable {
         }
     }
     func checkExpiry(completion:@escaping ([(String,String,Double)])->Void)->Bool {
-        guard !busy,!panel.isVisible else{return false}
+        guard !busy,!panel.isVisible,!installerPanel.isVisible else{return false}
         backgroundRefresh=true
         run("snapshot",arguments:[]){[weak self] ok in
             guard let self=self else{return}
@@ -510,7 +645,7 @@ private struct ManagerEvent: Decodable {
         UserDefaults.standard.set(allowed,forKey:Self.autoKey);table.reloadData();syncControls()
     }
     private func attemptAutoRenewal(){
-        guard !busy,performancePane==nil,autoAllowed(),NSApp.modalWindow==nil,let target=device else{return}
+        guard !busy,!installerMode,performancePane==nil,autoAllowed(),NSApp.modalWindow==nil,let target=device else{return}
         let allowed=Set(Self.autoConsent)
         let defaults=UserDefaults.standard
         var attempts=defaults.stringArray(forKey:Self.attemptKey) ?? []
@@ -743,7 +878,7 @@ private struct ManagerEvent: Decodable {
             self?.logText?.textStorage?.append(NSAttributedString(string:ok ? "\n— Capture finished —":"\n— Capture interrupted —"))
         }
     }
-    @objc private func done(_ sender:Any?){guard !busy else{return};stopPerformance();batteryTimer?.invalidate();batteryTimer=nil;parent?.endSheet(panel);panel.orderOut(nil)}
+    @objc private func done(_ sender:Any?){guard !busy else{return};stopPerformance();batteryTimer?.invalidate();batteryTimer=nil;let sheet=activeSheet;parent?.endSheet(sheet);sheet.orderOut(nil);installerMode=false;syncControls()}
     @objc private func refreshAction(_ sender:Any?){refresh()}
     private func refresh(note:String?=nil){
         guard !busy else{return}
@@ -754,17 +889,33 @@ private struct ManagerEvent: Decodable {
             else{self.invalidateDevice();self.deviceLabel.stringValue="No ready USB device";self.detailLabel.stringValue="Connect one trusted iPhone.";self.detailLabel.toolTip="Connect exactly one unlocked, trusted iPhone."}
         }
     }
+    private func showIPAFileName(_ url:URL){
+        ipaLabel.stringValue=url.lastPathComponent;ipaLabel.toolTip=url.lastPathComponent+(ipa.map{"\n\($0.name) · Version \($0.version)"} ?? "")
+    }
+    @objc private func renameIPA(_ sender:Any?){
+        guard !busy,let source=ipaURL,ipa != nil,!IPARename.isProtected(source,library:libraryURL) else{return}
+        let alert=NSAlert();alert.messageText="Rename IPA";alert.informativeText="Only the local filename changes. The installed app name and signature stay the same."
+        let field=NSTextField(string:source.deletingPathExtension().lastPathComponent)
+        field.frame=NSRect(x:0,y:0,width:320,height:26);alert.accessoryView=field;alert.addButton(withTitle:"Save");alert.addButton(withTitle:"Cancel")
+        alert.window.initialFirstResponder=field
+        guard alert.runModal() == .alertFirstButtonReturn,!busy,ipaURL==source else{return}
+        do {
+            let destination=try IPARename.move(source,to:field.stringValue,library:libraryURL)
+            ipaURL=destination;showIPAFileName(destination);lastFailure=nil;status.textColor = .secondaryLabelColor
+            status.stringValue=destination==source ? "Filename unchanged":"IPA renamed";status.toolTip=destination.path;syncControls()
+        }catch{recordFailure("rename-ipa",error.localizedDescription)}
+    }
     @objc private func chooseIPA(_ sender:Any?){
         guard !busy else{return};let picker=NSOpenPanel();picker.allowedFileTypes=["ipa"];picker.canChooseFiles=true;picker.canChooseDirectories=false;picker.allowsMultipleSelection=false;picker.prompt="Choose IPA"
         if picker.runModal() == .OK,let url=picker.url{inspect(url)}
     }
     private func inspect(_ url:URL,quick:Bool=false){
         guard !busy,url.isFileURL,url.pathExtension.lowercased()=="ipa" else{return}
-        preparedForManualInstall=false;ipa=nil;ipaURL=nil;ipaLabel.stringValue=url.lastPathComponent;ipaLabel.toolTip=url.lastPathComponent;ipaDetail.stringValue="Reading IPA metadata…";ipaDetail.toolTip=nil
+        preparedForManualInstall=false;displayNameField.stringValue="";copyOption.state = .off;autoOption.state = .off;reducedOption.state = .off;ipa=nil;ipaURL=nil;ipaLabel.stringValue=url.lastPathComponent;ipaLabel.toolTip=url.lastPathComponent;ipaDetail.stringValue="Reading IPA metadata…";ipaDetail.toolTip=nil
         run("inspect",arguments:["--path",url.path]){[weak self] ok in
             guard let self=self else{return}
             if ok,let metadata=self.ipa {
-                self.ipaURL=url;self.developerPackage=metadata.profile
+                self.ipaURL=url;self.developerPackage=metadata.profile;self.showIPAFileName(url)
                 self.status.stringValue="IPA selected · signature not verified"
                 self.status.toolTip="Quick Install signs a temporary copy. Use Advanced to install an already-signed IPA or choose a profile manually."
                 if quick {
@@ -841,31 +992,38 @@ private struct ManagerEvent: Decodable {
         guard canChangeIPA,let target=device,let package=ipa,let url=ipaURL else{return}
         withSigningTeam{[weak self] team in
             guard let self=self,self.canChangeIPA,self.device?.id==target.id,self.ipaURL==url else{return}
-            let alert=NSAlert();alert.messageText="Install \(package.name)?"
+            let customName=self.displayNameField.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+            guard customName.count<=80,customName.utf8.count<=240,customName.rangeOfCharacter(from:.controlCharacters)==nil else{self.recordFailure("quick-install","Use a display name of up to 80 characters without control characters.");return}
+            let newCopy=self.copyOption.state == .on,remember=self.rememberOption.state == .on,reduced=self.reducedOption.state == .on,auto=remember && self.autoOption.state == .on
+            let alert=NSAlert();alert.messageText="Install \(customName.isEmpty ? package.name:customName)?"
             alert.informativeText="iPhone: \(target.name) · iOS \(target.ios)\nSigning team: \(team.id)\n\nQuick Install will use Xcode to create or update a development App ID and device profile if needed, sign a temporary copy, and install it. Each original bundle ID gets its own stable development ID; reinstalling the same app may replace it. Only use IPAs you are authorized to sign. Free Personal Team apps expire after 7 days and are subject to Apple limits."
             if self.signingTestNeeded(team) {
                 alert.informativeText += "\n\nFirst-time signing access test: if macOS asks, choose Always Allow for codesign and your selected Apple Development key. iPhoneMirror never stores your password."
             }
-            let accessory=NSView(frame:NSRect(x:0,y:0,width:340,height:50))
-            let remember=NSButton(checkboxWithTitle:"Save original IPA locally for renewal",target:nil,action:nil)
-            remember.frame=NSRect(x:0,y:25,width:340,height:24);remember.state = .on
-            remember.toolTip="Keeps a private copy on this Mac. No cloud upload."
-            accessory.addSubview(remember)
-            let reduced=NSButton(checkboxWithTitle:"Allow removing unsupported capabilities",target:nil,action:nil)
-            reduced.frame=NSRect(x:0,y:0,width:340,height:24);reduced.state = .off
-            reduced.toolTip="Features such as notifications or shared app data access may stop working. Leave off to require all original capabilities."
-            accessory.addSubview(reduced);alert.accessoryView=accessory
+            if newCopy {alert.informativeText += "\n\nInstall as a separate copy with a new Bundle ID and fresh data."}
+            if reduced {alert.informativeText += "\n\nUnsupported capabilities may be removed with your approval."}
+            if auto {alert.informativeText += "\n\nAuto Renew: while iPhoneMirror is open and this iPhone is connected, attempt one renewal per expiry when due within 24 hours."}
             alert.addButton(withTitle:"Sign & Install");alert.addButton(withTitle:"Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else{return}
             var arguments=["--path",url.path,"--device",target.id,"--bundle",package.bundleID,"--team",team.id,"--preferred-identity",team.identity,"--approve-provisioning"]
-            if reduced.state == .on {arguments.append("--allow-reduced")}
-            if remember.state == .on {arguments.append("--remember")}
+            if reduced {arguments.append("--allow-reduced")}
+            if remember {arguments.append("--remember")}
+            if newCopy {arguments.append("--new-copy")}
+            if !customName.isEmpty {arguments += ["--display-name",customName]}
             let approvedArguments=arguments
             self.authorizeSigning(team){[weak self] in
                 guard let self=self,self.canChangeIPA,self.device?.id==target.id,self.ipaURL==url else{return}
                 self.run("quick-install",arguments:approvedArguments){[weak self] ok in
                     guard let self=self else{return}
-                    if ok {self.refresh(note:"Quick Install complete")}else{self.invalidateDevice()}
+                    if ok {
+                        if auto,let installed=self.installedBundle {
+                            var allowed=Self.autoConsent
+                            let key=AutoRenewPolicy.key(device:target.id,bundle:installed)
+                            if !allowed.contains(key){allowed.append(key);UserDefaults.standard.set(allowed,forKey:Self.autoKey)}
+                        }
+                        self.copyOption.state = .off;self.autoOption.state = .off
+                        self.refresh(note:"Quick Install complete")
+                    }else{self.invalidateDevice()}
                 }
             }
         }
@@ -877,10 +1035,6 @@ private struct ManagerEvent: Decodable {
         signItem.target=self;signItem.isEnabled=canChangeIPA;menu.addItem(signItem)
         let installItem=NSMenuItem(title:"Install already-signed IPA…",action:#selector(install(_:)),keyEquivalent:"")
         installItem.target=self;installItem.isEnabled=canChangeIPA;menu.addItem(installItem)
-        menu.addItem(.separator())
-        for (title,action,enabled) in [("Camera Roll Files…",#selector(cameraFiles(_:)),device != nil),("Shared Documents of Selected App…",#selector(sharedFiles(_:)),device != nil && selectedApp != nil),("Live Device Logs…",#selector(openDeviceLogs(_:)),device != nil)] {
-            let item=NSMenuItem(title:title,action:action,keyEquivalent:"");item.target=self;item.isEnabled=enabled;menu.addItem(item)
-        }
         menu.addItem(.separator())
         let type=NSMenuItem(title:"Developer package (manual install)",action:#selector(toggleDeveloperPackage(_:)),keyEquivalent:"")
         type.target=self;type.isEnabled=true;type.state=developerPackage ? .on:.off;menu.addItem(type)
@@ -916,15 +1070,17 @@ private struct ManagerEvent: Decodable {
         var arguments=["--path",url.path,"--device",target.id,"--bundle",package.bundleID,"--new-bundle",identifier,"--profile",profileURL.path,"--output",output.path]
         let reducedApproved=reduced.state == .on
         if reducedApproved{arguments.append("--allow-reduced")}
+        let customName=displayNameField.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+        if !customName.isEmpty{arguments += ["--display-name",customName]}
         run("sign",arguments:arguments){[weak self] ok in
             guard let self=self else{return}
             if ok,let signed=self.ipa,signed.bundleID==identifier {
-                self.ipaURL=output;self.developerPackage=true;self.preparedForManualInstall=true
+                self.ipaURL=output;self.developerPackage=true;self.preparedForManualInstall=true;self.showIPAFileName(output)
                 self.status.stringValue="Signed copy saved · ready to install"
                 self.status.toolTip="The signed IPA was saved locally. iOS still verifies its signature and provisioning."+(reducedApproved ? " Unsupported capabilities may have been removed with your approval.":"")
             }else{
                 self.ipa=package;self.ipaURL=url
-                self.ipaLabel.stringValue="\(package.name) · \(package.version)"
+                self.showIPAFileName(url)
                 self.ipaDetail.stringValue="\(package.bundleID) · \(ByteCountFormatter.string(fromByteCount:package.size,countStyle:.file)) · \(package.profile ? "Profile present":"No embedded profile")"
             }
         }
@@ -964,7 +1120,7 @@ private struct ManagerEvent: Decodable {
     private func apply(_ event:ManagerEvent){
         switch event.event {
         case "progress":
-            if let text=event.text{status.stringValue=text}
+            if let text=event.text{status.stringValue=text;if installerMode{activity.stringValue=text;activity.toolTip=text}}
             if let value=event.percent,value.isFinite,value>=0,value<=100 {progress.stopAnimation(nil);progress.isIndeterminate=false;progress.doubleValue=value}
         case "snapshot":
             guard let target=event.device,let list=event.apps else{return};device=target;apps=list;receivedResult=true
@@ -988,10 +1144,12 @@ private struct ManagerEvent: Decodable {
             batteryLabel.stringValue=event.battery.map{"\($0)%"+(event.charging.map{$0 ? " · Charging":" · Not charging"} ?? "")} ?? "Unavailable"
         case "teams":
             guard let list=event.teams else{return};teams=list;receivedResult=true
+        case "installed":
+            if event.librarySaved==true{installedBundle=event.installedBundle}
         case "ipa":
             guard let package=event.ipa else{return};ipa=package;receivedResult=true
             ipaLabel.stringValue="\(package.name) · \(package.version)";ipaLabel.toolTip=ipaLabel.stringValue
-            ipaDetail.stringValue="\(package.bundleID) · \(ByteCountFormatter.string(fromByteCount:package.size,countStyle:.file)) · \(package.profile ? "Profile present":"No embedded profile")"
+            ipaDetail.stringValue="\(package.name) · v\(package.version)\n\(package.bundleID) · \(ByteCountFormatter.string(fromByteCount:package.size,countStyle:.file))"
             ipaDetail.toolTip=ipaDetail.stringValue+" · CodeResources \(package.resources ? "present":"not found"). Metadata is not signature verification."
         case "done":receivedDone=true
         case "error":lastError=event.text ?? "Device operation failed."
@@ -1014,6 +1172,7 @@ private struct ManagerEvent: Decodable {
         case "sign":return "IPA signing failed"
         case "install":return "IPA installation failed"
         case "inspect":return "Could not read IPA"
+        case "rename-ipa":return "Could not rename IPA"
         case "uninstall":return "Could not remove app"
         default:return "Could not refresh iPhone"
         }
@@ -1022,7 +1181,7 @@ private struct ManagerEvent: Decodable {
         let detail=message.isEmpty ? "No error details were returned. Refresh before retrying.":message
         lastFailure=(action,detail);status.stringValue=failureTitle(action);status.textColor = .systemRed;status.toolTip=detail
         syncControls()
-        if present,action != "snapshot",action != "battery",panel.isVisible {showError(nil)}
+        if present,action != "snapshot",action != "battery",activeSheet.isVisible {showError(nil)}
     }
     @objc private func showError(_ sender:Any?){
         guard !busy,let failure=lastFailure else{return}
@@ -1051,7 +1210,7 @@ private struct ManagerEvent: Decodable {
         for key in Array(environment.keys) where key.hasPrefix("PYMOBILEDEVICE3_") || key=="PYTHONHOME" || key=="PYTHONPATH" || key=="MIRROR_TOKEN" {environment.removeValue(forKey:key)}
         if embedded {environment["PATH"]=runtime.appendingPathComponent("bin").path+":/usr/bin:/bin:/usr/sbin:/sbin"}
         let home=FileManager.default.homeDirectoryForCurrentUser
-        busy=true;receivedResult=false;receivedDone=false;lastError=nil;syncControls()
+        busy=true;receivedResult=false;receivedDone=false;lastError=nil;installedBundle=nil;syncControls()
         status.stringValue="Working…";progress.isHidden=false;progress.isIndeterminate=true;progress.startAnimation(nil)
         let program=executable,argv=command,env=environment
         DispatchQueue.global(qos:.utility).async {[weak self] in
@@ -1107,16 +1266,22 @@ private struct ManagerEvent: Decodable {
          ("manager-search-present",search.window === panel),
          ("manager-drag-ipa",drop.registeredDraggedTypes.contains(.fileURL)),
          ("manager-device-window",panel.contentView != nil),
-         ("manager-no-credentials",ipaDetail.stringValue.contains("free Xcode account"))]
+         ("manager-no-credentials",ipaDetail.stringValue.contains("free Xcode account")),
+         ("installer-no-file-no-rename",!renameIPAButton.isEnabled),
+         ("installer-separated",drop.window === installerPanel && appInfoCard.window === panel && installerPanel !== panel)]
         guard let root=panel.contentView else{return checks+[("manager-layout",false)]}
         root.layoutSubtreeIfNeeded()
         checks.append(("manager-dashboard-size",root.bounds.width>=960 && root.bounds.height>=650))
         for appearance in [NSAppearance.Name.aqua,.darkAqua] {
             root.appearance=NSAppearance(named:appearance);root.layoutSubtreeIfNeeded()
-            let views:[NSView]=[search,countLabel,filter,drop,refreshButton!,chooseButton!,quickButton!,setupButton!,advancedButton!,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,backupButton!,crashButton!,performanceButton!,removeButton!,doneButton!,status,progress,errorButton!]
+            let views:[NSView]=[search,countLabel,filter,appInfoCard,refreshButton!,copyBundleButton!,deviceToolsButton!,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,backupButton!,crashButton!,performanceButton!,removeButton!,doneButton!,status,progress,errorButton]
             checks.append(("manager-\(appearance.rawValue)-controls-fit",views.allSatisfy{root.bounds.contains($0.convert($0.bounds,to:root))}))
-            checks.append(("manager-\(appearance.rawValue)-separate-columns",drop.frame.maxX < search.frame.minX))
-            let buttons=[chooseButton!,quickButton!,setupButton!,advancedButton!]
+            checks.append(("manager-\(appearance.rawValue)-separate-columns",appInfoCard.frame.maxX < search.frame.minX))
+            guard let installRoot=installerPanel.contentView else{return checks+[("installer-layout",false)]}
+            installRoot.appearance=NSAppearance(named:appearance);installRoot.layoutSubtreeIfNeeded()
+            let installerViews:[NSView]=[drop,chooseButton!,quickButton!,setupButton!,advancedButton!,renameIPAButton!,installerRefresh!,installerDone!,displayNameField,copyOption!,rememberOption!,reducedOption!,autoOption!,installerStatus,installerProgress,installerErrorButton!]
+            checks.append(("installer-\(appearance.rawValue)-controls-fit",installerViews.allSatisfy{installRoot.bounds.contains($0.convert($0.bounds,to:installRoot))}))
+            let buttons=[chooseButton!,renameIPAButton!]
             checks.append(("manager-\(appearance.rawValue)-quick-buttons-fit",buttons.allSatisfy{drop.bounds.contains($0.convert($0.bounds,to:drop))}))
             checks.append(("manager-\(appearance.rawValue)-quick-buttons-disjoint",buttons.enumerated().allSatisfy{index,button in buttons.dropFirst(index+1).allSatisfy{!button.frame.intersects($0.frame)}}))
         }
@@ -1172,7 +1337,11 @@ private struct ManagerEvent: Decodable {
         ipa=ManagerIPA(name:"Demo",bundleID:"test.demo",version:"1",size:1024,profile:false,resources:false)
         ipaURL=URL(fileURLWithPath:"/tmp/fixture.ipa");syncControls()
         checks.append(("manager-quick-ready-with-ipa",quickButton.isEnabled && canChangeIPA))
+        checks.append(("installer-rename-ready",renameIPAButton.isEnabled))
+        let previousURL=ipaURL;ipaURL=libraryURL.appendingPathComponent("fixture.ipa");syncControls()
+        checks.append(("installer-managed-rename-disabled",!renameIPAButton.isEnabled));ipaURL=previousURL;syncControls()
         busy=true;syncControls()
+        checks.append(("installer-busy-rename-lock",!renameIPAButton.isEnabled))
         checks.append(("manager-busy-mutation-lock",!removeButton.isEnabled && !quickButton.isEnabled && !setupButton.isEnabled && !advancedButton.isEnabled && !search.isEnabled && !drop.allowed))
         busy=false;invalidateDevice()
         let detail="ApplicationVerificationFailed: No valid provisioning profile."

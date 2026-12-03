@@ -596,7 +596,8 @@ async def quick_install(args, serial, list_devices, connect, progress):
         signing = argparse.Namespace(path=args.path, profile=None, output=str(signed), bundle=args.bundle,
                                      new_bundle=target_bundle, allow_reduced=args.allow_reduced,
                                      renew_after=getattr(args, 'renew_after', None),
-                                     renew_identifier=getattr(args, 'renew_identifier', None))
+                                     renew_identifier=getattr(args, 'renew_identifier', None),
+                                     display_name=getattr(args,'display_name',None))
         async def provide_profile(work):
             choose_usb(await asyncio.wait_for(list_devices(), 5), serial)
             return await get_quick_profile(work, target_bundle, args.team, serial, preferred=preferred, newer_than=signing.renew_after)
@@ -617,6 +618,39 @@ async def quick_install(args, serial, list_devices, connect, progress):
             emit('progress', text='Signed copy ready · installing over verified USB…')
             await verified_install(lockdown, signed, candidate, True, serial, list_devices, progress)
         return candidate
+
+
+def validated_display_name(value):
+    if value is None:
+        return None
+    if not isinstance(value,str):
+        raise DeviceError('Invalid app display name.')
+    value=value.strip()
+    if not value:
+        return None
+    if len(value)>80 or any(unicodedata.category(c) in ('Cc','Cs') for c in value) or len(value.encode('utf-8'))>240:
+        raise DeviceError('Use an app display name up to 80 characters without control characters.')
+    return value
+
+
+async def apply_display_name(app,info,value):
+    name=validated_display_name(value)
+    if name is None:
+        return
+    # Change the display label in the temporary signing copy only. Preserve
+    # other localized strings; parse old-style .strings using Apple's plutil.
+    info['CFBundleDisplayName']=name
+    for path in sorted(app.glob('*.lproj/InfoPlist.strings')):
+        if path.is_symlink() or not path.is_file() or not 0<path.stat().st_size<=MAX_PLIST:
+            raise DeviceError('Cannot safely update a localized app display name.')
+        try:
+            data=plistlib.loads(path.read_bytes())
+        except (plistlib.InvalidFileException,ValueError):
+            data=plistlib.loads(await apple_tool('/usr/bin/plutil','-convert','xml1','-o','-',path))
+        if not isinstance(data,dict):
+            raise DeviceError('Invalid localized InfoPlist.strings.')
+        data['CFBundleDisplayName']=name
+        path.write_bytes(plistlib.dumps(data,fmt=plistlib.FMT_BINARY))
 
 
 async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, report=True, preferred_identity=None):
@@ -667,6 +701,7 @@ async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, r
             # Xcode may choose another valid certificate. Do not silently use an
             # unauthorized key or claim that its Keychain approval was remembered.
             emit('progress', text='The profile requires another signing key. macOS may ask for its access permission.')
+        await apply_display_name(app,info,getattr(args,'display_name',None))
         info['CFBundleIdentifier'] = new_bundle
         (app / 'Info.plist').write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
         (app / 'embedded.mobileprovision').write_bytes(profile_data)
@@ -950,6 +985,8 @@ def library_entry(serial, bundle):
         if not isinstance(record, dict) or record.get('bundle') != bundle:
             return None
         original, team = record['original'], record['team']
+        if record.get('displayName') is not None and validated_display_name(record['displayName']) != record['displayName']:
+            return None
         if quick_bundle_id(original, team, record.get('clone')) != bundle:
             return None
         if not isinstance(record['identity'], str) or not re.fullmatch(r'[0-9A-F]{40}', record['identity']):
@@ -1032,6 +1069,8 @@ async def install_and_remember(args, serial, list_devices, connect, progress):
                       installedAt=datetime.now(timezone.utc).isoformat())
         if getattr(args,'clone',None) is not None:
             record['clone'] = args.clone
+        display=validated_display_name(getattr(args,'display_name',None))
+        if display is not None:record['displayName']=display
         try:
             if previous:
                 manifest.unlink(missing_ok=True)
@@ -1096,7 +1135,8 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
             renewal = argparse.Namespace(path=str(archive), bundle=record['original'], team=record['team'],
                                         preferred_identity=record['identity'], allow_reduced=record['allowReduced'],
                                         approve_provisioning=True, renew_after=row['profileExpiry'],
-                                        renew_identifier=record['identifier'], clone=record.get('clone'))
+                                        renew_identifier=record['identifier'], clone=record.get('clone'),
+                                        display_name=record.get('displayName'))
             await quick_install(renewal, serial, list_devices, connect, progress)
             completed += 1
         except Exception as exc:
@@ -1130,7 +1170,7 @@ async def duplicate_app(args, serial, list_devices, connect, proxy_type, progres
         raise DeviceError('Clone ID collision. Nothing was installed.')
     new=argparse.Namespace(path=str(archive),bundle=record['original'],team=record['team'],
                            preferred_identity=record['identity'],allow_reduced=record['allowReduced'],
-                           approve_provisioning=True,remember=True,clone=clone)
+                           approve_provisioning=True,remember=True,clone=clone,display_name=record.get('displayName'))
     await install_and_remember(new,serial,list_devices,connect,progress)
 
 
@@ -1568,7 +1608,9 @@ async def run_action(args):
         def verified_progress(percent):
             if isinstance(percent, (int, float)) and 0 <= percent <= 100:
                 emit('progress', text='USB verified · iOS installing…', percent=90 + float(percent) / 10)
+        if getattr(args,'new_copy',False):args.clone=uuid.uuid4().hex
         await install_and_remember(args, serial, list_devices, create_using_usbmux, verified_progress)
+        emit('installed',installedBundle=quick_bundle_id(args.bundle,args.team,getattr(args,'clone',None)),librarySaved=bool(args.remember))
         return
     async with await asyncio.wait_for(create_using_usbmux(serial=serial, connection_type='USB', pair_timeout=20), 30) as lockdown:
         # Check both transport enumeration and the paired endpoint, never a Wi-Fi device.
@@ -1710,6 +1752,8 @@ def main(argv=None):
     parser.add_argument('--approve-provisioning', action='store_true')
     parser.add_argument('--allow-reduced', action='store_true')
     parser.add_argument('--remember', action='store_true')
+    parser.add_argument('--new-copy',action='store_true')
+    parser.add_argument('--display-name')
     parser.add_argument('--auto-renew', action='store_true')
     parser.add_argument('--app-version')
     parser.add_argument('--approve-restore',action='store_true')
@@ -1748,6 +1792,10 @@ def main(argv=None):
                 raise DeviceError('Missing application identifier.')
             if args.action == 'sign' and not (args.profile and args.output and args.new_bundle):
                 raise DeviceError('Choose a profile, new IPA output and matching bundle identifier.')
+            if args.display_name is not None:
+                if args.action not in ('quick-install','sign'):raise DeviceError('Display name applies only when signing an IPA.')
+                args.display_name=validated_display_name(args.display_name)
+            if args.new_copy and args.action!='quick-install':raise DeviceError('Separate copy requires Quick Install.')
             if args.action == 'quick-install':
                 quick_bundle_id(args.bundle, args.team)
                 if not args.device or not args.approve_provisioning:

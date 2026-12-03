@@ -38,6 +38,19 @@ class LibraryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(dt.annotate_library([row],SERIAL)[0]['renewable'])
         self.assertNotIn('renewable',dt.annotate_library([dict(bundleID=TARGET,version='other',profileExpiry=1)],SERIAL)[0])
 
+    async def test_saved_display_name_and_clone(self):
+        self.args.display_name='QA Copy'
+        self.args.clone='a'*32
+        target=dt.quick_bundle_id(BUNDLE,TEAM,self.args.clone)
+        self.install.return_value=dict(signingIdentity=IDENTITY,signingIdentifier=TEAM+'.'+target)
+        await self.run_install()
+        record,path=dt.library_entry(SERIAL,target)
+        self.assertEqual(record['displayName'],'QA Copy')
+        self.assertEqual(record['clone'],self.args.clone)
+        self.assertEqual(path.read_bytes(),self.original.read_bytes())
+        self.assertEqual(self.install.await_args.args[0].display_name,'QA Copy')
+        self.assertIsNone(dt.library_entry(SERIAL,TARGET))
+
     async def test_failure_leaves_no_record(self):
         self.install.side_effect=dt.DeviceError('rejected')
         with self.assertRaisesRegex(dt.DeviceError,'rejected'):await self.run_install()

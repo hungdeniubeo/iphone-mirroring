@@ -198,7 +198,7 @@ private final class MirrorPhoneStage:NSView {
     private var phoneStage:MirrorPhoneStage!
     private var statusLabel:NSTextField!, statsLabel:NSTextField!, clipLabel:NSTextField!
     private var pinButton:NSButton!, clipboardButton:NSButton!, updateButton:NSButton!
-    private var captureButton:MirrorToolButton!, rotateButton:NSButton!, managerButton:NSButton!
+    private var captureButton:MirrorToolButton!, rotateButton:NSButton!, managerButton:NSButton!,ipaButton:NSButton!
     private var captureTask:URLSessionDataTask?, captureBusy=false, captureEpoch=0
     private var lastScreenshot:URL?
     private var updater:ReleaseUpdater?
@@ -269,9 +269,10 @@ private final class MirrorPhoneStage:NSView {
         let logs=NSMenuItem(title:"Open Bridge Log",action:#selector(showLog(_:)),keyEquivalent:"");logs.target=self;viewMenu.addItem(logs)
         let deviceItem=NSMenuItem();main.addItem(deviceItem)
         let deviceMenu=NSMenu(title:"Device")
-        let manager=actionItem("Apps & Device…",#selector(showDeviceManager(_:)))
+        let manager=actionItem("App Manager…",#selector(showDeviceManager(_:)))
         manager.keyEquivalent="a";manager.keyEquivalentModifierMask=[.command,.shift]
         deviceMenu.addItem(manager)
+        let installer=actionItem("IPA Installer…",#selector(showIPAInstaller(_:)));installer.keyEquivalent="i";installer.keyEquivalentModifierMask=[.command,.shift];deviceMenu.addItem(installer)
         let home=actionItem("Home",#selector(shortcutHome(_:))),lock=actionItem("Lock",#selector(shortcutLock(_:))),rotate=actionItem("Rotate Right",#selector(rotateRight(_:)))
         deviceMenu.addItem(home);deviceMenu.addItem(lock);deviceMenu.addItem(rotate)
         deviceMenu.addItem(.separator())
@@ -395,11 +396,12 @@ private final class MirrorPhoneStage:NSView {
         chip.translatesAutoresizingMaskIntoConstraints=false;chip.addSubview(statusStack)
         NSLayoutConstraint.activate([statusStack.leadingAnchor.constraint(equalTo:chip.leadingAnchor,constant:9),statusStack.trailingAnchor.constraint(equalTo:chip.trailingAnchor,constant:-9),statusStack.centerYAnchor.constraint(equalTo:chip.centerYAnchor),chip.heightAnchor.constraint(equalToConstant:24)])
         chip.setContentHuggingPriority(.defaultHigh,for:.horizontal)
-        NSLayoutConstraint.activate([chip.widthAnchor.constraint(equalToConstant:120)])
+        NSLayoutConstraint.activate([chip.widthAnchor.constraint(equalToConstant:94)])
         let retry=iconButton("Reconnect","arrow.clockwise",#selector(reconnect(_:)),size:28)
-        managerButton=iconButton("Apps & Device (⌘⇧A)","square.grid.2x2",#selector(showDeviceManager(_:)),size:28)
+        managerButton=iconButton("App Manager (⌘⇧A)","square.grid.2x2",#selector(showDeviceManager(_:)),size:28)
         (managerButton as? MirrorToolButton)?.accent=true
         managerButton.contentTintColor = .controlAccentColor
+        ipaButton=iconButton("IPA Installer (⌘⇧I)","shippingbox",#selector(showIPAInstaller(_:)),size:28)
         pinButton=iconButton("Keep window on top","pin",#selector(togglePin(_:)),size:28)
         let update=MirrorToolButton(title:"Update",target:self,action:#selector(checkUpdate(_:)))
         update.accent=true;update.wantsLayer=true;update.isBordered=false;update.contentTintColor = .controlAccentColor
@@ -412,9 +414,9 @@ private final class MirrorPhoneStage:NSView {
         updateButton.imageHugsTitle=true;updateButton.alignment = .center
         updateButton.toolTip="Check GitHub for a new version"
         updateButton.translatesAutoresizingMaskIntoConstraints=false
-        NSLayoutConstraint.activate([updateButton.widthAnchor.constraint(equalToConstant:92),updateButton.heightAnchor.constraint(equalToConstant:26)])
+        NSLayoutConstraint.activate([updateButton.widthAnchor.constraint(equalToConstant:86),updateButton.heightAnchor.constraint(equalToConstant:26)])
         let spacer=NSView();spacer.setContentHuggingPriority(.defaultLow,for:.horizontal)
-        let header=NSStackView(views:[chip,spacer,retry,pinButton,managerButton,updateButton])
+        let header=NSStackView(views:[chip,spacer,retry,pinButton,ipaButton,managerButton,updateButton])
         header.orientation = .horizontal;header.alignment = .centerY;header.spacing=4
         header.translatesAutoresizingMaskIntoConstraints=false
         header.heightAnchor.constraint(equalToConstant:28).isActive=true
@@ -431,7 +433,7 @@ private final class MirrorPhoneStage:NSView {
         controlButtons += [rotateButton,clipboardButton,audio]
         dockButtons=[home,lock,rotateButton,capture,clipboardButton,audio,more]
         let dock=NSStackView(views:[home,lock,dockSeparator(),rotateButton,capture,clipboardButton,dockSeparator(),audio,more])
-        chromeButtons=dockButtons+[retry,pinButton!,managerButton!,updateButton!]
+        chromeButtons=dockButtons+[retry,pinButton!,ipaButton!,managerButton!,updateButton!]
         dock.orientation = .horizontal;dock.alignment = .centerY;dock.spacing=6
         dock.translatesAutoresizingMaskIntoConstraints=false
         let dockPanel=MirrorSurface();dockPanel.radius=11;dockPanel.outlined=false
@@ -568,7 +570,7 @@ private final class MirrorPhoneStage:NSView {
         let shot=actionItem("Capture iPhone Screenshot (⌘⇧S)",#selector(captureScreenshot(_:)));shot.isEnabled=connected && !captureBusy
         let copy=actionItem("Copy Last Screenshot",#selector(copyScreenshot(_:)));copy.isEnabled=lastScreenshot != nil
         let reveal=actionItem("Show Last Screenshot in Finder",#selector(revealScreenshot(_:)));reveal.isEnabled=lastScreenshot != nil
-        var menuItems:[NSMenuItem]=[actionItem("Apps & Device…",#selector(showDeviceManager(_:))),shot,copy,reveal,actionItem("Open Screenshots Folder",#selector(openScreenshots(_:))),.separator()]
+        var menuItems:[NSMenuItem]=[actionItem("IPA Installer…",#selector(showIPAInstaller(_:))),actionItem("App Manager…",#selector(showDeviceManager(_:))),shot,copy,reveal,actionItem("Open Screenshots Folder",#selector(openScreenshots(_:))),.separator()]
         menuItems.append(contentsOf:systemMenuItems());menuItems.append(.separator())
         menuItems.append(contentsOf:items.prefix(4));menuItems.append(.separator());menuItems.append(contentsOf:items.suffix(2))
         menuItems += [.separator(),siriMenuItem(),actionItem("Fit Window to iPhone",#selector(fitWindow(_:))),pin,.separator(),actionItem("Stream Diagnostics…",#selector(showDiagnostics(_:))),actionItem("Open Bridge Log",#selector(showLog(_:)))]
@@ -841,7 +843,14 @@ private final class MirrorPhoneStage:NSView {
         if deviceManager==nil {deviceManager=DeviceManager()}
         deviceManager?.setPerformanceConnection(connected ? api:nil)
         deviceManager?.autoAllowed={[weak self] in guard let self=self else{return false};return self.connected && !self.closing && !self.recording && !self.phone.playingTouches && !self.phone.recordingTouches}
-        deviceManager?.show(in:window)
+        if deviceManager?.show(in:window) != true{setClipStatus("Device operation already running")}
+    }
+    @objc private func showIPAInstaller(_ sender:Any?){
+        guard window.attachedSheet==nil else{return}
+        if deviceManager==nil{deviceManager=DeviceManager()}
+        deviceManager?.setPerformanceConnection(connected ? api:nil)
+        deviceManager?.autoAllowed={[weak self] in guard let self=self else{return false};return self.connected && !self.closing && !self.recording && !self.phone.playingTouches && !self.phone.recordingTouches}
+        if deviceManager?.show(in:window,installer:true) != true{setClipStatus("Device operation already running")}
     }
     private func readSetup()->SetupStatus? {
         guard let url=setupDirectory?.appendingPathComponent("status.json"),
@@ -1049,7 +1058,7 @@ private final class MirrorPhoneStage:NSView {
         }
         updateButton.title=originalUpdateTitle
         test("offline-camera-disabled",!captureButton.isEnabled)
-        test("offline-manager-available",managerButton.isEnabled)
+        test("offline-manager-available",managerButton.isEnabled && ipaButton.isEnabled && managerButton.action != ipaButton.action)
         test("camera-and-rotate-accessible",captureButton.identifier?.rawValue == "capture" && rotateButton.identifier?.rawValue == "rotate")
         let direct=controlButtons.filter{$0.action == #selector(hardware(_:))}.compactMap{$0.identifier?.rawValue}
         let menuHardware=audioMenuItems()+[siriMenuItem()]
@@ -1064,7 +1073,7 @@ private final class MirrorPhoneStage:NSView {
         test("camera-neutral-emphasis",captureButton.primary && !captureButton.accent && captureButton.contentTintColor == .labelColor)
         test("accessible-device-controls",controlButtons.allSatisfy{!($0.toolTip ?? "").isEmpty})
         test("phone-accepts-keyboard",phone.acceptsFirstResponder)
-        test("all-chrome-controls-attached",chromeButtons.count == 14 && chromeButtons.allSatisfy{$0.window === window})
+        test("all-chrome-controls-attached",chromeButtons.count == 15 && chromeButtons.allSatisfy{$0.window === window})
         setStatus("Waiting for USB stream: offline",ready:false)
         test("waiting-state",statusLabel.stringValue == "Waiting for iPhone")
         setStatus("Connected · native HEVC",ready:true);setControls(true)
