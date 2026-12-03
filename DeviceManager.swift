@@ -6,6 +6,7 @@ import AppKit
 private struct ManagerDevice: Decodable {
     let id:String, name:String, model:String, ios:String
     let developerMode:Bool?, battery:Int?, total:Int64?, free:Int64?
+    var charging:Bool?
 }
 // Foundation-only filtering: used by both the native table and portable tests.
 struct ManagerApp: Decodable {
@@ -13,6 +14,7 @@ struct ManagerApp: Decodable {
     var profileExpiry:Double?
     var librarySaved:Bool?
     var renewable:Bool?
+    var iconPNG:String?
     func expiryLabel(now:Date = Date())->String {
         guard let seconds=profileExpiry,seconds.isFinite,abs(seconds)<253402300800 else{return "Unknown"}
         let remaining=seconds-now.timeIntervalSince1970
@@ -294,6 +296,7 @@ private struct ManagerEvent: Decodable {
             cell.addSubview(version);cell.textField=version;return cell
         }
         let icon=symbol("app",NSRect(x:6,y:8,width:23,height:23),size:19)
+        if let encoded=app.iconPNG,let data=Data(base64Encoded:encoded),data.count<=131072,let image=NSImage(data:data){icon.image=image;icon.contentTintColor=nil}
         let name=NSTextField(labelWithString:app.name),bundle=NSTextField(labelWithString:app.bundleID)
         label(name,NSRect(x:38,y:19,width:max(0,width-44),height:17),12,weight:.medium)
         label(bundle,NSRect(x:38,y:3,width:max(0,width-44),height:14),10,secondary:true)
@@ -332,6 +335,7 @@ private struct ManagerEvent: Decodable {
         run("snapshot",arguments:[]){[weak self] ok in
             guard let self=self else{return}
             self.backgroundRefresh=false
+            if !ok {self.invalidateDevice()}
             let values:[(String,String,Double)]=ok ? self.apps.compactMap { app in
                 guard let expiry=app.knownExpiry,let target=self.device else{return nil}
                 return (target.id+":"+app.bundleID,app.name,expiry)
@@ -345,7 +349,7 @@ private struct ManagerEvent: Decodable {
     private func refresh(note:String?=nil){
         guard !busy else{return}
         device=nil;apps=[];clearDeviceMetrics();updateFilteredApps(preserveSelection:false);deviceLabel.stringValue="Checking USB…";detailLabel.stringValue="Unlock and trust if prompted."
-        run("snapshot",arguments:[]){[weak self] ok in
+        run("snapshot",arguments:["--icons"]){[weak self] ok in
             guard let self=self else{return}
             if ok, self.device != nil {self.status.stringValue=note.map{$0+" · \(self.apps.count) user apps"} ?? "\(self.apps.count) user apps"}
             else{self.invalidateDevice();self.deviceLabel.stringValue="No ready USB device";self.detailLabel.stringValue="Connect one trusted iPhone.";self.detailLabel.toolTip="Connect exactly one unlocked, trusted iPhone."}
@@ -563,7 +567,7 @@ private struct ManagerEvent: Decodable {
             guard let target=event.device,let list=event.apps else{return};device=target;apps=list;receivedResult=true
             deviceLabel.stringValue=target.name;deviceLabel.toolTip=target.name
             detailLabel.stringValue="\(target.model) · iOS \(target.ios)";detailLabel.toolTip=detailLabel.stringValue+" · USB"
-            batteryLabel.stringValue=target.battery.map{"\($0)%"} ?? "Unavailable"
+            batteryLabel.stringValue=target.battery.map{"\($0)%"+(target.charging.map{$0 ? " · Charging":" · Not charging"} ?? "")} ?? "Unavailable"
             if let free=target.free,let total=target.total {
                 let freeText=ByteCountFormatter.string(fromByteCount:free,countStyle:.file),totalText=ByteCountFormatter.string(fromByteCount:total,countStyle:.file)
                 storageLabel.stringValue=freeText+" / "+totalText;storageLabel.toolTip="\(freeText) free of \(totalText)"

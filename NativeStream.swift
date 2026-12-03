@@ -49,6 +49,80 @@ struct StreamStats {
 
 // AVFoundation receives original compressed HEVC access units. No WebGL,
 // browser, CPU BGRA framebuffer, or software re-encode is involved.
+// Write the original HEVC access units on a dedicated bounded queue. A
+// discontinuity ends the clip instead of producing an undecodable GOP.
+private final class HEVCRecorder {
+    private let queue=DispatchQueue(label:"mirror.recording",qos:.utility)
+    private let capacity=DispatchSemaphore(value:12)
+    private let url:URL
+    private let completion:(URL?,String)->Void
+    private var writer:AVAssetWriter?, input:AVAssetWriterInput?
+    private var start:TimeInterval?, lastTicks:Int64 = -1
+    private var finished=false, frames=0
+    init(url:URL,completion:@escaping (URL?,String)->Void){self.url=url;self.completion=completion}
+    func offer(_ data:Data,format:CMVideoFormatDescription,key:Bool,rotation:Int,time:TimeInterval)->Bool {
+        guard capacity.wait(timeout:.now()) == .success else{return false}
+        queue.async { [self] in
+            defer {capacity.signal()}
+            guard !finished else{return}
+            do {
+                if writer==nil {
+                    guard key else{return}
+                    let w=try AVAssetWriter(outputURL:url,fileType:.mp4)
+                    writer=w
+                    let i=AVAssetWriterInput(mediaType:.video,outputSettings:nil,sourceFormatHint:format)
+                    i.expectsMediaDataInRealTime=true
+                    i.transform=CGAffineTransform(rotationAngle:CGFloat(rotation)*CGFloat.pi/180)
+                    guard w.canAdd(i) else{throw APIError(message:"This HEVC format cannot be written to MP4")}
+                    w.add(i);input=i
+                    guard w.startWriting() else{throw w.error ?? APIError(message:"Could not start video recording")}
+                    w.startSession(atSourceTime:.zero);start=time
+                }
+                guard let w=writer,let i=input,let start=start,w.status == .writing else{throw APIError(message:"Recording writer stopped")}
+                guard i.isReadyForMoreMediaData else{finishLocked("Recording stopped: disk writer could not keep up");return}
+                let ticks=max(lastTicks+1,Int64(max(0,time-start)*60000))
+                let sample=try Self.sample(data,format:format,key:key,pts:CMTime(value:ticks,timescale:60000))
+                guard i.append(sample) else{throw w.error ?? APIError(message:"Could not append HEVC frame")}
+                frames+=1;lastTicks=ticks
+                if frames>=216000 || time-start>=3600 {finishLocked("Recording reached the one-hour limit")}
+            } catch {finishLocked("Recording stopped: \(error.localizedDescription)")}
+        }
+        return true
+    }
+    func finish(_ reason:String){queue.async {[self] in finishLocked(reason)}}
+    private func finishLocked(_ reason:String){
+        guard !finished else{return};finished=true
+        guard let w=writer,let i=input,frames>0,w.status == .writing else{
+            if let w=writer,w.status == .writing {w.cancelWriting()}
+            if writer != nil {try? FileManager.default.removeItem(at:url)}
+            completion(nil,reason+" · No completed recording");return
+        }
+        i.markAsFinished()
+        w.endSession(atSourceTime:CMTime(value:lastTicks+2000,timescale:60000))
+        w.finishWriting { [self] in
+            if w.status == .completed {completion(url,reason)}
+            else {try? FileManager.default.removeItem(at:url);completion(nil,w.error?.localizedDescription ?? "Recording could not be finalized")}
+        }
+    }
+    private static func sample(_ data:Data,format:CMVideoFormatDescription,key:Bool,pts:CMTime)throws->CMSampleBuffer {
+        guard !data.isEmpty else{throw WireError.malformedConfig}
+        let count=data.count;var block:CMBlockBuffer?
+        var code=CMBlockBufferCreateWithMemoryBlock(allocator:kCFAllocatorDefault,memoryBlock:nil,blockLength:count,blockAllocator:kCFAllocatorDefault,customBlockSource:nil,offsetToData:0,dataLength:count,flags:kCMBlockBufferAssureMemoryNowFlag,blockBufferOut:&block)
+        guard code==0,let block=block else{throw APIError(message:"Recording buffer \(code)")}
+        code=data.withUnsafeBytes {raw in CMBlockBufferReplaceDataBytes(with:raw.baseAddress!,blockBuffer:block,offsetToDestination:0,dataLength:count)}
+        guard code==0 else{throw APIError(message:"Recording copy \(code)")}
+        var timing=CMSampleTimingInfo(duration:.invalid,presentationTimeStamp:pts,decodeTimeStamp:.invalid)
+        var size=count,sample:CMSampleBuffer?
+        code=CMSampleBufferCreateReady(allocator:kCFAllocatorDefault,dataBuffer:block,formatDescription:format,sampleCount:1,sampleTimingEntryCount:1,sampleTimingArray:&timing,sampleSizeEntryCount:1,sampleSizeArray:&size,sampleBufferOut:&sample)
+        guard code==0,let sample=sample else{throw APIError(message:"Recording sample \(code)")}
+        if !key,let array=CMSampleBufferGetSampleAttachmentsArray(sample,createIfNecessary:true),CFArrayGetCount(array)>0 {
+            let dict=unsafeBitCast(CFArrayGetValueAtIndex(array,0),to:CFMutableDictionary.self)
+            CFDictionarySetValue(dict,Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        }
+        return sample
+    }
+}
+
 final class NativeStream: NSObject, URLSessionDataDelegate {
     private let api: NativeAPI
     private let layer: AVSampleBufferDisplayLayer
@@ -68,6 +142,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
     private var lastGeometry:VideoGeometry?
     private var rx=0, sent=0, bytes=0, skipped=0, lastStats=ProcessInfo.processInfo.systemUptime
     private var statsTimer:DispatchSourceTimer?
+    private var recorder:HEVCRecorder?, recordingID:UUID?
     var onGeometry:((VideoGeometry)->Void)?
     var onStatus:((String,Bool)->Void)?
     var onStats:((StreamStats)->Void)?
@@ -91,7 +166,28 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
     func reconnect() { queue.async { [weak self] in
         guard let self=self,self.running else {return};self.attempts=0;self.connect()
     } }
+    func startRecording(url:URL,completion:@escaping (URL?,String)->Void){
+        queue.async { [self] in
+            guard running,hasSample,format != nil,recorder==nil else {
+                DispatchQueue.main.async {completion(nil,"Connect a live iPhone before recording")};return
+            }
+            let id=UUID();recordingID=id
+            recorder=HEVCRecorder(url:url){[weak self] file,message in
+                guard let self=self else{DispatchQueue.main.async{completion(file,message)};return}
+                self.queue.async {
+                    if self.recordingID==id {self.recorder=nil;self.recordingID=nil}
+                    DispatchQueue.main.async {completion(file,message)}
+                }
+            }
+            api.send("/pli",method:"POST",timeout:3){_ in}
+        }
+    }
+    func stopRecording(){queue.async{[weak self] in self?.finishRecording("Recording saved")}}
+    private func finishRecording(_ reason:String){
+        recorder?.finish(reason);recorder=nil
+    }
     func stop() { queue.sync { [self] in
+        finishRecording("USB stream closed")
         running=false;generation+=1;firstDeadline?.cancel();firstDeadline=nil;configTask?.cancel();task?.cancel();task=nil
         statsTimer?.cancel();statsTimer=nil;pending.removeAll();session.invalidateAndCancel();layer.flushAndRemoveImage()
     } }
@@ -113,6 +209,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
     }
     private func connect() {
         guard running else {return}
+        finishRecording("Stream reconnected")
         generation+=1;let g=generation
         firstDeadline?.cancel();configTask?.cancel();task?.cancel();task=nil
         parser.reset();pending.removeAll();format=nil;display=nil;rotation=0;waitingKey=true;hasSample=false;recoverySince=nil;lastGeometry=nil
@@ -133,6 +230,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
     }
     private func retry(_ reason:String) {
         guard running else {return}
+        finishRecording("USB connection interrupted")
         generation+=1;let g=generation;firstDeadline?.cancel();configTask?.cancel();task?.cancel();task=nil
         pending.removeAll();waitingKey=true;hasSample=false;recoverySince=nil
         attempts=min(attempts+1,6);status(reason+" · retrying",false)
@@ -140,6 +238,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
         queue.asyncAfter(deadline:.now()+delay) { [weak self] in guard let self=self,self.running,self.generation==g else{return};self.connect() }
     }
     private func configure(_ data:Data) throws {
+        finishRecording("Video format changed")
         let config=try JSONDecoder().decode(DecoderConfig.self,from:data)
         guard let hvcc=Data(base64Encoded:config.description) else {throw WireError.malformedConfig}
         let sets=try HEVCConfig(hvcc).sets.map{$0 as NSData}
@@ -188,15 +287,20 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
         switch rec.type {
         case 3: try configure(rec.data)
         case 4:
-            if let j=try JSONSerialization.jsonObject(with:rec.data) as? [String:Any],let r=j["rotation"] as? Int {rotation=r;publishGeometry()}
+            if let j=try JSONSerialization.jsonObject(with:rec.data) as? [String:Any],let r=j["rotation"] as? Int {if r != rotation {finishRecording("iPhone rotated")};rotation=r;publishGeometry()}
         case 5:
             if let j=try JSONSerialization.jsonObject(with:rec.data) as? [String:Any] {
                 if j["disconnected"] as? Bool == true {retry("iPhone disconnected")}
-                else if j["online"] as? Bool == false {status("iPhone video paused",false)}
+                else if j["online"] as? Bool == false {finishRecording("iPhone video paused");status("iPhone video paused",false)}
                 else if hasSample {status("Connected · native HEVC",true)}
             }
         case 0,1,2:
             rx+=1;bytes+=rec.data.count
+            if let recorder=recorder,let format=format {
+                if !recorder.offer(rec.data,format:format,key:rec.type != 1,rotation:lastGeometry?.rotation ?? 0,time:ProcessInfo.processInfo.systemUptime) {
+                    finishRecording("Recording stopped: writer backlog")
+                }
+            }
             if rec.type==2 {pending.removeAll();waitingKey=true;layer.flush()}
             if waitingKey && rec.type==1 && pending.isEmpty {skipped+=1;requestKey();return}
             if pending.count>=5 {

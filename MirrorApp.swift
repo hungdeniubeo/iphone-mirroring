@@ -206,6 +206,8 @@ private final class MirrorPhoneStage:NSView {
     private var expiryTimer:Timer?, lastExpiryCheck=0.0
     private var expiryAlerts:Bool {UserDefaults.standard.bool(forKey:"iPhoneMirror.expiryAlerts.v1")}
     private var miniMode=false, showLiveStats=false
+    private var recording=false, recordingStopping=false, pendingRecordingQuit=false
+    private var lastRecording:URL?
     private var chromeViews=[NSView](), normalStageConstraints=[NSLayoutConstraint](), miniStageConstraints=[NSLayoutConstraint]()
     private struct SetupStatus:Decodable {let state:String;let message:String}
     private var setupDirectory:URL?, setupTimer:Timer?, lastSetup:SetupStatus?
@@ -251,6 +253,8 @@ private final class MirrorPhoneStage:NSView {
         viewMenu.addItem(actionItem("Copy Last Screenshot",#selector(copyScreenshot(_:))))
         viewMenu.addItem(actionItem("Show Last Screenshot in Finder",#selector(revealScreenshot(_:))))
         viewMenu.addItem(actionItem("Edit Last Screenshot in Preview",#selector(editScreenshot(_:))))
+        let record=actionItem("Start Screen Recording",#selector(toggleRecording(_:)));record.keyEquivalent="r";record.keyEquivalentModifierMask=[.command,.shift];viewMenu.addItem(record)
+        viewMenu.addItem(actionItem("Show Last Recording in Finder",#selector(revealRecording(_:))))
         viewMenu.addItem(actionItem("Open Screenshots Folder",#selector(openScreenshots(_:))))
         viewMenu.addItem(.separator())
         let diagnostics=NSMenuItem(title:"Stream Diagnostics…",action:#selector(showDiagnostics(_:)),keyEquivalent:"");diagnostics.target=self;viewMenu.addItem(diagnostics)
@@ -327,7 +331,7 @@ private final class MirrorPhoneStage:NSView {
         phoneStage.setLive(ready,title:statusLabel.stringValue,subtitle:hint,detail:text)
     }
     private func setClipStatus(_ text:String) {
-        clipLabel.stringValue=text;clipLabel.toolTip=text
+        clipLabel.stringValue=recording && !text.contains("Recording") && !text.contains("recording") ? "● Recording · "+text:text;clipLabel.toolTip=text
     }
     private func makeWindow(present: Bool = true) {
         // Compact portrait window; preserve the phone's native aspect within it.
@@ -505,6 +509,35 @@ private final class MirrorPhoneStage:NSView {
         if showLiveStats {renderStats()}
         else {setClipStatus(clipboardEnabled ? "Text sync on":"⌘C / ⌘V · Text sync off")}
     }
+    @objc private func toggleRecording(_ sender:Any?) {
+        if recording {
+            guard !recordingStopping else{return};recordingStopping=true;setClipStatus("Finishing recording…");stream?.stopRecording();return
+        }
+        guard connected,window.attachedSheet==nil,let stream=stream else{return}
+        do {
+            let folder=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies/iPhoneMirror",isDirectory:true)
+            try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+            let url=folder.appendingPathComponent("iPhone-\(UUID().uuidString).mp4")
+            recording=true;recordingStopping=false;setClipStatus("● Recording · waiting for video keyframe")
+            stream.startRecording(url:url){[weak self] file,message in
+                guard let self=self else{return}
+                self.recording=false;self.recordingStopping=false
+                if let file=file {self.lastRecording=file;self.setClipStatus("Recording saved · \(file.lastPathComponent)")}
+                else {self.setClipStatus(message)}
+                if self.pendingRecordingQuit {self.pendingRecordingQuit=false;NSApp.reply(toApplicationShouldTerminate:true)}
+                else {
+                    let alert=NSAlert();alert.messageText=file==nil ? "Recording stopped":"Screen recording saved"
+                    alert.informativeText=message+(file.map{"\n"+$0.path} ?? "")
+                    alert.addButton(withTitle:"Done")
+                    if file != nil {alert.addButton(withTitle:"Show in Finder")}
+                    if self.window.attachedSheet==nil {alert.beginSheetModal(for:self.window){ response in if response == .alertSecondButtonReturn{self.revealRecording(nil)}}}
+                }
+            }
+        }catch{setClipStatus("Cannot create recording: \(error.localizedDescription)")}
+    }
+    @objc private func revealRecording(_ sender:Any?) {
+        if let url=lastRecording {NSWorkspace.shared.activateFileViewerSelecting([url])}
+    }
     @objc private func editScreenshot(_ sender:Any?) {
         guard let url=lastScreenshot,FileManager.default.fileExists(atPath:url.path),
               let preview=NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.apple.Preview") else{return}
@@ -551,6 +584,8 @@ private final class MirrorPhoneStage:NSView {
         if menuItem.action == #selector(toggleLiveStats(_:)){menuItem.state=showLiveStats ? .on:.off;return true}
         if menuItem.action == #selector(toggleExpiryAlerts(_:)){menuItem.state=expiryAlerts ? .on:.off;return true}
         if menuItem.action == #selector(editScreenshot(_:)){return lastScreenshot != nil}
+        if menuItem.action == #selector(toggleRecording(_:)){menuItem.title=recording ? (recordingStopping ? "Finishing Recording…":"Stop Screen Recording"):"Start Screen Recording";return !recordingStopping && (recording || (connected && window.attachedSheet==nil))}
+        if menuItem.action == #selector(revealRecording(_:)){return lastRecording != nil}
         if menuItem.action == #selector(toggleWindowResizing(_:)) {
             guard let window=window else{return false}
             menuItem.state=window.styleMask.contains(.resizable) ? .on:.off
@@ -755,7 +790,7 @@ private final class MirrorPhoneStage:NSView {
         guard let s=stats else{return}
         statsLabel.stringValue=String(format:"%d×%d · RX %.0f · %.1f Mb/s",s.width,s.height,s.rx,s.mbps)
         statsLabel.toolTip=String(format:"%d × %d coded pixels\nRX %.0f AU/s · Enqueue %.0f samples/s\nHEVC %.1f Mb/s · Video Q %d · Skipped %d\nHID wait %.0f ms · ACK %.0f ms · Q %d",s.width,s.height,s.rx,s.enqueued,s.mbps,s.wait,s.skipped,hidWait,hidAck,hidQ)
-        if showLiveStats && connected {clipLabel.stringValue=String(format:"RX %.0f · %.1f Mb/s · Q %d · ACK %.0f ms",s.rx,s.mbps,s.wait,hidAck);clipLabel.toolTip=statsLabel.toolTip}
+        if showLiveStats && connected {clipLabel.stringValue=(recording ? "● REC · ":"")+String(format:"RX %.0f · %.1f Mb/s · Q %d · ACK %.0f ms",s.rx,s.mbps,s.wait,hidAck);clipLabel.toolTip=statsLabel.toolTip}
     }
     @objc private func reconnect(_ sender:Any?) {
         phone.stopInputLocally();pump?.reset();clipboard?.setConnected(false);connected=false;setControls(false);setStatus("Reconnecting…")
@@ -945,6 +980,16 @@ private final class MirrorPhoneStage:NSView {
     func windowDidResignKey(_ notification:Notification){phone.cancelInput();(window.contentView as? MirrorWindowFrame)?.refreshFrame()}
     func windowWillClose(_ notification:Notification){NSApp.terminate(nil)}
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool {true}
+    func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
+        guard recording else{return .terminateNow}
+        pendingRecordingQuit=true;recordingStopping=true;stream?.stopRecording()
+        // Do not hold quit indefinitely if the media writer or device fails.
+        DispatchQueue.main.asyncAfter(deadline:.now()+10){[weak self] in
+            guard let self=self,self.pendingRecordingQuit else{return}
+            self.pendingRecordingQuit=false;NSApp.reply(toApplicationShouldTerminate:true)
+        }
+        return .terminateLater
+    }
     func applicationWillTerminate(_ notification:Notification) {
         expiryTimer?.invalidate();expiryTimer=nil
         closing=true;captureEpoch+=1;captureTask?.cancel();restartWork?.cancel();bridgeGeneration+=1;phone.stopInputLocally();clipboard?.setConnected(false);pump?.reset();stream?.stop();api?.stop()

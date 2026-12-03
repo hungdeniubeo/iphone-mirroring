@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import contextlib
 import hashlib
 import importlib.metadata
@@ -777,6 +778,28 @@ def annotate_profile_expiry(rows, raw, profiles):
     return rows
 
 
+async def device_icons(lockdown, rows):
+    # Icons are optional and bounded: unavailable services leave the generic icon.
+    async def read():
+        from pymobiledevice3.services.springboard import SpringBoardServicesService
+        async with SpringBoardServicesService(lockdown) as service:
+            total = 0
+            ordered = sorted(rows, key=lambda r: ('profileExpiry' not in r, r['name'].casefold()))
+            for row in ordered[:32]:
+                try:
+                    data = await asyncio.wait_for(service.get_icon_pngdata(row['bundleID']), 0.8)
+                    if isinstance(data, bytes) and data.startswith(b'\\x89PNG\\r\\n\\x1a\\n') and len(data) <= 131072 and total+len(data) <= 1024**2:
+                        row['iconPNG'] = base64.b64encode(data).decode('ascii')
+                        total += len(data)
+                except Exception:
+                    continue
+    try:
+        await asyncio.wait_for(read(), 8)
+    except Exception:
+        pass
+    return rows
+
+
 async def device_profile_expiry(lockdown, rows, raw):
     if not rows:
         return rows
@@ -806,6 +829,7 @@ async def device_info(lockdown, serial):
     except Exception:
         developer = None
     battery = await optional_value(lockdown, 'com.apple.mobile.battery', 'BatteryCurrentCapacity')
+    charging = await optional_value(lockdown, 'com.apple.mobile.battery', 'BatteryIsCharging')
     total = await optional_value(lockdown, 'com.apple.disk_usage', 'TotalDataCapacity')
     free = await optional_value(lockdown, 'com.apple.disk_usage', 'TotalDataAvailable')
     return dict(id=serial, name=text_value(values.get('DeviceName'), 'iPhone'),
@@ -813,6 +837,7 @@ async def device_info(lockdown, serial):
                 ios=text_value(values.get('ProductVersion'), 'Unknown iOS'),
                 developerMode=developer if type(developer) is bool else None,
                 battery=battery if type(battery) is int and 0 <= battery <= 100 else None,
+                charging=charging if type(charging) is bool else None,
                 total=total if type(total) is int and total >= 0 else None,
                 free=free if type(free) is int and free >= 0 else None)
 
@@ -959,9 +984,18 @@ async def copy_library_source(source, destination):
 
 
 async def install_and_remember(args, serial, list_devices, connect, progress):
-    if not getattr(args, 'remember', False):
-        return await quick_install(args, serial, list_devices, connect, progress)
     target = quick_bundle_id(args.bundle, args.team)
+    if not getattr(args, 'remember', False):
+        signed = await quick_install(args, serial, list_devices, connect, progress)
+        # A successful non-archived replacement must not leave an old record
+        # eligible to reinstall different bytes with the same version.
+        folder = library_folder(serial, target)
+        previous = library_entry(serial, target)
+        if previous:
+            (folder / 'entry.json').unlink()
+            with contextlib.suppress(OSError):
+                previous[1].unlink()
+        return signed
     folder = library_folder(serial, target)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     if folder.is_symlink() or library_root().is_symlink():
@@ -989,6 +1023,8 @@ async def install_and_remember(args, serial, list_devices, connect, progress):
                       name=metadata['name'], allowReduced=bool(args.allow_reduced),
                       installedAt=datetime.now(timezone.utc).isoformat())
         try:
+            if previous:
+                manifest.unlink(missing_ok=True)
             with temp_manifest.open('x', encoding='utf-8') as stream:
                 os.chmod(temp_manifest, 0o600)
                 json.dump(record, stream, ensure_ascii=True)
@@ -1108,6 +1144,8 @@ async def run_action(args):
                 raw = await proxy.get_apps(application_type='User')
                 apps = normalize_apps(raw)
             apps = await device_profile_expiry(lockdown, apps, raw)
+            if getattr(args, 'icons', False):
+                apps = await device_icons(lockdown, apps)
             emit('snapshot', device=info, apps=annotate_library(apps, serial))
             return
         choose_usb(await asyncio.wait_for(list_devices(), 5), serial)
@@ -1218,6 +1256,7 @@ def main(argv=None):
     parser.add_argument('--approve-provisioning', action='store_true')
     parser.add_argument('--allow-reduced', action='store_true')
     parser.add_argument('--remember', action='store_true')
+    parser.add_argument('--icons', action='store_true')
     parser.add_argument('--renew-bundle', action='append', default=[])
     parser.add_argument('--developer', action='store_true')
     parser.add_argument('--streaming', action='store_true')

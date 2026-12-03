@@ -79,6 +79,10 @@ The device panel also reports the product model identifier, iOS version, Develop
 - Filter the installed list by known profile, near-expiration, expired, or saved IPA; choose Expiry order for ascending dates. **Device → IPA Expiry Notifications** requests macOS notification permission and checks the connected iPhone periodically while iPhoneMirror is open. It is not a background service when the app is closed.
 - **View → Mini Mode** hides chrome, **Live Performance Stats** shows measured receive rate, bitrate, queue and HID ACK (not end-to-end latency), and **Edit Last Screenshot in Preview** opens the original captured PNG in macOS Preview for editing. Use the View menu again to exit Mini Mode.
 
+## Screen recording (v1.8.0)
+
+Choose **View → Start Screen Recording** (⌘⇧R). The original compressed HEVC stream is written to a local MP4 under `~/Movies/iPhoneMirror` on a separate bounded writer. The recording begins on a keyframe and ends at a manual stop, stream interruption, format/orientation change, disk backlog or one-hour limit. This is the coded video feed, not a capture of the Mac window; the source may contain padding. Audio and click overlays are not included. Show Last Recording in Finder opens the completed file. App Manager also attempts bounded iOS icon retrieval (up to 32 apps, generic fallback) and shows battery charging state where supported.
+
 ## Updates
 
 Click **Update** to check this repository's latest stable Release. If a newer matching build exists, approve **Download & Install**. The updater checks the release asset's SHA-256 digest, bundle identifier, version, architecture metadata and macOS code signature before replacing the app and relaunching it. The previous bundle and installer log are retained in a hidden `.iPhoneMirror-update-*` folder beside the app for manual rollback. Remove old backups only after verifying the new version. Install the app in a writable location; app translocation or a read-only disk image will prevent self-updates.

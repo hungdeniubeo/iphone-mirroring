@@ -50,6 +50,12 @@ class LibraryTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(before,after);self.assertFalse(before.exists())
         self.assertEqual(len(list(after.parent.glob('*.ipa'))),1)
 
+    async def test_opt_out_replaces_old_library_entry(self):
+        await self.run_install();old=dt.library_entry(SERIAL,TARGET)[1]
+        self.args.remember=False
+        await self.run_install()
+        self.assertIsNone(dt.library_entry(SERIAL,TARGET));self.assertFalse(old.exists())
+
     async def test_opt_out_does_not_save(self):
         self.args.remember=False
         await self.run_install()

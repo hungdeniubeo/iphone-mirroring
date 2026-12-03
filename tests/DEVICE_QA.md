@@ -119,3 +119,7 @@ A release is not considered hardware-validated until these results are recorded.
 
 - Quick Install with Save IPA on/off; verify only successful opted-in installs create a local record, the original is unchanged, and a replacement does not retain extra archives. Try renewing with a missing/modified source, wrong version, different phone, unavailable signing identity and same-expiry profile; no replacement should occur. Test successful renewal with a strictly newer matching profile. Verify batch stops at the first failure and reports completed count; do not assume app data survives.
 - Check filters and expiry ordering; enable notification permission and verify near-expiry notices, deduplication and disconnected behavior. Check Mini Mode, live stats and opening the latest screenshot in Preview. Verify proportional resizing and mirroring remain unchanged.
+
+## v1.8.0 recording and device details
+
+- Record static and moving content, stop, play the MP4 in QuickTime, check timestamps and orientation. Verify a valid file with no macOS chrome or audio, that format/rotation/disconnect ends a clip, and that disk writer failure never stalls mirroring. Quit during a recording and verify the file is finalized where possible. Test unsupported icon and battery services and generic fallbacks.

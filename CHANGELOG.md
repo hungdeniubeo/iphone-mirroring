@@ -1,3 +1,8 @@
+# 1.8.0
+
+- Record the incoming HEVC video to local MP4 using a separate bounded writer. Stop and finalize on a connection/format/orientation change, writer backlog or manual stop. No audio or touch overlay is included yet.
+- Show charging state and optional real app icons from iOS (bounded retrieval, generic fallback). Invalidate an outdated IPA library record after a non-archived replacement; preserve other renewal safety checks.
+
 # 1.7.0
 
 - Add an opt-in local original IPA library, one-click Renew and Renew All for matching Quick Install apps. Recheck device, version, archive digest, signing identity and require a strictly later profile before installing. Stop batches at the first failure, without uninstall or automatic retry.
