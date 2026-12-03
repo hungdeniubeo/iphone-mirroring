@@ -1,7 +1,7 @@
 # 2.1.2
 
 - Recover automatically from HID timeout/backlog and a stalled video transport; wait for a fresh keyframe after device pause and acknowledge release-all before enabling the toolbar. Detect missing complete-record heartbeats, not low FPS. Bound keyframe requests, preserve the recovery budget across short-lived reconnects, and escalate persistent failures to a backed-off bridge restart. Defer bridge restart during device operations and prevent overlapping bridge processes; reduce App Nap while connected without preventing sleep.
-- Fence queued and in-flight input to the exact media session, never replay failed commands, expose recovery diagnostics, and add portable recovery/session-race tests. Keep USB-only scope, existing HEVC quality, UI and IPA operations.
+- Isolate HID requests from the general HTTP pool and keep all user input disabled until the release-all handshake succeeds. Fence queued and in-flight input to the exact media session, never replay failed commands, expose recovery diagnostics, and add portable recovery/session-race tests. Keep USB-only scope, existing HEVC quality, UI and IPA operations.
 
 # 2.1.1
 

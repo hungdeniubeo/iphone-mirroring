@@ -14,6 +14,7 @@ struct APIError: LocalizedError {
 final class NativeAPI {
     let port: Int, token: String
     private let session: URLSession
+    private let inputSession: URLSession
     init(port: Int, token: String) {
         self.port=port; self.token=token
         let config=URLSessionConfiguration.ephemeral
@@ -22,6 +23,9 @@ final class NativeAPI {
         config.connectionProxyDictionary = [:]
         config.timeoutIntervalForRequest=15
         session=URLSession(configuration:config)
+        // Isolate HID ACKs from long-running clipboard/diagnostic requests.
+        config.httpMaximumConnectionsPerHost=2
+        inputSession=URLSession(configuration:config)
     }
     func request(_ path:String, method:String="GET", body:Data?=nil, timeout:TimeInterval=15) -> URLRequest {
         var r=URLRequest(url:URL(string:"http://127.0.0.1:\(port)\(path)")!,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:timeout)
@@ -32,7 +36,8 @@ final class NativeAPI {
     }
     @discardableResult func send(_ path:String, method:String="GET", body:Data?=nil, timeout:TimeInterval=15,
                                  completion:@escaping (Result<Data,Error>)->Void) -> URLSessionDataTask {
-        let task=session.dataTask(with:request(path,method:method,body:body,timeout:timeout)) { data,response,error in
+        let client=path=="/native-input" ? inputSession:session
+        let task=client.dataTask(with:request(path,method:method,body:body,timeout:timeout)) { data,response,error in
             if let error=error { completion(.failure(error)); return }
             guard let r=response as? HTTPURLResponse, (200...299).contains(r.statusCode) else {
                 completion(.failure(APIError(message:"HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)"))); return
@@ -40,7 +45,7 @@ final class NativeAPI {
             completion(.success(data ?? Data()))
         }; task.resume(); return task
     }
-    func stop() { session.invalidateAndCancel() }
+    func stop() { inputSession.invalidateAndCancel();session.invalidateAndCancel() }
 }
 struct VideoGeometry: Equatable {
     let fullW: Double, fullH: Double, contentW: Double, contentH: Double, rotation: Int
@@ -418,6 +423,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
     var onGeometry:((VideoGeometry)->Void)?
     var onStatus:((String,Bool)->Void)?
     var onBridgeRecovery:((String)->Void)?
+    var onRecovery:((String)->Void)?
     var onStats:((StreamStats)->Void)?
     init(api:NativeAPI, layer:AVSampleBufferDisplayLayer) {
         self.api=api;self.layer=layer
@@ -532,6 +538,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
         pending.removeAll();waitingKey=true;hasSample=false;recoverySince=nil;pausedSince=nil;lastRecordAt=nil;keyRequests=0
         let now=ProcessInfo.processInfo.systemUptime
         recovery.failed(at:now)
+        DispatchQueue.main.async{[weak self] in self?.onRecovery?(reason)}
         if recovery.shouldRestartBridge(at:now) {
             escalated=true;status("Reconnecting USB bridge…",false)
             DispatchQueue.main.async{[weak self] in self?.onBridgeRecovery?(reason)}

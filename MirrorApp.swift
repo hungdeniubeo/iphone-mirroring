@@ -221,6 +221,7 @@ private final class MirrorPhoneStage:NSView {
     private var bridgeEmbedded=false
     private var streamRecoveryCount=0,bridgeRestartCount=0,lastRecoveryReason="None"
     private var liveActivity:NSObjectProtocol?
+    private var inputHandshakeTask:URLSessionDataTask?,inputHandshakeEpoch=0
     private var controlButtons=[NSButton]()
     private var chromeButtons=[NSButton]()
     private var dockButtons=[NSButton](),quickButtons=[NSButton]()
@@ -346,7 +347,7 @@ private final class MirrorPhoneStage:NSView {
         else if lower.contains("developer disk image setup failed") || lower.contains("developer disk image setup timed out") {statusLabel.stringValue="Setup required"}
         else if lower.contains("preparing developer services") {statusLabel.stringValue="Preparing iPhone"}
         else if lower.contains("reconnect") || lower.contains("restart") {statusLabel.stringValue="Reconnecting"}
-        else if lower.contains("keyframe") || lower.contains("retrying") {statusLabel.stringValue="Recovering"}
+        else if lower.contains("keyframe") || lower.contains("retrying") || lower.contains("recovering") {statusLabel.stringValue="Recovering"}
         else if lower.contains("waiting") {statusLabel.stringValue="Waiting for iPhone"}
         else if lower.contains("paused") {statusLabel.stringValue="Paused"}
         else if lower.contains("connect") || lower.contains("starting") {statusLabel.stringValue="Connecting"}
@@ -883,6 +884,40 @@ private final class MirrorPhoneStage:NSView {
             ProcessInfo.processInfo.endActivity(activity);liveActivity=nil
         }
     }
+    private func cancelInputHandshake() {
+        inputHandshakeEpoch+=1;inputHandshakeTask?.cancel();inputHandshakeTask=nil
+    }
+    private func recoverInputConnection(_ reason:String) {
+        cancelInputHandshake()
+        setLiveActivity(false);bridgeRecovery.unavailable(at:ProcessInfo.processInfo.systemUptime)
+        pump?.reset();phone.stopInputLocally();clipboard?.setConnected(false);connected=false;setControls(false)
+        lastRecoveryReason=reason;setStatus("Recovering input…")
+        stream?.recoverInput(reason)
+    }
+    private func establishInput(_ text:String,generation:Int) {
+        if connected {setStatus(text,ready:true);return}
+        guard inputHandshakeTask==nil,let api=api else{return}
+        setStatus("Connecting iPhone controls…");setLiveActivity(true)
+        let epoch=inputHandshakeEpoch
+        let body=Data("{\"op\":\"release-all\"}".utf8)
+        // No new clicks, macros, menu shortcuts or keyboard actions are
+        // accepted until the old HID state has been acknowledged as released.
+        inputHandshakeTask=api.send("/native-input",method:"POST",body:body,timeout:14){[weak self] result in
+            DispatchQueue.main.async{
+                guard let self=self,self.bridgeGeneration==generation,self.inputHandshakeEpoch==epoch,!self.restartRequested,!self.closing else{return}
+                self.inputHandshakeTask=nil
+                switch result {
+                case .success:
+                    self.connected=true;self.bridgeRecovery.ready(at:ProcessInfo.processInfo.systemUptime)
+                    self.pump.ready=true;self.setStatus(text,ready:true);self.setControls(true);self.clipboard.setConnected(true)
+                    if self.window.attachedSheet==nil {self.window.makeFirstResponder(self.phone)}
+                    self.pollExpiryAlerts()
+                case .failure(let error):
+                    self.recoverInputConnection("Input handshake failed: "+error.localizedDescription)
+                }
+            }
+        }
+    }
     private func scheduleBridgeRestart() {
         guard !closing else{return}
         restartWork?.cancel()
@@ -926,7 +961,7 @@ private final class MirrorPhoneStage:NSView {
         if manual {bridgeRecovery=USBRecoveryBudget()}
         restartWork?.cancel();restartWork=nil
         bridgeRecovery.unavailable(at:ProcessInfo.processInfo.systemUptime)
-        setLiveActivity(false)
+        cancelInputHandshake();setLiveActivity(false)
         phone.stopInputLocally();pump?.reset();clipboard?.setConnected(false);connected=false;setControls(false);setStatus("Reconnecting…")
         guard let process=bridge else{launchBridge();return}
         restartRequested=true;restartImmediate=manual
@@ -977,7 +1012,7 @@ private final class MirrorPhoneStage:NSView {
             guard let self=self,self.bridgeGeneration==g,!self.closing else{return}
             let setup=self.readSetup() ?? self.lastSetup,requested=self.restartRequested,immediate=self.restartImmediate
             self.restartRequested=false;self.restartImmediate=false;self.restartWork?.cancel();self.restartWork=nil;self.clearSetup();self.bridgeGeneration+=1
-            self.setLiveActivity(false);self.bridgeRecovery.unavailable(at:ProcessInfo.processInfo.systemUptime)
+            self.cancelInputHandshake();self.setLiveActivity(false);self.bridgeRecovery.unavailable(at:ProcessInfo.processInfo.systemUptime)
             self.connected=false;self.pump?.reset();self.phone.stopInputLocally();self.clipboard?.setConnected(false);self.setControls(false);self.stream?.stop();self.api?.stop();self.bridge=nil
             try? self.logHandle?.close();self.logHandle=nil
             if requested && immediate {self.launchBridge()}
@@ -993,38 +1028,29 @@ private final class MirrorPhoneStage:NSView {
         phone.pump=pump;phone.clipboard=clipboard
         pump.onError={[weak self] text in
             guard let self=self,self.bridgeGeneration==g,!self.closing,!self.restartRequested else{return}
-            self.streamRecoveryCount+=1;self.lastRecoveryReason=text
-            self.setLiveActivity(false);self.bridgeRecovery.unavailable(at:ProcessInfo.processInfo.systemUptime)
-            self.phone.stopInputLocally();self.clipboard.setConnected(false);self.connected=false;self.setControls(false);self.setStatus("Recovering input…")
-            self.stream.recoverInput(text)
+            self.recoverInputConnection(text)
         }
         pump.onTiming={[weak self] wait,ack,q in guard let self=self else{return};self.hidWait=wait;self.hidAck=ack;self.hidQ=q}
         clipboard.onStatus={[weak self] text in self?.setClipStatus(text)};clipboard.setEnabled(clipboardEnabled)
         stream=NativeStream(api:api,layer:phone.displayLayer);stream.setLowLatency(lowLatencyMode)
         stream.onGeometry={[weak self] geom in guard let self=self,self.bridgeGeneration==g else{return};self.phoneStage.updateGeometry(geom)}
+        stream.onRecovery={[weak self] reason in
+            guard let self=self,self.bridgeGeneration==g,!self.closing,!self.restartRequested else{return}
+            self.streamRecoveryCount+=1;self.lastRecoveryReason=reason
+        }
         stream.onBridgeRecovery={[weak self] reason in
             guard let self=self,self.bridgeGeneration==g,!self.closing,!self.restartRequested else{return};self.requestBridgeRestart(reason)
         }
         stream.onStatus={[weak self] text,ready in
             guard let self=self,self.bridgeGeneration==g,!self.closing,!self.restartRequested else{return}
-            self.setStatus(text,ready:ready)
-            if self.connected != ready {
-                self.connected=ready
-                if ready {
-                    self.bridgeRecovery.ready(at:ProcessInfo.processInfo.systemUptime);self.setLiveActivity(true)
-                    // The first acknowledged operation releases stale HID state.
-                    // New user input stays disabled until that ACK arrives.
-                    self.pump.ready=true
-                    self.pump.enqueue(["op":"release-all"]){[weak self] ok in
-                        guard let self=self,ok,self.bridgeGeneration==g,self.connected,!self.restartRequested,!self.closing else{return}
-                        self.setControls(true);self.clipboard.setConnected(true)
-                        if self.window.attachedSheet==nil {self.window.makeFirstResponder(self.phone)}
-                        self.pollExpiryAlerts()
-                    }
-                }else{
-                    self.bridgeRecovery.unavailable(at:ProcessInfo.processInfo.systemUptime);self.setLiveActivity(false)
-                    self.pump.reset();self.phone.stopInputLocally();self.clipboard.setConnected(false);self.setControls(false)
-                }
+            if ready {self.establishInput(text,generation:g)}
+            else{
+                let hadInput=self.connected || self.inputHandshakeTask != nil
+                self.cancelInputHandshake()
+                self.bridgeRecovery.unavailable(at:ProcessInfo.processInfo.systemUptime);self.setLiveActivity(false)
+                self.connected=false
+                if hadInput {self.pump.reset();self.phone.stopInputLocally();self.clipboard.setConnected(false);self.setControls(false)}
+                self.setStatus(text,ready:false)
             }
         }
         stream.onStats={[weak self] s in guard let self=self,self.bridgeGeneration==g else{return};self.stats=s;self.renderStats()}
@@ -1249,7 +1275,7 @@ private final class MirrorPhoneStage:NSView {
         return .terminateLater
     }
     func applicationWillTerminate(_ notification:Notification) {
-        expiryTimer?.invalidate();expiryTimer=nil;stopNativeAudio();setLiveActivity(false)
+        expiryTimer?.invalidate();expiryTimer=nil;stopNativeAudio();cancelInputHandshake();setLiveActivity(false)
         closing=true;captureEpoch+=1;captureTask?.cancel();restartWork?.cancel();bridgeGeneration+=1;phone.stopInputLocally();clipboard?.setConnected(false);pump?.reset();stream?.stop();api?.stop()
         if let p=bridge,p.isRunning {p.interrupt()};clearSetup();try? logHandle?.close()
     }
