@@ -788,7 +788,7 @@ async def device_icons(lockdown, rows):
             for row in ordered[:32]:
                 try:
                     data = await asyncio.wait_for(service.get_icon_pngdata(row['bundleID']), 0.8)
-                    if isinstance(data, bytes) and data.startswith(b'\\x89PNG\\r\\n\\x1a\\n') and len(data) <= 131072 and total+len(data) <= 1024**2:
+                    if isinstance(data, bytes) and data.startswith(b'\x89PNG\r\n\x1a\n') and len(data) <= 131072 and total+len(data) <= 1024**2:
                         row['iconPNG'] = base64.b64encode(data).decode('ascii')
                         total += len(data)
                 except Exception:
@@ -1092,6 +1092,181 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
     emit('progress', text=f'Renewed {completed} app(s). Refresh to read the device profiles.')
 
 
+def safe_remote_path(scope, raw):
+    roots = {'photos': '/DCIM', 'documents': '/Documents'}
+    root = roots.get(scope)
+    if not root or not isinstance(raw, str) or len(raw) > 1024 or not raw.startswith('/'):
+        raise DeviceError('Invalid remote file path.')
+    parts = raw[1:].split('/')
+    if any(not p or p in ('.', '..') or '\\' in p or any(ord(c) < 32 for c in p) for p in parts):
+        raise DeviceError('Unsafe remote path.')
+    if raw != root and not raw.startswith(root + '/'):
+        raise DeviceError('Path is outside the permitted user folder.')
+    return raw
+
+
+def remote_child(scope, directory, name):
+    if not isinstance(name, str) or '/' in name:
+        raise DeviceError('Invalid remote filename.')
+    return safe_remote_path(scope, directory + '/' + name)
+
+
+async def remote_stat_tree(afc, scope, path, directory=False):
+    path = safe_remote_path(scope, path)
+    parts = path[1:].split('/')
+    for i in range(1, len(parts)+1):
+        current = '/' + '/'.join(parts[:i])
+        info = await asyncio.wait_for(afc.stat(current), 5)
+        kind = info.get('st_ifmt')
+        if i < len(parts) or directory:
+            if kind != 'S_IFDIR':
+                raise DeviceError('Remote directory is not a regular directory.')
+        elif kind not in ('S_IFREG', 'S_IFDIR'):
+            raise DeviceError('Symbolic links and special files are not supported.')
+    return info
+
+
+async def browse_remote(afc, scope, directory, page):
+    await remote_stat_tree(afc, scope, directory, directory=True)
+    names = await asyncio.wait_for(afc.listdir(directory), 10)
+    names = sorted(set(n for n in names if isinstance(n, str)), key=lambda n: (n.casefold(),n))
+    if page < 0 or page > 10000:
+        raise DeviceError('Invalid file page.')
+    items=[]
+    for name in names[page*100:(page+1)*100]:
+        try:
+            child=remote_child(scope, directory, name)
+            info=await asyncio.wait_for(afc.stat(child), 3)
+            kind=info.get('st_ifmt')
+            if kind in ('S_IFREG','S_IFDIR'):
+                items.append(dict(name=name,directory=kind=='S_IFDIR',size=max(0,int(info.get('st_size',0)))))
+        except Exception:
+            continue
+    emit('files',files=items,more=len(names)>(page+1)*100)
+
+
+async def download_remote(afc, scope, remote, output):
+    info=await remote_stat_tree(afc,scope,remote)
+    size=info.get('st_size')
+    if info.get('st_ifmt')!='S_IFREG' or type(size) is not int or not 0<=size<=MAX_IPA:
+        raise DeviceError('Choose a regular file no larger than 2 GiB.')
+    target=Path(output)
+    if target.exists() or target.is_symlink() or not target.parent.is_dir():
+        raise DeviceError('Choose a new local filename. Existing files are never overwritten.')
+    fd,tmp=tempfile.mkstemp(prefix='.iphonemirror-file-',dir=target.parent)
+    handle=None
+    try:
+        with os.fdopen(fd,'wb') as stream:
+            handle=await afc.fopen(remote,'r')
+            copied=0
+            while copied<size:
+                chunk=await asyncio.wait_for(afc.fread(handle,min(TRANSFER_CHUNK,size-copied)),20)
+                if not chunk or len(chunk)>size-copied:
+                    raise DeviceError('Remote file changed or download was interrupted.')
+                stream.write(chunk);copied+=len(chunk)
+                emit('progress',text='Downloading file…',percent=100*copied/max(1,size))
+            if await afc.fread(handle,1):
+                raise DeviceError('Remote file grew during download.')
+        await afc.fclose(handle);handle=None
+        os.link(tmp,target)
+    finally:
+        if handle is not None:
+            with contextlib.suppress(Exception):
+                await afc.fclose(handle)
+        Path(tmp).unlink(missing_ok=True)
+
+
+async def upload_remote(afc, scope, directory, source):
+    if scope!='documents':
+        raise DeviceError('Camera roll is read-only. Upload only to an app that exposes shared Documents.')
+    await remote_stat_tree(afc,scope,directory,directory=True)
+    path=Path(source)
+    if not path.is_file() or not 0<=path.stat().st_size<=MAX_IPA:
+        raise DeviceError('Choose a regular local file no larger than 2 GiB.')
+    size=path.stat().st_size
+    # Unique destination prevents accidental replacement by another transfer.
+    remote=remote_child(scope,directory,uuid.uuid4().hex[:8]+'-'+path.name)
+    stage=remote_child(scope,directory,'.iphonemirror-'+uuid.uuid4().hex)
+    handle=None
+    try:
+        if await afc.exists(stage) or await afc.exists(remote):
+            raise DeviceError('Destination already exists.')
+        digest=hashlib.sha256();copied=0
+        handle=await afc.fopen(stage,'w')
+        with path.open('rb') as stream:
+            while chunk:=stream.read(TRANSFER_CHUNK):
+                copied+=len(chunk)
+                if copied>size:
+                    raise DeviceError('Local file changed during upload.')
+                digest.update(chunk)
+                await asyncio.wait_for(afc.fwrite(handle,chunk),20)
+                emit('progress',text='Uploading file…',percent=80*copied/max(1,size))
+        await afc.fclose(handle);handle=None
+        if copied!=size or (await afc.stat(stage)).get('st_size')!=size:
+            raise DeviceError('Uploaded file size does not match.')
+        check=hashlib.sha256();read=0
+        handle=await afc.fopen(stage,'r')
+        while read<size:
+            chunk=await asyncio.wait_for(afc.fread(handle,min(TRANSFER_CHUNK,size-read)),20)
+            if not chunk or len(chunk)>size-read:
+                raise DeviceError('Uploaded file readback incomplete.')
+            read+=len(chunk);check.update(chunk)
+        await afc.fclose(handle);handle=None
+        if check.digest()!=digest.digest() or await afc.exists(remote):
+            raise DeviceError('Uploaded file verification failed or destination exists.')
+        await afc.rename(stage,remote)
+        emit('progress',text='Saved as '+remote.rsplit('/',1)[1],percent=100)
+    finally:
+        if handle is not None:
+            with contextlib.suppress(Exception):
+                await afc.fclose(handle)
+        with contextlib.suppress(Exception):
+            if await afc.exists(stage):
+                await afc.rm_single(stage)
+
+
+async def file_operation(lockdown,args):
+    from pymobiledevice3.services.afc import AfcService
+    if args.scope=='documents':
+        from pymobiledevice3.services.house_arrest import HouseArrestService
+        service=await HouseArrestService.create(lockdown,validate_bundle_id(args.bundle),documents_only=True)
+    elif args.scope=='photos':
+        service=AfcService(lockdown)
+    else:
+        raise DeviceError('Choose a supported user folder.')
+    async with service as afc:
+        remote=safe_remote_path(args.scope,args.remote)
+        if args.action=='file-list':
+            await browse_remote(afc,args.scope,remote,args.page)
+        elif args.action=='file-download':
+            if not args.output:raise DeviceError('Choose a local destination.')
+            await download_remote(afc,args.scope,remote,args.output)
+        else:
+            if not args.path:raise DeviceError('Choose a local file.')
+            await upload_remote(afc,args.scope,remote,args.path)
+
+
+async def live_logs(lockdown, query):
+    from pymobiledevice3.services.syslog import SyslogService
+    query=(query or '')[:200].casefold()
+    count=0
+    async with SyslogService(lockdown) as service:
+        try:
+            async with asyncio.timeout(30):
+                async for line in service.watch():
+                    if isinstance(line,bytes):
+                        line=line.decode('utf-8',errors='replace')
+                    if not isinstance(line,str) or query not in line.casefold():
+                        continue
+                    # Log text can contain private data; no file or cloud copy.
+                    line=''.join(c if c=='\t' or ord(c)>=32 else ' ' for c in line)[:2000]
+                    emit('log',text=line);count+=1
+                    if count>=600:break
+        except TimeoutError:
+            pass
+    emit('progress',text=f'Log capture finished · {count} lines')
+
+
 async def run_action(args):
     if args.action == 'inspect':
         emit('ipa', ipa=inspect_ipa(args.path))
@@ -1106,7 +1281,7 @@ async def run_action(args):
     from pymobiledevice3.lockdown import create_using_usbmux
     from pymobiledevice3.services.installation_proxy import InstallationProxyService
     from pymobiledevice3.services.streaming_zip_conduit import StreamingZipConduitService
-    if args.action in ('install', 'uninstall', 'sign', 'quick-install', 'renew', 'renew-all') and not args.device:
+    if args.action in ('install', 'uninstall', 'sign', 'quick-install', 'renew', 'renew-all', 'file-list', 'file-download', 'file-upload', 'logs', 'battery') and not args.device:
         raise DeviceError('Refresh device information before changing installed apps.')
     serial = choose_usb(await asyncio.wait_for(list_devices(), 5), args.device)
     candidate = inspect_ipa(args.path) if args.action in ('install', 'quick-install') else None
@@ -1138,6 +1313,18 @@ async def run_action(args):
         # Check both transport enumeration and the paired endpoint, never a Wi-Fi device.
         if lockdown.udid != serial:
             raise DeviceError('Device identity changed. Refresh App Manager.')
+        if args.action in ('file-list','file-download','file-upload'):
+            await file_operation(lockdown,args)
+            return
+        if args.action=='logs':
+            await live_logs(lockdown,args.query)
+            return
+        if args.action=='battery':
+            battery=await optional_value(lockdown,'com.apple.mobile.battery','BatteryCurrentCapacity')
+            charging=await optional_value(lockdown,'com.apple.mobile.battery','BatteryIsCharging')
+            emit('battery',battery=battery if type(battery) is int and 0<=battery<=100 else None,
+                 charging=charging if type(charging) is bool else None)
+            return
         if args.action == 'snapshot':
             info = await device_info(lockdown, serial)
             async with InstallationProxyService(lockdown=lockdown) as proxy:
@@ -1176,7 +1363,7 @@ async def run_action(args):
 
 async def with_parent(args):
     task = asyncio.create_task(run_action(args))
-    limit = 2400 * min(32, max(1, len(getattr(args, 'renew_bundle', []) or []))) if args.action == 'renew-all' else (2400 if args.action in ('quick-install', 'renew') else (1800 if args.action in ('install', 'sign') else 120))
+    limit = 2400 * min(32, max(1, len(getattr(args, 'renew_bundle', []) or []))) if args.action == 'renew-all' else (2400 if args.action in ('quick-install', 'renew') else (1800 if args.action in ('install', 'sign','file-download','file-upload') else 120))
     deadline = asyncio.get_running_loop().time() + limit
     try:
         while not task.done():
@@ -1244,7 +1431,7 @@ def describe_error(exc, action):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'quick-install', 'authorize-signing', 'renew', 'renew-all'])
+    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'quick-install', 'authorize-signing', 'renew', 'renew-all', 'file-list', 'file-download', 'file-upload', 'logs', 'battery'])
     parser.add_argument('--path')
     parser.add_argument('--device')
     parser.add_argument('--bundle')
@@ -1257,6 +1444,10 @@ def main(argv=None):
     parser.add_argument('--allow-reduced', action='store_true')
     parser.add_argument('--remember', action='store_true')
     parser.add_argument('--icons', action='store_true')
+    parser.add_argument('--scope',choices=['photos','documents'])
+    parser.add_argument('--remote')
+    parser.add_argument('--page',type=int,default=0)
+    parser.add_argument('--query')
     parser.add_argument('--renew-bundle', action='append', default=[])
     parser.add_argument('--developer', action='store_true')
     parser.add_argument('--streaming', action='store_true')

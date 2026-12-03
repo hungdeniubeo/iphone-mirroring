@@ -149,3 +149,24 @@ struct ScreenshotPNG {
         return url
     }
 }
+
+// Audio wire format: BE32 byte length followed by interleaved s16le
+// 48 kHz stereo PCM. Zero-length records are harmless keepalives.
+struct PCMRecordParser {
+    private var buffer=Data()
+    mutating func reset(){buffer.removeAll(keepingCapacity:false)}
+    mutating func append(_ bytes:Data)throws->[Data]{
+        buffer.append(bytes);var consumed=0,output=[Data]()
+        while buffer.count-consumed>=4 {
+            let i=buffer.startIndex+consumed
+            let n=(Int(buffer[i])<<24)|(Int(buffer[i+1])<<16)|(Int(buffer[i+2])<<8)|Int(buffer[i+3])
+            guard n<=65536,n%4==0 else{throw WireError.invalidLength}
+            guard buffer.count-consumed>=4+n else{break}
+            if n>0{output.append(buffer.subdata(in:i+4..<i+4+n))}
+            consumed+=4+n
+        }
+        if consumed>0{buffer.removeFirst(consumed)}
+        guard buffer.count<=65540 else{throw WireError.invalidLength}
+        return output
+    }
+}

@@ -63,9 +63,11 @@ private struct ManagerIPA: Decodable {
 private struct ManagerTeam: Decodable {
     let id:String, name:String, identity:String
 }
+private struct ManagerRemoteFile:Decodable {let name:String,directory:Bool,size:Int64}
 private struct ManagerEvent: Decodable {
     let event:String
     let text:String?, percent:Double?, device:ManagerDevice?, apps:[ManagerApp]?, ipa:ManagerIPA?, teams:[ManagerTeam]?
+    let files:[ManagerRemoteFile]?,more:Bool?,battery:Int?,charging:Bool?
 }
 
 #if !MIRROR_PORTABLE_TESTS
@@ -111,6 +113,8 @@ private struct ManagerEvent: Decodable {
     private let filter=NSPopUpButton(frame:NSRect(x:410,y:422,width:108,height:26),pullsDown:false)
     private var renewButton:NSButton!, renewAllButton:NSButton!, libraryButton:NSButton!
     private var backgroundRefresh=false
+    private var remoteFiles=[ManagerRemoteFile](), remoteMore=false
+    private var logWindow:NSPanel?, logText:NSTextView?, batteryTimer:Timer?
     private let emptyList=NSTextField(labelWithString:"Connect an iPhone to see its apps.")
     private let deviceLabel=NSTextField(labelWithString:"No iPhone connected")
     private let detailLabel=NSTextField(labelWithString:"Connect one trusted iPhone via USB.")
@@ -230,6 +234,9 @@ private struct ManagerEvent: Decodable {
     func show(in window:NSWindow){
         guard (!busy || backgroundRefresh),window.attachedSheet==nil else{return}
         parent=window;window.beginSheet(panel,completionHandler:nil);if !busy {refresh()}
+        batteryTimer?.invalidate()
+        let timer=Timer(timeInterval:60,repeats:true){[weak self] _ in DispatchQueue.main.async{self?.pollBattery()}}
+        batteryTimer=timer;RunLoop.main.add(timer,forMode:.common)
     }
     private func syncControls(){
         refreshButton.isEnabled = !busy;chooseButton.isEnabled = !busy;doneButton.isEnabled = !busy
@@ -344,7 +351,83 @@ private struct ManagerEvent: Decodable {
         }
         return true
     }
-    @objc private func done(_ sender:Any?){guard !busy else{return};parent?.endSheet(panel);panel.orderOut(nil)}
+    private func pollBattery(){
+        guard panel.isVisible,!busy,lastFailure==nil,let target=device else{return}
+        run("battery",arguments:["--device",target.id]){[weak self] ok in
+            if ok{self?.status.stringValue="Battery updated"}else{self?.invalidateDevice()}
+        }
+    }
+    @objc private func cameraFiles(_ sender:Any?){
+        guard let target=device else{return}
+        browseFiles(target:target,scope:"photos",bundle:nil,path:"/DCIM")
+    }
+    @objc private func sharedFiles(_ sender:Any?){
+        guard let target=device,let app=selectedApp else{return}
+        browseFiles(target:target,scope:"documents",bundle:app.bundleID,path:"/Documents")
+    }
+    private func browseFiles(target:ManagerDevice,scope:String,bundle:String?,path:String,page:Int=0){
+        guard !busy,device?.id==target.id else{return}
+        remoteFiles=[];remoteMore=false
+        let args=["--device",target.id,"--scope",scope,"--remote",path]+(bundle.map{["--bundle",$0]} ?? [])
+        run("file-list",arguments:args+["--page",String(page)]){[weak self] ok in
+            guard let self=self,ok,self.device?.id==target.id else{return}
+            self.presentFiles(target:target,scope:scope,bundle:bundle,path:path,page:page,args:args)
+        }
+    }
+    private func presentFiles(target:ManagerDevice,scope:String,bundle:String?,path:String,page:Int,args:[String]){
+        let entries=remoteFiles,more=remoteMore
+        let alert=NSAlert();alert.messageText=scope=="photos" ? "Camera Roll Files":"Shared App Documents"
+        alert.informativeText="\(path) · Page \(page+1)\n"+(scope=="photos" ? "Read-only camera-roll access.":"Only documents that iOS exposes for this app. Uploads use a unique filename; no deletion or overwrite.")
+        let picker=NSPopUpButton(frame:NSRect(x:0,y:0,width:430,height:30),pullsDown:false)
+        picker.addItems(withTitles:entries.map{item in item.directory ? "📁 "+item.name:item.name+" · "+ByteCountFormatter.string(fromByteCount:item.size,countStyle:.file)})
+        let previousIndex=page>0 ? picker.numberOfItems:-1
+        if page>0{picker.addItem(withTitle:"← Previous page")}
+        let nextIndex=more ? picker.numberOfItems:-1
+        if more{picker.addItem(withTitle:"Next page →")}
+        if picker.numberOfItems==0{picker.addItem(withTitle:"No accessible files");picker.isEnabled=false}
+        alert.accessoryView=picker;alert.addButton(withTitle:"Open / Download")
+        if scope=="documents"{alert.addButton(withTitle:"Upload…")}
+        alert.addButton(withTitle:"Up");alert.addButton(withTitle:"Close")
+        let response=alert.runModal(),index=picker.indexOfSelectedItem
+        if response == .alertFirstButtonReturn {
+            if index==previousIndex && previousIndex>=0{browseFiles(target:target,scope:scope,bundle:bundle,path:path,page:page-1);return}
+            if index==nextIndex && nextIndex>=0{browseFiles(target:target,scope:scope,bundle:bundle,path:path,page:page+1);return}
+            guard entries.indices.contains(index) else{return}
+            let item=entries[index],remote=path+"/"+item.name
+            if item.directory{browseFiles(target:target,scope:scope,bundle:bundle,path:remote);return}
+            let save=NSSavePanel();save.nameFieldStringValue=item.name;save.message="Choose a new local filename. Existing files will not be replaced."
+            guard save.runModal() == .OK,let url=save.url else{return}
+            let downloadArgs=["--device",target.id,"--scope",scope,"--remote",remote,"--output",url.path]+(bundle.map{["--bundle",$0]} ?? [])
+            run("file-download",arguments:downloadArgs){[weak self] ok in if ok{self?.status.stringValue="Downloaded · "+url.lastPathComponent;NSWorkspace.shared.activateFileViewerSelecting([url])}}
+        }else if scope=="documents" && response == .alertSecondButtonReturn {
+            let picker=NSOpenPanel();picker.canChooseFiles=true;picker.canChooseDirectories=false;picker.allowsMultipleSelection=false
+            picker.message="Upload one file to this shared Documents folder with a unique name."
+            guard picker.runModal() == .OK,let url=picker.url else{return}
+            run("file-upload",arguments:args+["--path",url.path]){[weak self] ok in if ok{self?.browseFiles(target:target,scope:scope,bundle:bundle,path:path,page:page)}}
+        }else if (scope=="photos" && response == .alertSecondButtonReturn) || (scope=="documents" && response == .alertThirdButtonReturn) {
+            let root=scope=="photos" ? "/DCIM":"/Documents"
+            if path != root,let slash=path.lastIndex(of:"/"){browseFiles(target:target,scope:scope,bundle:bundle,path:String(path[..<slash]))}
+        }
+    }
+    @objc private func openDeviceLogs(_ sender:Any?){
+        guard !busy,let target=device else{return}
+        let alert=NSAlert();alert.messageText="Live Device Logs"
+        alert.informativeText="Capture live iPhone syslog for up to 30 seconds or 600 matching lines. Logs may include private information. They stay in memory; review before sharing."
+        let field=NSTextField(frame:NSRect(x:0,y:0,width:390,height:24));field.placeholderString="Optional text filter (e.g. app or process name)"
+        alert.accessoryView=field;alert.addButton(withTitle:"Start Capture");alert.addButton(withTitle:"Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else{return}
+        logWindow?.close()
+        let window=NSPanel(contentRect:NSRect(x:0,y:0,width:740,height:420),styleMask:[.titled,.closable,.resizable,.utilityWindow],backing:.buffered,defer:false)
+        window.title="iPhone — Live Logs";window.isReleasedWhenClosed=false;window.isFloatingPanel=true;window.hidesOnDeactivate=false
+        let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:740,height:420));scroll.hasVerticalScroller=true;scroll.autoresizingMask=[.width,.height]
+        let text=NSTextView(frame:scroll.bounds);text.isEditable=false;text.isSelectable=true;text.font = .monospacedSystemFont(ofSize:11,weight:.regular);text.autoresizingMask=[.width]
+        scroll.documentView=text;window.contentView=scroll;window.center();window.orderFrontRegardless()
+        logWindow=window;logText=text
+        run("logs",arguments:["--device",target.id,"--query",field.stringValue]){[weak self] ok in
+            self?.logText?.textStorage?.append(NSAttributedString(string:ok ? "\n— Capture finished —":"\n— Capture interrupted —"))
+        }
+    }
+    @objc private func done(_ sender:Any?){guard !busy else{return};batteryTimer?.invalidate();batteryTimer=nil;parent?.endSheet(panel);panel.orderOut(nil)}
     @objc private func refreshAction(_ sender:Any?){refresh()}
     private func refresh(note:String?=nil){
         guard !busy else{return}
@@ -479,6 +562,10 @@ private struct ManagerEvent: Decodable {
         let installItem=NSMenuItem(title:"Install already-signed IPA…",action:#selector(install(_:)),keyEquivalent:"")
         installItem.target=self;installItem.isEnabled=canChangeIPA;menu.addItem(installItem)
         menu.addItem(.separator())
+        for (title,action,enabled) in [("Camera Roll Files…",#selector(cameraFiles(_:)),device != nil),("Shared Documents of Selected App…",#selector(sharedFiles(_:)),device != nil && selectedApp != nil),("Live Device Logs…",#selector(openDeviceLogs(_:)),device != nil)] {
+            let item=NSMenuItem(title:title,action:action,keyEquivalent:"");item.target=self;item.isEnabled=enabled;menu.addItem(item)
+        }
+        menu.addItem(.separator())
         let type=NSMenuItem(title:"Developer package (manual install)",action:#selector(toggleDeveloperPackage(_:)),keyEquivalent:"")
         type.target=self;type.isEnabled=true;type.state=developerPackage ? .on:.off;menu.addItem(type)
         menu.popUp(positioning:nil,at:NSPoint(x:0,y:advancedButton.bounds.height),in:advancedButton)
@@ -574,6 +661,13 @@ private struct ManagerEvent: Decodable {
             }else{storageLabel.stringValue="Unavailable";storageLabel.toolTip=nil}
             modeLabel.stringValue=target.developerMode.map{$0 ? "Enabled":"Disabled"} ?? "Unavailable"
             updateFilteredApps(preserveSelection:false)
+        case "files":
+            guard let files=event.files else{return};remoteFiles=files;remoteMore=event.more==true;receivedResult=true
+        case "log":
+            if let text=event.text {logText?.textStorage?.append(NSAttributedString(string:text+"\n"));if let view=logText{view.scrollRangeToVisible(NSRange(location:view.string.utf16.count,length:0))}}
+        case "battery":
+            receivedResult=true
+            batteryLabel.stringValue=event.battery.map{"\($0)%"+(event.charging.map{$0 ? " · Charging":" · Not charging"} ?? "")} ?? "Unavailable"
         case "teams":
             guard let list=event.teams else{return};teams=list;receivedResult=true
         case "ipa":
@@ -591,6 +685,9 @@ private struct ManagerEvent: Decodable {
         case "quick-install":return "Quick Install failed"
         case "renew","renew-all":return "IPA renewal stopped"
         case "library":return "IPA library unavailable"
+        case "file-list","file-upload","file-download":return "File operation failed"
+        case "logs":return "Device log capture failed"
+        case "battery":return "Battery update unavailable"
         case "teams":return "Signing setup failed"
         case "authorize-signing":return "Signing access test failed"
         case "sign":return "IPA signing failed"
@@ -604,7 +701,7 @@ private struct ManagerEvent: Decodable {
         let detail=message.isEmpty ? "No error details were returned. Refresh before retrying.":message
         lastFailure=(action,detail);status.stringValue=failureTitle(action);status.textColor = .systemRed;status.toolTip=detail
         syncControls()
-        if present,action != "snapshot",panel.isVisible {showError(nil)}
+        if present,action != "snapshot",action != "battery",panel.isVisible {showError(nil)}
     }
     @objc private func showError(_ sender:Any?){
         guard !busy,let failure=lastFailure else{return}
@@ -658,7 +755,7 @@ private struct ManagerEvent: Decodable {
             let exitCode=code,launchError=launchFailure
             DispatchQueue.main.async {[weak self] in
                 guard let self=self else{return}
-                let needsResult=action=="inspect" || action=="snapshot" || action=="sign" || action=="teams"
+                let needsResult=["inspect","snapshot","sign","teams","file-list","battery"].contains(action)
                 let ok=exitCode==0 && self.receivedDone && self.lastError==nil && (!needsResult || self.receivedResult)
                 self.busy=false;self.progress.stopAnimation(nil);self.progress.isHidden=true
                 if ok {

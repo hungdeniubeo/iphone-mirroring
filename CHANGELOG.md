@@ -1,3 +1,8 @@
+# 1.9.0
+
+- Browse read-only camera-roll files and shared Documents for supported apps; download to new local files and upload verified copies with unique filenames. No arbitrary device filesystem access, deletion or overwrite.
+- Capture live iPhone syslog in memory for up to 30 seconds/600 matching lines, update battery while App Manager is visible, and add native opt-in 48 kHz PCM audio playback plus optional low-latency video recovery. Keep default balanced video mode and independent audio/recording queues.
+
 # 1.8.0
 
 - Record the incoming HEVC video to local MP4 using a separate bounded writer. Stop and finalize on a connection/format/orientation change, writer backlog or manual stop. No audio or touch overlay is included yet.

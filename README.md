@@ -38,7 +38,7 @@ The main window has a rounded outer window frame with the native macOS title bar
 | Update | Header button or application menu |
 | Apps & device management | Apps grid button, Device → Apps & Device… (⌘⇧A), or More (···) |
 
-Clipboard sync is opt-in and currently text only. Device-side paste may require confirmation or a focused text field. Video and controls remain local; no cloud relay or VNC server is used. Audio playback on the Mac is not implemented.
+Clipboard sync is opt-in and currently text only. Device-side paste may require confirmation or a focused text field. Video and controls remain local; no cloud relay or VNC server is used. Enable **View → Play iPhone Audio on Mac** for supported devices (v1.9.0). Audio is opt-in, uses a separate authenticated PCM stream, and stops when the connection drops.
 
 ## Quick screenshots
 
@@ -82,6 +82,12 @@ The device panel also reports the product model identifier, iOS version, Develop
 ## Screen recording (v1.8.0)
 
 Choose **View → Start Screen Recording** (⌘⇧R). The original compressed HEVC stream is written to a local MP4 under `~/Movies/iPhoneMirror` on a separate bounded writer. The recording begins on a keyframe and ends at a manual stop, stream interruption, format/orientation change, disk backlog or one-hour limit. This is the coded video feed, not a capture of the Mac window; the source may contain padding. Audio and click overlays are not included. Show Last Recording in Finder opens the completed file. App Manager also attempts bounded iOS icon retrieval (up to 32 apps, generic fallback) and shows battery charging state where supported.
+
+## Device tools (v1.9.0)
+
+- In App Manager, **Advanced… → Camera Roll Files…** browses the exposed DCIM folder read-only. Select an app and choose **Shared Documents of Selected App…** to browse, download or upload files when iOS permits file sharing. Uploads get a unique name and are verified by readback; downloads require a new filename. No deletion, arbitrary sandbox access, overwrite or unsupported file type bypass.
+- **Advanced… → Live Device Logs…** displays up to 30 seconds or 600 matching lines in a local selectable window. Logs are not saved automatically or uploaded. Battery status refreshes each minute while the manager is visible and idle.
+- **View → Low Latency Mode** limits the render queue more aggressively (may skip more frames), with the balanced default unchanged. **Play iPhone Audio on Mac** subscribes to the pinned service's 48 kHz stereo PCM feed. Recording remains video-only.
 
 ## Updates
 

@@ -47,6 +47,65 @@ struct StreamStats {
     let rx: Double, enqueued: Double, mbps: Double, skipped: Int, wait: Int, width: Int, height: Int
 }
 
+// Separate authenticated PCM HTTP reader and native player. Bound queued
+// audio to ~200 ms; drop backlog rather than increasing delay indefinitely.
+final class NativeAudio:NSObject,URLSessionDataDelegate {
+    private let api:NativeAPI,queue=DispatchQueue(label:"mirror.audio",qos:.userInitiated)
+    private let engine=AVAudioEngine(),player=AVAudioPlayerNode()
+    private let format=AVAudioFormat(commonFormat:.pcmFormatFloat32,sampleRate:48000,channels:2,interleaved:false)!
+    private var session:URLSession?,task:URLSessionDataTask?,parser=PCMRecordParser()
+    private var running=false,queued=0,epoch=0
+    private let onStop:(String)->Void
+    init(api:NativeAPI,onStop:@escaping (String)->Void){self.api=api;self.onStop=onStop;super.init()}
+    func start(){queue.async{[self] in
+        guard !running else{return}
+        do {
+            engine.attach(player);engine.connect(player,to:engine.mainMixerNode,format:format);try engine.start();player.play()
+            let config=URLSessionConfiguration.ephemeral;config.connectionProxyDictionary=[:];config.timeoutIntervalForRequest=90;config.timeoutIntervalForResource=7*24*3600
+            let op=OperationQueue();op.maxConcurrentOperationCount=1;op.underlyingQueue=queue
+            let session=URLSession(configuration:config,delegate:self,delegateQueue:op);self.session=session
+            running=true;let t=session.dataTask(with:api.request("/audio.bin",timeout:90));task=t;t.resume()
+        }catch{shutdown("Audio unavailable: "+error.localizedDescription)}
+    }}
+    func stop(){queue.async{[self] in shutdown(nil)}}
+    private func shutdown(_ error:String?){
+        running=false;epoch+=1;queued=0;task?.cancel();task=nil;session?.invalidateAndCancel();session=nil
+        player.stop();engine.stop();parser.reset()
+        if let error=error{DispatchQueue.main.async{[onStop] in onStop(error)}}
+    }
+    func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive response:URLResponse,completionHandler:@escaping(URLSession.ResponseDisposition)->Void){
+        guard running,dataTask===task,let http=response as? HTTPURLResponse,http.statusCode==200 else{completionHandler(.cancel);shutdown("iPhone audio service unavailable");return}
+        completionHandler(.allow)
+    }
+    func urlSession(_ session:URLSession,dataTask:URLSessionDataTask,didReceive data:Data){
+        guard running,dataTask===task else{return}
+        do {for packet in try parser.append(data){play(packet)}}
+        catch{shutdown("Invalid audio data")}
+    }
+    func urlSession(_ session:URLSession,task completed:URLSessionTask,didCompleteWithError error:Error?){
+        guard running,completed===task else{return};shutdown("iPhone audio stream ended")
+    }
+    private func play(_ data:Data){
+        let frames=data.count/4
+        guard frames>0,frames<=4096,let buffer=AVAudioPCMBuffer(pcmFormat:format,frameCapacity:AVAudioFrameCount(frames)),let channels=buffer.floatChannelData else{return}
+        if queued+frames>9600{epoch+=1;queued=0;player.stop();player.play()}
+        buffer.frameLength=AVAudioFrameCount(frames)
+        data.withUnsafeBytes{(raw:UnsafeRawBufferPointer) in
+            for i in 0..<frames {
+                let p=i*4
+                channels[0][i]=Float(Int16(bitPattern:UInt16(raw[p])|UInt16(raw[p+1])<<8))/32768
+                channels[1][i]=Float(Int16(bitPattern:UInt16(raw[p+2])|UInt16(raw[p+3])<<8))/32768
+            }
+        }
+        let generation=epoch;queued+=frames
+        player.scheduleBuffer(buffer,completionCallbackType:.dataPlayedBack){[weak self] _ in
+            guard let self=self else{return};self.queue.async{
+                if self.epoch==generation{self.queued=max(0,self.queued-frames)}
+            }
+        }
+    }
+}
+
 // AVFoundation receives original compressed HEVC access units. No WebGL,
 // browser, CPU BGRA framebuffer, or software re-encode is involved.
 // Write the original HEVC access units on a dedicated bounded queue. A
@@ -143,6 +202,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
     private var rx=0, sent=0, bytes=0, skipped=0, lastStats=ProcessInfo.processInfo.systemUptime
     private var statsTimer:DispatchSourceTimer?
     private var recorder:HEVCRecorder?, recordingID:UUID?
+    private var lowLatency=false
     var onGeometry:((VideoGeometry)->Void)?
     var onStatus:((String,Bool)->Void)?
     var onStats:((StreamStats)->Void)?
@@ -166,6 +226,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
     func reconnect() { queue.async { [weak self] in
         guard let self=self,self.running else {return};self.attempts=0;self.connect()
     } }
+    func setLowLatency(_ enabled:Bool){queue.async{[weak self] in self?.lowLatency=enabled}}
     func startRecording(url:URL,completion:@escaping (URL?,String)->Void){
         queue.async { [self] in
             guard running,hasSample,format != nil,recorder==nil else {
@@ -238,7 +299,6 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
         queue.asyncAfter(deadline:.now()+delay) { [weak self] in guard let self=self,self.running,self.generation==g else{return};self.connect() }
     }
     private func configure(_ data:Data) throws {
-        finishRecording("Video format changed")
         let config=try JSONDecoder().decode(DecoderConfig.self,from:data)
         guard let hvcc=Data(base64Encoded:config.description) else {throw WireError.malformedConfig}
         let sets=try HEVCConfig(hvcc).sets.map{$0 as NSData}
@@ -250,6 +310,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
             } }
         }
         guard code==0,let desc=desc else {throw APIError(message:"HEVC format error \(code)")}
+        if let previous=format,(!CFEqual(previous,desc) || rotation != (config.display?.rotation ?? 0)){finishRecording("Video format changed")}
         format=desc;display=config.display;rotation=config.display?.rotation ?? 0
         pending.removeAll();waitingKey=true;layer.flush();publishGeometry()
     }
@@ -303,7 +364,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
             }
             if rec.type==2 {pending.removeAll();waitingKey=true;layer.flush()}
             if waitingKey && rec.type==1 && pending.isEmpty {skipped+=1;requestKey();return}
-            if pending.count>=5 {
+            if pending.count >= (lowLatency ? 2:5) {
                 skipped+=pending.count;pending.removeAll();waitingKey=true
                 if rec.type==1 {skipped+=1;requestKey();return}
             }
@@ -320,8 +381,9 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
     private func drain() {
         guard running,!pending.isEmpty else{return}
         let now=ProcessInfo.processInfo.systemUptime
-        if now-pending[0].time>0.12 || layer.status == .failed {
-            if let key=pending.lastIndex(where:{$0.record.type != 1}),now-pending[key].time<0.12 {
+        let maximumAge=lowLatency ? 0.05:0.12
+        if now-pending[0].time>maximumAge || layer.status == .failed {
+            if let key=pending.lastIndex(where:{$0.record.type != 1}),now-pending[key].time<maximumAge {
                 skipped+=key;pending.removeFirst(key);waitingKey=true;layer.flush()
             } else {skipped+=pending.count;pending.removeAll();waitingKey=true;requestKey();return}
         }

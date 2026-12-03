@@ -233,6 +233,17 @@ async def media_next(queue, reader, writer):
 
 
 
+async def audio_next(queue, reader, writer):
+    deadline=time.monotonic()+5
+    while not reader.at_eof() and not writer.is_closing():
+        try:
+            return await asyncio.wait_for(queue.get(),1)
+        except TimeoutError:
+            if time.monotonic()>=deadline:
+                return bytes(4)
+    return None
+
+
 # Capture on demand through the same paired RSD session, not the Mac preview.
 # No screenshot pixels are logged, cached in the bridge, or sent off-machine.
 MAX_SCREENSHOT = 32 * 1024 * 1024
@@ -346,7 +357,27 @@ def install_patch(module, token, port, parent=0):
                 break
     except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):'''
     source = replace_once(source, old, new)
+    # Audio is started lazily by the authenticated native subscriber. Bound
+    # drain and check EOF during silent periods so toggling sound cannot leak subscribers.
+    if 'self._audio_subscribers[queue] = None' in source:
+        audio_old = '''            while True:
+                msg = await queue.get()
+                writer.write(f"{len(msg):x}\\r\\n".encode() + msg + b"\\r\\n")
+                await writer.drain()'''
+        audio_new = '''            while True:
+                msg = await _native_audio_next(queue, reader, writer)
+                if msg is None:
+                    break
+                writer.write(f"{len(msg):x}\\r\\n".encode() + msg + b"\\r\\n")
+                try:
+                    await asyncio.wait_for(writer.drain(), timeout=1.5)
+                except asyncio.TimeoutError:
+                    break'''
+        # Dedented upstream body: the audio subscriber's loop is nested one
+        # level more deeply than the media subscriber.
+        source = replace_once(source, audio_old, audio_new)
     namespace = {}
+    module._native_audio_next = audio_next
     module._native_dispatch_job = dispatch_job
     module._native_capture = capture_screenshot
     module._native_media_next = media_next

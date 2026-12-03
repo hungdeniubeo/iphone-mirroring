@@ -208,6 +208,7 @@ private final class MirrorPhoneStage:NSView {
     private var miniMode=false, showLiveStats=false
     private var recording=false, recordingStopping=false, pendingRecordingQuit=false
     private var lastRecording:URL?
+    private var nativeAudio:NativeAudio?, audioEpoch=0,lowLatencyMode=false
     private var chromeViews=[NSView](), normalStageConstraints=[NSLayoutConstraint](), miniStageConstraints=[NSLayoutConstraint]()
     private struct SetupStatus:Decodable {let state:String;let message:String}
     private var setupDirectory:URL?, setupTimer:Timer?, lastSetup:SetupStatus?
@@ -244,6 +245,8 @@ private final class MirrorPhoneStage:NSView {
         viewMenu.addItem(actionItem("Allow Window Resizing",#selector(toggleWindowResizing(_:))))
         viewMenu.addItem(actionItem("Mini Mode",#selector(toggleMiniMode(_:))))
         viewMenu.addItem(actionItem("Live Performance Stats",#selector(toggleLiveStats(_:))))
+        viewMenu.addItem(actionItem("Low Latency Mode",#selector(toggleLowLatency(_:))))
+        viewMenu.addItem(actionItem("Play iPhone Audio on Mac",#selector(toggleNativeAudio(_:))))
         let fit=NSMenuItem(title:"Fit Window to iPhone",action:#selector(fitWindow(_:)),keyEquivalent:"");fit.target=self;viewMenu.addItem(fit)
         viewMenu.addItem(actionItem("Keep Window on Top",#selector(togglePin(_:))))
         viewMenu.addItem(actionItem("Reconnect",#selector(reconnect(_:))))
@@ -440,7 +443,7 @@ private final class MirrorPhoneStage:NSView {
     }
     private func setControls(_ on:Bool) {
         controlButtons.forEach{$0.isEnabled=on}
-        if !on {captureEpoch+=1;captureTask?.cancel();captureTask=nil;captureBusy=false}
+        if !on {captureEpoch+=1;captureTask?.cancel();captureTask=nil;captureBusy=false;stopNativeAudio()}
         refreshCaptureButton(available:on)
     }
     private func refreshCaptureButton(available:Bool) {
@@ -473,7 +476,7 @@ private final class MirrorPhoneStage:NSView {
         hardwareMenuItem("Siri","siri","waveform")
     }
     @objc private func showAudioMenu(_ sender:NSButton) {
-        guard connected else{return};showMenu(audioMenuItems(),from:sender)
+        guard connected else{return};let play=actionItem("Play iPhone Audio on Mac",#selector(toggleNativeAudio(_:)));play.state=nativeAudio != nil ? .on:.off;showMenu([play,.separator()]+audioMenuItems(),from:sender)
     }
     @objc private func hardwareMenu(_ sender:NSMenuItem) {
         guard connected,window.attachedSheet==nil,let id=sender.representedObject as? String,
@@ -503,6 +506,23 @@ private final class MirrorPhoneStage:NSView {
         if miniMode {NSLayoutConstraint.deactivate(normalStageConstraints);NSLayoutConstraint.activate(miniStageConstraints)}
         else {NSLayoutConstraint.deactivate(miniStageConstraints);NSLayoutConstraint.activate(normalStageConstraints)}
         chromeViews.forEach{$0.isHidden=miniMode};window.contentView?.layoutSubtreeIfNeeded();window.makeFirstResponder(phone)
+    }
+    @objc private func toggleLowLatency(_ sender:Any?) {
+        lowLatencyMode.toggle();stream?.setLowLatency(lowLatencyMode)
+        setClipStatus(lowLatencyMode ? "Low latency mode · more aggressive frame recovery":"Balanced video mode")
+    }
+    private func stopNativeAudio(){
+        audioEpoch+=1;nativeAudio?.stop();nativeAudio=nil
+    }
+    @objc private func toggleNativeAudio(_ sender:Any?) {
+        if nativeAudio != nil {stopNativeAudio();setClipStatus("iPhone audio off");return}
+        guard connected,let api=api else{return}
+        audioEpoch+=1;let epoch=audioEpoch
+        let audio=NativeAudio(api:api){[weak self] message in
+            guard let self=self,self.audioEpoch==epoch else{return}
+            self.stopNativeAudio();self.setClipStatus(message)
+        }
+        nativeAudio=audio;audio.start();setClipStatus("iPhone audio on")
     }
     @objc private func toggleLiveStats(_ sender:Any?) {
         showLiveStats.toggle()
@@ -582,6 +602,8 @@ private final class MirrorPhoneStage:NSView {
     func validateMenuItem(_ menuItem:NSMenuItem)->Bool {
         if menuItem.action == #selector(toggleMiniMode(_:)){menuItem.state=miniMode ? .on:.off;return window.attachedSheet==nil}
         if menuItem.action == #selector(toggleLiveStats(_:)){menuItem.state=showLiveStats ? .on:.off;return true}
+        if menuItem.action == #selector(toggleLowLatency(_:)){menuItem.state=lowLatencyMode ? .on:.off;return true}
+        if menuItem.action == #selector(toggleNativeAudio(_:)){menuItem.state=nativeAudio != nil ? .on:.off;return connected || nativeAudio != nil}
         if menuItem.action == #selector(toggleExpiryAlerts(_:)){menuItem.state=expiryAlerts ? .on:.off;return true}
         if menuItem.action == #selector(editScreenshot(_:)){return lastScreenshot != nil}
         if menuItem.action == #selector(toggleRecording(_:)){menuItem.title=recording ? (recordingStopping ? "Finishing Recording…":"Stop Screen Recording"):"Start Screen Recording";return !recordingStopping && (recording || (connected && window.attachedSheet==nil))}
@@ -771,7 +793,7 @@ private final class MirrorPhoneStage:NSView {
         }
         pump.onTiming={[weak self] wait,ack,q in guard let self=self else{return};self.hidWait=wait;self.hidAck=ack;self.hidQ=q}
         clipboard.onStatus={[weak self] text in self?.setClipStatus(text)};clipboard.setEnabled(clipboardEnabled)
-        stream=NativeStream(api:api,layer:phone.displayLayer)
+        stream=NativeStream(api:api,layer:phone.displayLayer);stream.setLowLatency(lowLatencyMode)
         stream.onGeometry={[weak self] geom in guard let self=self,self.bridgeGeneration==g else{return};self.phoneStage.updateGeometry(geom)}
         stream.onStatus={[weak self] text,ready in
             guard let self=self,self.bridgeGeneration==g,!self.closing else{return}
@@ -991,7 +1013,7 @@ private final class MirrorPhoneStage:NSView {
         return .terminateLater
     }
     func applicationWillTerminate(_ notification:Notification) {
-        expiryTimer?.invalidate();expiryTimer=nil
+        expiryTimer?.invalidate();expiryTimer=nil;stopNativeAudio()
         closing=true;captureEpoch+=1;captureTask?.cancel();restartWork?.cancel();bridgeGeneration+=1;phone.stopInputLocally();clipboard?.setConnected(false);pump?.reset();stream?.stop();api?.stop()
         if let p=bridge,p.isRunning {p.interrupt()};clearSetup();try? logHandle?.close()
     }

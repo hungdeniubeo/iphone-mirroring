@@ -123,3 +123,7 @@ A release is not considered hardware-validated until these results are recorded.
 ## v1.8.0 recording and device details
 
 - Record static and moving content, stop, play the MP4 in QuickTime, check timestamps and orientation. Verify a valid file with no macOS chrome or audio, that format/rotation/disconnect ends a clip, and that disk writer failure never stalls mirroring. Quit during a recording and verify the file is finalized where possible. Test unsupported icon and battery services and generic fallbacks.
+
+## v1.9.0 device tools and playback
+
+- Browse DCIM read-only and a file-sharing app's Documents; test inaccessible apps, pagination, Unicode filenames, symlinks, disconnect, 0-byte and large transfers, unique uploads and local no-overwrite. Confirm uploaded hash matches and no changes to other app data. Capture filtered and unfiltered logs; check timeout and privacy. Check battery/charging changes. Toggle audio with music, silence, disconnect and reconnect; test bounded latency, no subscriber accumulation and Mac output device. Compare Balanced and Low Latency on a real device; record skip/queue/ACK values, not assumed speed improvements.

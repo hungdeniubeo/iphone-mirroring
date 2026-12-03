@@ -278,5 +278,20 @@ test("manager-expiry/filters-and-order") {
     try expect(ManagerApp.arranged(apps,query:"",filter:4,sortByExpiry:false,now:now).map(\.bundleID)==["c"],"library filter")
     try expect(ManagerApp.arranged(apps,query:"",filter:0,sortByExpiry:true,now:now).map(\.bundleID)==["d","c","a","b"],"expiry order")
 }
+test("audio-pcm/fragmented-and-keepalive") {
+    let bytes=Data([0,0,0,4,1,2,3,4,0,0,0,0,0,0,0,4,5,6,7,8])
+    for fragment in 1...bytes.count {
+        var parser=PCMRecordParser(),out=[Data]()
+        for index in stride(from:0,to:bytes.count,by:fragment){
+            out += try parser.append(bytes.subdata(in:index..<min(index+fragment,bytes.count)))
+        }
+        try expect(out==[Data([1,2,3,4]),Data([5,6,7,8])],"PCM framing")
+    }
+}
+test("audio-pcm/invalid-length") {
+    var parser=PCMRecordParser()
+    do{_ = try parser.append(Data([0,0,0,3]));throw TestFailure(description:"Accepted non-stereo record")}
+    catch WireError.invalidLength{}
+}
 print("Swift protocol: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }
