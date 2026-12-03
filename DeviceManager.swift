@@ -335,8 +335,8 @@ private struct ManagerEvent: Decodable {
         doneButton=button("Done",NSRect(x:854,y:12,width:86,height:30),#selector(done(_:)))
         for v in [refreshButton!,appInfoCard,countLabel,filter,search,scroll,emptyList,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,status,progress,managerErrorButton!,removeButton!,doneButton!] as [NSView] {root.addSubview(v)}
         appWorkspaceViews += [countLabel,filter,search,scroll,emptyList,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus]
-        table.dataSource=self;table.delegate=self
         makeInstallerPanel()
+        table.dataSource=self;table.delegate=self
         updateFilteredApps(preserveSelection:false)
     }
     private func makeInstallerPanel(){
@@ -1009,7 +1009,7 @@ private struct ManagerEvent: Decodable {
             if reduced {arguments.append("--allow-reduced")}
             if remember {arguments.append("--remember")}
             if newCopy {arguments.append("--new-copy")}
-            if !customName.isEmpty {arguments += ["--display-name",customName]}
+            if !customName.isEmpty {arguments.append("--display-name=\(customName)") }
             let approvedArguments=arguments
             self.authorizeSigning(team){[weak self] in
                 guard let self=self,self.canChangeIPA,self.device?.id==target.id,self.ipaURL==url else{return}
@@ -1021,8 +1021,9 @@ private struct ManagerEvent: Decodable {
                             let key=AutoRenewPolicy.key(device:target.id,bundle:installed)
                             if !allowed.contains(key){allowed.append(key);UserDefaults.standard.set(allowed,forKey:Self.autoKey)}
                         }
+                        let note=auto && self.installedBundle==nil ? "Installed · Auto Renew not enrolled; enable in App Manager":"Quick Install complete"
                         self.copyOption.state = .off;self.autoOption.state = .off
-                        self.refresh(note:"Quick Install complete")
+                        self.refresh(note:note)
                     }else{self.invalidateDevice()}
                 }
             }
@@ -1071,7 +1072,7 @@ private struct ManagerEvent: Decodable {
         let reducedApproved=reduced.state == .on
         if reducedApproved{arguments.append("--allow-reduced")}
         let customName=displayNameField.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
-        if !customName.isEmpty{arguments += ["--display-name",customName]}
+        if !customName.isEmpty{arguments.append("--display-name=\(customName)") }
         run("sign",arguments:arguments){[weak self] ok in
             guard let self=self else{return}
             if ok,let signed=self.ipa,signed.bundleID==identifier {

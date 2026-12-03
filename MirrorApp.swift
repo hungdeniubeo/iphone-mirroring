@@ -208,7 +208,7 @@ private final class MirrorPhoneStage:NSView {
     private var miniMode=false, showLiveStats=false
     private var recording=false, recordingStopping=false, pendingRecordingQuit=false
     private var lastRecording:URL?
-    private let shortcutNames=["Home","Lock","Rotate Right","Screenshot","Screen Recording","Apps & Device"]
+    private let shortcutNames=["Home","Lock","Rotate Right","Screenshot","Screen Recording","App Manager"]
     private var shortcutItems=[NSMenuItem]()
     private let shortcutPreference="iPhoneMirror.shortcuts.v1"
     private var nativeAudio:NativeAudio?, audioEpoch=0,lowLatencyMode=false
@@ -719,7 +719,7 @@ private final class MirrorPhoneStage:NSView {
                 let token="\(id):\(expiry):\(bucket)"
                 guard !seen.contains(token) else{continue}
                 let note=UNMutableNotificationContent()
-                note.title="IPA profile expiry";note.body="\(name): \(bucket). Open Apps & Device to check or renew."
+                note.title="IPA profile expiry";note.body="\(name): \(bucket). Open App Manager to check or renew."
                 note.sound = .default
                 UNUserNotificationCenter.current().add(UNNotificationRequest(identifier:UUID().uuidString,content:note,trigger:nil)){_ in}
                 seen.append(token)
