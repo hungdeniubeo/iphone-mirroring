@@ -16,12 +16,17 @@ The packaged app includes its Python runtime and USB bridge. Mirroring and insta
 
 ## Controls
 
-The main window has a rounded outer window frame with the native macOS title bar and traffic lights. The iPhone preview sits inside a centered, aspect-fit phone stage with a slim rounded exterior bezel and a soft shadow. The live image remains rectangular without added rounded clipping; the same viewport is used for touch mapping. A compact standby screen inside the frame shows connection and recovery guidance, using a portrait aspect before device metadata arrives and retaining the last known aspect during reconnect. The seven-button toolbar groups navigation (Home, Lock), screen tools (Rotate, Screenshot, Clipboard), and Sound / More. The centered camera has neutral emphasis rather than a persistent accent color. Hover and press feedback and short animations respect Reduced Motion. Light/dark appearance, the USB status chip, Update, More (···), the connection screen and the saved window layout remain available. The compact default window is 360 × 640 logical points, with a shorter header, wider dock, and tighter vertical spacing. It adapts to smaller displays within the supported minimum size. Version 1.6.6 introduced a new saved-frame slot so the previous wider layout is not restored after updating. The live phone image is aspect-fit rather than stretched to fill the window. Window resizing is enabled by default on every launch. Drag an edge or corner immediately to scale width and height together while preserving the current window aspect ratio, without holding Shift. The saved frame is retained and full screen is available. To lock the current window size, turn off **View → Allow Window Resizing** after leaving full screen; resizing is enabled again the next time the app launches. **Fit Window to iPhone** remains an intentional programmatic resize. Full-screen mode uses a square outer backing.
+The main window has a rounded outer window frame with the native macOS title bar and traffic lights. The iPhone preview sits inside a centered, aspect-fit phone stage with a slim rounded exterior bezel and a soft shadow. The live image remains rectangular without added rounded clipping; the same viewport is used for touch mapping. A compact standby screen inside the frame shows connection and recovery guidance, using a portrait aspect before device metadata arrives and retaining the last known aspect during reconnect. The original seven-button toolbar groups navigation (Home, Lock), screen tools (Rotate, Screenshot, Clipboard), and Sound / More. A compact second row adds Notifications, Settings and Network without increasing window width. The centered camera has neutral emphasis rather than a persistent accent color. Hover and press feedback and short animations respect Reduced Motion. Light/dark appearance, the USB status chip, Update, More (···), the connection screen and the saved window layout remain available. The compact default window is 360 × 640 logical points, with a shorter header, wider dock, and tighter vertical spacing. It adapts to smaller displays within the supported minimum size. Version 1.6.6 introduced a new saved-frame slot so the previous wider layout is not restored after updating. The live phone image is aspect-fit rather than stretched to fill the window. Window resizing is enabled by default on every launch. Drag an edge or corner immediately to scale width and height together while preserving the current window aspect ratio, without holding Shift. The saved frame is retained and full screen is available. To lock the current window size, turn off **View → Allow Window Resizing** after leaving full screen; resizing is enabled again the next time the app launches. **Fit Window to iPhone** remains an intentional programmatic resize. Full-screen mode uses a square outer backing.
 
 | Action | Input |
 | --- | --- |
 | Tap / drag / scroll | Mouse or trackpad in the phone view |
 | Home, Lock | Bottom control dock |
+| Notification Center | Notifications shortcut |
+| iPhone Settings | Settings shortcut |
+| Wi-Fi / network switching / mobile data | Network shortcut opens Control Center; tap or hold the relevant iOS control |
+| Full Wi-Fi off / LTE or 5G options | Settings, or Device menu → Wi-Fi / Cellular settings |
+| Control Center on Home-button models | Device or More → Control Center — Home-button iPhone |
 | Volume ±, Mute | Sound button or Device menu |
 | Siri | More or Device menu |
 | Rotate right | Rotate button in dock |
@@ -39,6 +44,12 @@ The main window has a rounded outer window frame with the native macOS title bar
 | Apps & device management | Apps grid button, Device → Apps & Device… (⌘⇧A), or More (···) |
 
 Clipboard sync is opt-in and currently text only. Device-side paste may require confirmation or a focused text field. Video and controls remain local; no cloud relay or VNC server is used. Enable **View → Play iPhone Audio on Mac** for supported devices (v1.9.0). Audio is opt-in, uses a separate authenticated PCM stream, and stops when the connection drops.
+
+## Quick system controls (v2.0.3)
+
+The labeled **Notifications**, **Settings** and **Network** shortcuts work on the connected iPhone, not the Mac. Notifications and Network send a bounded, orientation-aware edge swipe over the existing HID connection; Settings requests launch of the fixed system Settings app without terminating it. For Home-button iPhones, use the alternate Control Center gesture in Device or More. Availability depends on iOS, unlock state, system gesture access, and the developer service.
+
+Network opens the actual iPhone Control Center: tap Wi-Fi or Cellular Data, or hold Wi-Fi to choose another network (the connectivity group may need expanding). To switch Wi-Fi fully off rather than temporarily disconnect, open Settings → Wi-Fi. To select LTE/4G versus 5G, use Settings → Cellular → Voice & Data where the carrier exposes it. The Wi-Fi and Cellular menu entries open Settings and show the navigation hint; they do not change network settings automatically. No guessed toggle coordinates, simulated radio state or unsupported private preference writes. USB remains the mirroring transport.
 
 ## Quick screenshots
 

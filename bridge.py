@@ -41,6 +41,33 @@ def encode(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
 
 
+SYSTEM_PANELS = {
+    'notifications': (0.36, 0.0, 0.60),
+    'control-center': (0.94, 0.0, 0.60),
+    'control-center-home-button': (0.50, 1.0, 0.40),
+}
+
+
+def panel_points(name, rotation):
+    """Edge gesture in displayed coordinates, mapped to the native touch surface."""
+    if name not in SYSTEM_PANELS or type(rotation) is not int or rotation not in (0,90,180,270):
+        raise ValueError('invalid system panel or orientation')
+    x, start, end = SYSTEM_PANELS[name]
+    points = []
+    for step in range(13):
+        y = start + (end-start)*step/12
+        a,b = {0:(x,y),90:(y,1-x),180:(1-x,1-y),270:(1-y,x)}[rotation]
+        points.append((round(a*65535),round(b*65535)))
+    return points
+
+
+async def open_settings_app(server):
+    # Fixed system app only, through the same already paired RSD session.
+    from pymobiledevice3.remote.core_device.app_service import AppServiceService
+    async with AppServiceService(server._rsd) as service:
+        await service.launch_application('com.apple.Preferences', kill_existing=False)
+
+
 def parse_job(body):
     if len(body) > 48000:
         raise ValueError('request too large')
@@ -58,6 +85,11 @@ def parse_job(body):
     elif op == 'button':
         if data.get('name') not in BUTTONS or data.get('state','press') not in ('press','down','up'):
             raise ValueError('invalid button')
+    elif op == 'system-panel':
+        panel_points(data.get('name'), data.get('rotation'))
+    elif op == 'open-settings':
+        if set(data) != {'op'}:
+            raise ValueError('invalid Settings request')
     elif op in ('paste','clipboard-set'):
         if not isinstance(data.get('text'), str) or not data['text']:
             raise ValueError('no text')
@@ -139,6 +171,34 @@ async def dispatch_job(server, body):
                 await key(data['usages'])
             elif op == 'button':
                 await checked(server._handle_button, {'name':data['name'],'state':data.get('state','press')})
+            elif op == 'system-panel':
+                rotation=data['rotation']
+                if getattr(server, '_display_rotation', None)!=rotation:
+                    return 422, b'orientation changed'
+                await release_touch()
+                await key([])
+                try:
+                    for x,y in panel_points(data['name'],rotation):
+                        if getattr(server, '_display_rotation', None)!=rotation:
+                            raise RuntimeError('orientation changed')
+                        server._native_touch=(x,y)
+                        await checked(server._handle_touch, {'type':'contact','x':x,'y':y})
+                        await asyncio.sleep(.018)
+                finally:
+                    if alive():
+                        await release_touch()
+            elif op == 'open-settings':
+                await release_touch()
+                await key([])
+                try:
+                    await asyncio.wait_for(open_settings_app(server), timeout=8)
+                except Exception as exc:
+                    LOG.info('Settings launch unavailable (%s)',type(exc).__name__)
+                    if alive():
+                        return 422, b'Settings launch unavailable'
+                    raise
+                if not alive():
+                    raise ConnectionError('session changed')
             elif op == 'release-all':
                 await release_touch()
                 await key([])
@@ -154,12 +214,12 @@ async def dispatch_job(server, body):
                     await chord(25)
                     await asyncio.sleep(.05)
         try:
-            await asyncio.wait_for(run(), timeout=12)
-            return 200, b'ok'
+            result = await asyncio.wait_for(run(), timeout=12)
+            return result if result is not None else (200, b'ok')
         except (Exception, asyncio.CancelledError) as exc:
             # No clipboard/key content in log. Never retry an ambiguous input.
             LOG.warning('Input %s failed (%s)', data['op'], type(exc).__name__)
-            if alive() and data['op'] in ('touch', 'key', 'release-all'):
+            if alive() and data['op'] in ('touch', 'key', 'release-all', 'system-panel', 'open-settings'):
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(release_touch(), timeout=.5)
                 with contextlib.suppress(Exception):
@@ -297,7 +357,7 @@ def install_patch(module, token, port, parent=0):
     insert = '''        if method == "POST" and path == "/native-input":
             body = await self._read_body(reader, headers, limit=65536)
             code, result = await _native_dispatch_job(self, body)
-            status = {200: b"200 OK", 400: b"400 Bad Request", 503: b"503 Device Not Ready"}[code]
+            status = {200: b"200 OK", 400: b"400 Bad Request", 422: b"422 Unprocessable Entity", 503: b"503 Device Not Ready"}[code]
             keep_alive = headers.get("connection", "").lower() != "close"
             conn = b"keep-alive" if keep_alive else b"close"
             writer.write(b"HTTP/1.1 " + status + b"\\r\\nContent-Type: text/plain\\r\\nContent-Length: " + str(len(result)).encode() + b"\\r\\nConnection: " + conn + b"\\r\\n\\r\\n" + result)
@@ -541,7 +601,8 @@ def main():
         from pymobiledevice3.services.mobile_image_mounter import auto_mount
         from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
         from pymobiledevice3.services.dvt.instruments.screenshot import Screenshot
-        if not all(callable(x) for x in (pmd_main, list_devices, auto_mount, DvtProvider, Screenshot.get_screenshot)):
+        from pymobiledevice3.remote.core_device.app_service import AppServiceService
+        if not all(callable(x) for x in (pmd_main, list_devices, auto_mount, DvtProvider, Screenshot.get_screenshot, AppServiceService.launch_application)):
             raise SystemExit('Missing USB/CLI entrypoints')
         print('Native bridge source and CLI compatibility PASS'); return 0
     for k in tuple(os.environ):

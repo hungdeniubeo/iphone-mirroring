@@ -50,7 +50,14 @@ final class InputPump {
                 switch result {
                 case .success: item.completion?(true);self.pump()
                 case .failure(let e):
-                    self.reset();item.completion?(false);self.onError?("Input failed: \(e.localizedDescription). Reconnect to resume.")
+                    // The system action explicitly declined before sending a
+                    // gesture, or Settings launch was rejected. No stale input
+                    // remains; do not disconnect an otherwise healthy stream.
+                    if item.kind=="system",let refusal=e as? APIError,refusal.message=="HTTP 422" {
+                        item.completion?(false);self.pump()
+                    }else{
+                        self.reset();item.completion?(false);self.onError?("Input failed: \(e.localizedDescription). Reconnect to resume.")
+                    }
                 }
             }
         }

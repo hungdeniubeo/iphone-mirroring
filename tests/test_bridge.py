@@ -6,6 +6,7 @@ import pathlib
 import sys
 import types
 import unittest
+from unittest.mock import AsyncMock,patch
 
 path=pathlib.Path(__file__).resolve().parents[1]/'bridge.py'
 spec=importlib.util.spec_from_file_location('bridge',path)
@@ -99,6 +100,59 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     async def test_serialization(self):
         s=FakeServer();await asyncio.gather(bridge.dispatch_job(s,b'{"op":"paste","text":"abc"}'),bridge.dispatch_job(s,b'{"op":"button","name":"home"}'))
         self.assertEqual(s.calls[-1][0],'button');self.assertEqual(s.calls[-2],('key',[]))
+    async def test_system_panel_points(self):
+        for rotation in (0,90,180,270):
+            s=FakeServer();s._display_rotation=rotation
+            with patch.object(bridge.asyncio,'sleep',new=AsyncMock()):
+                code,_=await bridge.dispatch_job(s,bridge.encode({'op':'system-panel','name':'control-center','rotation':rotation}))
+            self.assertEqual(code,200)
+            touches=[v for k,v in s.calls if k=='touch']
+            self.assertEqual(len(touches),14)
+            self.assertTrue(all(v['type']=='contact' for v in touches[:-1]))
+            self.assertEqual(touches[-1],dict(touches[-2],type='release'))
+            self.assertIsNone(s._native_touch)
+            start=bridge.panel_points('control-center',rotation)[0]
+            expected={0:(61603,0),90:(0,3932),180:(3932,65535),270:(65535,61603)}[rotation]
+            self.assertEqual(start,expected)
+
+    async def test_system_panel_legacy_and_notification_edges(self):
+        n=bridge.panel_points('notifications',0)
+        c=bridge.panel_points('control-center',0)
+        old=bridge.panel_points('control-center-home-button',0)
+        self.assertEqual(n[0][1],0);self.assertLess(n[0][0],c[0][0])
+        self.assertEqual(old[0][1],65535);self.assertLess(old[-1][1],old[0][1])
+        self.assertGreater(c[-1][1],c[0][1])
+
+    async def test_system_action_bad_requests_and_stale_orientation(self):
+        s=FakeServer();s._display_rotation=90
+        for data in ({'op':'system-panel','name':'other','rotation':0},
+                     {'op':'system-panel','name':'notifications','rotation':True},
+                     {'op':'open-settings','bundle':'other'}):
+            self.assertEqual((await bridge.dispatch_job(s,bridge.encode(data)))[0],400)
+        self.assertEqual((await bridge.dispatch_job(s,bridge.encode({'op':'system-panel','name':'notifications','rotation':0})))[0],422)
+        self.assertEqual(s.calls,[])
+
+    async def test_settings_launch_refusal_and_success(self):
+        s=FakeServer()
+        with patch.object(bridge,'open_settings_app',new=AsyncMock()) as launch:
+            self.assertEqual((await bridge.dispatch_job(s,b'{"op":"open-settings"}'))[0],200)
+            launch.assert_awaited_once_with(s)
+            launch.side_effect=RuntimeError('unsupported')
+            self.assertEqual((await bridge.dispatch_job(s,b'{"op":"open-settings"}'))[0],422)
+        self.assertEqual((await bridge.dispatch_job(s,b'{"op":"button","name":"home"}'))[0],200)
+
+    async def test_system_panel_rotation_change_releases(self):
+        s=FakeServer();s._display_rotation=0
+        original=s._handle_touch
+        async def changed(body):
+            result=await original(body);s._display_rotation=90;return result
+        s._handle_touch=changed
+        with patch.object(bridge.asyncio,'sleep',new=AsyncMock()):
+            code,_=await bridge.dispatch_job(s,bridge.encode({'op':'system-panel','name':'notifications','rotation':0}))
+        self.assertEqual(code,503)
+        self.assertIsNone(s._native_touch)
+        self.assertEqual([v['type'] for k,v in s.calls if k=='touch'],['contact','release'])
+
     async def test_native_queue_preserves_control_on_overflow(self):
         def msg(kind, data=b"x"):
             return (1+len(data)).to_bytes(4,"big")+bytes([kind])+data

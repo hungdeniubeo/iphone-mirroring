@@ -219,7 +219,8 @@ private final class MirrorPhoneStage:NSView {
     private var restartCount=0, restartWork:DispatchWorkItem?, bridgeStarted=0.0
     private var controlButtons=[NSButton]()
     private var chromeButtons=[NSButton]()
-    private var dockButtons=[NSButton]()
+    private var dockButtons=[NSButton](),quickButtons=[NSButton]()
+    private var systemActionBusy=false,systemActionEpoch=0
     private var api:NativeAPI!, stream:NativeStream!, pump:InputPump!, clipboard:ClipboardSync!
     private var bridge:Process?, bridgeGeneration=0, closing=false, connected=false
     private var logURL:URL?, logHandle:FileHandle?
@@ -274,6 +275,8 @@ private final class MirrorPhoneStage:NSView {
         let home=actionItem("Home",#selector(shortcutHome(_:))),lock=actionItem("Lock",#selector(shortcutLock(_:))),rotate=actionItem("Rotate Right",#selector(rotateRight(_:)))
         deviceMenu.addItem(home);deviceMenu.addItem(lock);deviceMenu.addItem(rotate)
         deviceMenu.addItem(.separator())
+        for item in systemMenuItems(){deviceMenu.addItem(item)}
+        deviceMenu.addItem(.separator())
         deviceMenu.addItem(actionItem("Record Touch Gestures",#selector(toggleTouchRecording(_:))))
         deviceMenu.addItem(actionItem("Play Recorded Touch Gestures…",#selector(playTouchMacro(_:))))
         deviceMenu.addItem(actionItem("Stop Touch Playback",#selector(stopTouchMacro(_:))))
@@ -309,6 +312,18 @@ private final class MirrorPhoneStage:NSView {
         b.contentTintColor = .labelColor
         b.translatesAutoresizingMaskIntoConstraints=false
         NSLayoutConstraint.activate([b.widthAnchor.constraint(equalToConstant:size),b.heightAnchor.constraint(equalToConstant:size)])
+        return b
+    }
+    private func quickButton(_ title:String,_ symbol:String,_ action:Selector,_ id:String,_ tip:String)->NSButton {
+        let b=MirrorToolButton(title:title,target:self,action:action)
+        b.isBordered=false;b.bezelStyle = .regularSquare;b.controlSize = .small;b.wantsLayer=true
+        b.refusesFirstResponder=true;b.setButtonType(.momentaryChange)
+        b.font = .systemFont(ofSize:10,weight:.medium);b.contentTintColor = .labelColor
+        b.image=toolImage(symbol,title,fallback:"gearshape");b.imagePosition = .imageLeading
+        b.imageHugsTitle=true;b.alignment = .center
+        b.identifier=NSUserInterfaceItemIdentifier(id);b.toolTip=tip;b.setAccessibilityLabel(title)
+        b.translatesAutoresizingMaskIntoConstraints=false
+        NSLayoutConstraint.activate([b.widthAnchor.constraint(equalToConstant:92),b.heightAnchor.constraint(equalToConstant:28)])
         return b
     }
     private func control(_ title:String,_ id:String,_ symbol:String)->NSButton {
@@ -422,10 +437,23 @@ private final class MirrorPhoneStage:NSView {
         let dockPanel=MirrorSurface();dockPanel.radius=11;dockPanel.outlined=false
         dockPanel.fill=NSColor.controlBackgroundColor.withAlphaComponent(0.55)
         dockPanel.translatesAutoresizingMaskIntoConstraints=false;dockPanel.addSubview(dock)
-        // Keep all seven 34-point hit targets; distribute them across a wider, shorter dock.
-        // 7*34 + 2*1 + 8*6 + 2*10 = 308 points.
-        NSLayoutConstraint.activate([dockPanel.widthAnchor.constraint(equalToConstant:308),dockPanel.heightAnchor.constraint(equalToConstant:40)])
-        NSLayoutConstraint.activate([dock.leadingAnchor.constraint(equalTo:dockPanel.leadingAnchor,constant:10),dock.trailingAnchor.constraint(equalTo:dockPanel.trailingAnchor,constant:-10),dock.topAnchor.constraint(equalTo:dockPanel.topAnchor,constant:3),dock.bottomAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:-3)])
+        // Keep the original 34-point dock and centered camera. A second,
+        // compact row adds three system shortcuts without widening the window.
+        let notifications=quickButton("Notifications","bell",#selector(openNotifications(_:)),"notifications","Open iPhone Notification Center")
+        let settings=quickButton("Settings","gearshape",#selector(openPhoneSettings(_:)),"settings","Open the iPhone Settings app (not Mac Settings)")
+        let network=quickButton("Network","wifi",#selector(openNetwork(_:)),"network","Open Control Center to switch Wi-Fi networks or cellular data")
+        quickButtons=[notifications,settings,network];controlButtons += quickButtons;chromeButtons += quickButtons
+        let quickRow=NSStackView(views:quickButtons);quickRow.orientation = .horizontal;quickRow.alignment = .centerY;quickRow.spacing=6
+        quickRow.translatesAutoresizingMaskIntoConstraints=false;dockPanel.addSubview(quickRow)
+        let line=NSBox();line.boxType = .separator;line.translatesAutoresizingMaskIntoConstraints=false;dockPanel.addSubview(line)
+        NSLayoutConstraint.activate([
+            dockPanel.widthAnchor.constraint(equalToConstant:308),dockPanel.heightAnchor.constraint(equalToConstant:72),
+            quickRow.centerXAnchor.constraint(equalTo:dockPanel.centerXAnchor),quickRow.topAnchor.constraint(equalTo:dockPanel.topAnchor,constant:2),quickRow.heightAnchor.constraint(equalToConstant:28),
+            line.topAnchor.constraint(equalTo:quickRow.bottomAnchor,constant:1),line.heightAnchor.constraint(equalToConstant:1),
+            line.leadingAnchor.constraint(equalTo:dockPanel.leadingAnchor,constant:10),line.trailingAnchor.constraint(equalTo:dockPanel.trailingAnchor,constant:-10),
+            dock.leadingAnchor.constraint(equalTo:dockPanel.leadingAnchor,constant:10),dock.trailingAnchor.constraint(equalTo:dockPanel.trailingAnchor,constant:-10),
+            dock.topAnchor.constraint(equalTo:line.bottomAnchor,constant:3),dock.bottomAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:-3)
+        ])
         clipLabel=label("⌘C / ⌘V · Text sync off",size:10);clipLabel.alignment = .center
         clipLabel.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
         clipLabel.translatesAutoresizingMaskIntoConstraints=false
@@ -457,7 +485,8 @@ private final class MirrorPhoneStage:NSView {
     }
     private func setControls(_ on:Bool) {
         controlButtons.forEach{$0.isEnabled=on}
-        if !on {captureEpoch+=1;captureTask?.cancel();captureTask=nil;captureBusy=false;stopNativeAudio()}
+        if !on {captureEpoch+=1;captureTask?.cancel();captureTask=nil;captureBusy=false;stopNativeAudio();systemActionEpoch+=1;systemActionBusy=false}
+        quickButtons.forEach{$0.isEnabled=on && !systemActionBusy}
         refreshCaptureButton(available:on)
     }
     private func refreshCaptureButton(available:Bool) {
@@ -497,6 +526,40 @@ private final class MirrorPhoneStage:NSView {
               ["volume-up","volume-down","mute","siri"].contains(id) else{return}
         phone.button(id);window.makeFirstResponder(phone)
     }
+    private func systemMenuItems()->[NSMenuItem] {
+        let notifications=actionItem("Notification Center",#selector(openNotifications(_:)))
+        let settings=actionItem("iPhone Settings",#selector(openPhoneSettings(_:)))
+        let network=actionItem("Control Center — Wi-Fi / Mobile Data",#selector(openNetwork(_:)))
+        let legacy=actionItem("Control Center — Home-button iPhone",#selector(openLegacyNetwork(_:)))
+        let wifi=actionItem("Wi-Fi — full on/off in Settings",#selector(openWiFiSettings(_:)))
+        let cellular=actionItem("Cellular — LTE / 5G in Settings",#selector(openCellularSettings(_:)))
+        let items=[notifications,settings,network,legacy,wifi,cellular]
+        for item in items {item.isEnabled=connected && !systemActionBusy && window?.attachedSheet==nil}
+        return items
+    }
+    private func requestSystemAction(_ name:String,successHint:String) {
+        guard connected,!systemActionBusy,window.attachedSheet==nil,let pump=pump,pump.ready else{return}
+        var payload:[String:Any]=["op":"open-settings"]
+        if name != "settings" {
+            guard let rotation=phone.geometry?.rotation,[0,90,180,270].contains(rotation) else{setClipStatus("Wait for iPhone screen orientation");return}
+            payload=["op":"system-panel","name":name,"rotation":rotation]
+        }
+        window.makeFirstResponder(phone);phone.cancelInput()
+        systemActionBusy=true;systemActionEpoch+=1;let epoch=systemActionEpoch
+        quickButtons.forEach{$0.isEnabled=false}
+        setClipStatus("Sending iPhone shortcut…")
+        pump.enqueue(payload,kind:"system"){[weak self] ok in
+            guard let self=self,self.systemActionEpoch==epoch else{return}
+            self.systemActionBusy=false;self.quickButtons.forEach{$0.isEnabled=self.connected}
+            self.setClipStatus(ok ? successHint:"Shortcut unavailable · check iPhone or use the mirrored screen")
+        }
+    }
+    @objc private func openNotifications(_ sender:Any?){requestSystemAction("notifications",successHint:"Notification gesture sent · check iPhone screen")}
+    @objc private func openPhoneSettings(_ sender:Any?){requestSystemAction("settings",successHint:"Settings launch requested · check iPhone screen")}
+    @objc private func openNetwork(_ sender:Any?){requestSystemAction("control-center",successHint:"Control Center gesture sent · tap Wi-Fi or Cellular Data; hold Wi-Fi to choose a network")}
+    @objc private func openLegacyNetwork(_ sender:Any?){requestSystemAction("control-center-home-button",successHint:"Control Center gesture sent · tap Wi-Fi or Cellular Data")}
+    @objc private func openWiFiSettings(_ sender:Any?){requestSystemAction("settings",successHint:"Settings → Wi-Fi → switch off/on or choose a network")}
+    @objc private func openCellularSettings(_ sender:Any?){requestSystemAction("settings",successHint:"Settings → Cellular → Cellular Data / Voice & Data (LTE or 5G)")}
     @objc private func showMoreMenu(_ sender:NSButton) {
         let items=[actionItem("Swipe up",#selector(swipeMenu(_:)),tag:"up"),actionItem("Swipe down",#selector(swipeMenu(_:)),tag:"down"),actionItem("Swipe left",#selector(swipeMenu(_:)),tag:"left"),actionItem("Swipe right",#selector(swipeMenu(_:)),tag:"right"),actionItem("Rotate left",#selector(rotateMenu(_:)),tag:"left"),actionItem("Rotate right",#selector(rotateMenu(_:)),tag:"right")]
         items.forEach{$0.isEnabled=connected}
@@ -505,6 +568,7 @@ private final class MirrorPhoneStage:NSView {
         let copy=actionItem("Copy Last Screenshot",#selector(copyScreenshot(_:)));copy.isEnabled=lastScreenshot != nil
         let reveal=actionItem("Show Last Screenshot in Finder",#selector(revealScreenshot(_:)));reveal.isEnabled=lastScreenshot != nil
         var menuItems:[NSMenuItem]=[actionItem("Apps & Device…",#selector(showDeviceManager(_:))),shot,copy,reveal,actionItem("Open Screenshots Folder",#selector(openScreenshots(_:))),.separator()]
+        menuItems.append(contentsOf:systemMenuItems());menuItems.append(.separator())
         menuItems.append(contentsOf:items.prefix(4));menuItems.append(.separator());menuItems.append(contentsOf:items.suffix(2))
         menuItems += [.separator(),siriMenuItem(),actionItem("Fit Window to iPhone",#selector(fitWindow(_:))),pin,.separator(),actionItem("Stream Diagnostics…",#selector(showDiagnostics(_:))),actionItem("Open Bridge Log",#selector(showLog(_:)))]
         showMenu(menuItems,from:sender)
@@ -660,6 +724,7 @@ private final class MirrorPhoneStage:NSView {
         })==true {lastExpiryCheck=uptime}
     }
     func validateMenuItem(_ menuItem:NSMenuItem)->Bool {
+        if let action=menuItem.action,[#selector(openNotifications(_:)),#selector(openPhoneSettings(_:)),#selector(openNetwork(_:)),#selector(openLegacyNetwork(_:)),#selector(openWiFiSettings(_:)),#selector(openCellularSettings(_:))].contains(action){return connected && !systemActionBusy && window?.attachedSheet==nil}
         if menuItem.action == #selector(toggleTouchRecording(_:)){menuItem.title=phone.recordingTouches ? "Stop Touch Recording":"Record Touch Gestures";return connected && window.attachedSheet==nil && !phone.playingTouches}
         if menuItem.action == #selector(playTouchMacro(_:)){return connected && window.attachedSheet==nil && phone.hasTouchMacro && !phone.playingTouches && !phone.recordingTouches}
         if menuItem.action == #selector(stopTouchMacro(_:)){return phone.playingTouches}
@@ -989,10 +1054,13 @@ private final class MirrorPhoneStage:NSView {
         test("offline-hardware-menu-disabled",menuHardware.allSatisfy{!$0.isEnabled && !validateMenuItem($0)})
         test("dock-order",dockButtons.compactMap{$0.identifier?.rawValue} == ["home","lock","rotate","capture","clipboard","audio","more"])
         test("dock-all-icons",dockButtons.allSatisfy{$0.image != nil && !($0.toolTip ?? "").isEmpty})
+        test("system-shortcut-order",quickButtons.compactMap{$0.identifier?.rawValue}==["notifications","settings","network"])
+        test("system-shortcut-icons",quickButtons.allSatisfy{$0.image != nil && !($0.toolTip ?? "").isEmpty && !$0.isEnabled})
+        test("offline-system-menu-disabled",systemMenuItems().allSatisfy{!$0.isEnabled && !validateMenuItem($0)})
         test("camera-neutral-emphasis",captureButton.primary && !captureButton.accent && captureButton.contentTintColor == .labelColor)
         test("accessible-device-controls",controlButtons.allSatisfy{!($0.toolTip ?? "").isEmpty})
         test("phone-accepts-keyboard",phone.acceptsFirstResponder)
-        test("all-chrome-controls-attached",chromeButtons.count == 11 && chromeButtons.allSatisfy{$0.window === window})
+        test("all-chrome-controls-attached",chromeButtons.count == 14 && chromeButtons.allSatisfy{$0.window === window})
         setStatus("Waiting for USB stream: offline",ready:false)
         test("waiting-state",statusLabel.stringValue == "Waiting for iPhone")
         setStatus("Connected · native HEVC",ready:true);setControls(true)
@@ -1002,6 +1070,10 @@ private final class MirrorPhoneStage:NSView {
         test("connected-camera-enabled",captureButton.isEnabled)
         connected=true
         test("connected-hardware-menu-enabled",(audioMenuItems()+[siriMenuItem()]).allSatisfy{$0.isEnabled && validateMenuItem($0)})
+        test("connected-system-menu-enabled",systemMenuItems().allSatisfy{$0.isEnabled && validateMenuItem($0)})
+        systemActionBusy=true;setControls(true)
+        test("busy-system-shortcuts-disabled",quickButtons.allSatisfy{!$0.isEnabled} && systemMenuItems().allSatisfy{!$0.isEnabled})
+        systemActionBusy=false;setControls(true)
         connected=false
         captureBusy=true;setControls(true);test("busy-camera-disabled",!captureButton.isEnabled)
         captureBusy=false;setControls(true)
@@ -1036,6 +1108,11 @@ private final class MirrorPhoneStage:NSView {
                 test("\(label)-dock-spacing",ordered && dockRects.allSatisfy{abs($0.width-34)<0.5 && abs($0.height-34)<0.5})
                 test("\(label)-camera-centered",abs(captureButton.convert(captureButton.bounds,to:root).midX-root.bounds.midX)<1)
                 test("\(label)-wider-dock",abs(dockRects.last!.maxX-dockRects.first!.minX-288)<0.5)
+                let quickRects=quickButtons.map{$0.convert($0.bounds,to:root)}
+                let quickOrdered=zip(quickRects,quickRects.dropFirst()).allSatisfy{$0.0.maxX<=$0.1.minX+0.5}
+                test("\(label)-quick-row-fit",quickOrdered && quickRects.allSatisfy{abs($0.width-92)<0.5 && abs($0.height-28)<0.5 && allowed.contains($0)})
+                test("\(label)-quick-row-separated",quickRects.allSatisfy{q in dockRects.allSatisfy{!q.intersects($0)}})
+                test("\(label)-quick-row-centered",abs(quickRects[1].midX-root.bounds.midX)<1)
             }
         }
         for r in [0,90,180,270] {

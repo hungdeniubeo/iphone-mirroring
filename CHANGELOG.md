@@ -1,3 +1,8 @@
+# 2.0.3
+
+- Add compact labeled Notifications, Settings and Network shortcuts above the existing dock, preserving window width and all original controls. Add Device/More shortcuts for Control Center (including Home-button models), full Wi-Fi settings and LTE/5G settings guidance.
+- Send orientation-aware, acknowledged system gestures and request Settings through the existing trusted device session. Open native iOS network controls rather than guessing their customized positions or claiming to toggle radios. Keep the USB transport and add regression/layout checks.
+
 # 2.0.2
 
 - Add a compact green Renew button beside each eligible installed app's profile expiry, aligned in the same row. One click starts the existing guarded signing/install operation directly; refresh expiry after success. Bind the action to the exact device, bundle and version, disable concurrent actions, and explain missing originals/unknown expiry. Keep batch confirmation and all existing signing protections.
