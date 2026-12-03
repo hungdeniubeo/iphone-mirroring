@@ -1,3 +1,8 @@
+# 1.6.9
+
+- Enable proportional window resizing by default on every launch. Drag edges or corners immediately, without toggling a menu or holding Shift. Preserve the existing saved frame and capture its actual aspect ratio on launch.
+- Keep the optional size lock, native full-screen mode and Fit Window behavior. Update AppKit smoke tests for the default-on menu, aspect ratio and manual lock/unlock. No changes to mirroring or IPA management.
+
 # 1.6.8
 
 - Add a Profile expiry column in App Manager with remaining full days, expiration date, status colors and an exact date/time tooltip. Read installed provisioning profiles over the trusted USB session; show Unknown rather than guess when metadata is missing, ambiguous or inaccessible.

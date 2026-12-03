@@ -43,9 +43,9 @@ Automated regression tests exercise application logic, mocked device I/O, and (o
 | UI | Light/dark mode and minimum window size | Centered exterior phone bezel and window contour are rounded; live video remains rectangular and all controls stay below the title bar and outside the phone stage |
 | UI | Startup, disconnect, reconnect and rotate while resizing | Standby text remains inside the phone frame without a black layer covering it; the frame follows known device aspect and the live image returns without cropping |
 | UI | Update from v1.6.5 with its wider saved frame; reopen on a display with adequate visible space | First launch uses the 360 × 640 point compact default; title bar, dock, footer and complete aspect-fit image are visible; subsequent deliberate resizing can be saved under the new frame key |
-| UI | Start with window size locked; drag every edge and corner | Window size is unchanged; title-bar dragging, minimization and device input work |
-| UI | Enable Allow Window Resizing, resize, then disable it | Window can resize only while enabled; relocking keeps its current size; reopening starts locked |
-| UI | Enable Allow Window Resizing, enter and exit full screen | Square full-screen backing; rounded outer contour restored on exit; no change to video geometry |
+| UI | Launch app and drag every edge and corner without changing settings | Resizing is enabled and the checked menu reflects that; width and height scale together with the launch frame ratio |
+| UI | Disable Allow Window Resizing, drag, then re-enable; quit with resizing disabled and reopen | Manual lock prevents resize; re-enabling preserves current proportions; reopening always enables resizing and retains the saved frame |
+| UI | Enter and exit full screen with default resizing enabled | Square full-screen backing; rounded outer contour restored on exit; no change to video geometry |
 | UI | Apps & Device in light/dark mode | Two-column overview, IPA area and taller searchable list fit; drag/drop, version labels and selection remain usable |
 
 A release is not considered hardware-validated until these results are recorded. No fixed FPS, latency or source resolution is guaranteed.

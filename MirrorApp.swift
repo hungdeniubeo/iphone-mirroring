@@ -323,10 +323,10 @@ private final class MirrorPhoneStage:NSView {
         let visible=NSScreen.main?.visibleFrame.size ?? NSSize(width:900,height:900)
         let size=MirrorWindowLayout.preferredSize(visible:visible)
         let w=size.width,h=size.height
-        window=NSWindow(contentRect:NSRect(x:0,y:0,width:w,height:h),styleMask:[.titled,.closable,.miniaturizable,.fullSizeContentView],backing:.buffered,defer:false)
+        window=NSWindow(contentRect:NSRect(x:0,y:0,width:w,height:h),styleMask:[.titled,.closable,.miniaturizable,.resizable,.fullSizeContentView],backing:.buffered,defer:false)
         window.title="iPhoneMirror";window.contentMinSize=MirrorWindowLayout.minimumSize
-        // Lock the window size at launch. Deliberate opt-in restores native resizing.
-        window.collectionBehavior=[.fullScreenNone];window.isReleasedWhenClosed=false;window.delegate=self
+        // Enable proportional resizing at every launch; the menu can still lock the current size.
+        window.collectionBehavior=[.fullScreenPrimary];window.isReleasedWhenClosed=false;window.delegate=self
         // The frame backing extends behind the native title bar; only the
         // outside corners are transparent. Keep all content below the title bar.
         window.isOpaque=false;window.backgroundColor = .clear;window.hasShadow=true
@@ -409,8 +409,11 @@ private final class MirrorPhoneStage:NSView {
         ])
         setControls(false);setStatus("Starting USB bridge…");window.center()
         if present {
-            // Use a fresh frame key once so the previous wide saved frame does not defeat the new default.
+            // Restore the saved frame before capturing the actual window proportions.
             window.setFrameAutosaveName("iPhoneMirrorUnified.main.v4")
+        }
+        lockResizeAspectRatio()
+        if present {
             window.makeKeyAndOrderFront(nil);window.makeFirstResponder(phone)
         }
     }
@@ -745,15 +748,19 @@ private final class MirrorPhoneStage:NSView {
         test("outer-frame-only",(root as? MirrorWindowFrame) != nil && root.layer?.cornerRadius == MirrorWindowFrame.radius && root.layer?.masksToBounds == false && root.layer?.borderWidth == 1)
         test("transparent-window-edge",!window.isOpaque && window.backgroundColor == .clear && window.hasShadow)
         test("native-window-controls",window.styleMask.contains(.titled) && window.styleMask.contains(.closable) && window.styleMask.contains(.miniaturizable) && window.standardWindowButton(.closeButton) != nil && window.standardWindowButton(.miniaturizeButton) != nil)
-        test("window-size-locked-by-default",!window.styleMask.contains(.resizable) && window.collectionBehavior.contains(.fullScreenNone))
+        test("window-resizable-by-default",window.styleMask.contains(.resizable) && window.collectionBehavior.contains(.fullScreenPrimary) && window.standardWindowButton(.zoomButton) != nil)
         let resizeItem=actionItem("Allow Window Resizing",#selector(toggleWindowResizing(_:)))
-        test("window-resize-menu-off",validateMenuItem(resizeItem) && resizeItem.state == .off)
-        toggleWindowResizing(resizeItem);root.layoutSubtreeIfNeeded()
-        test("window-resize-opt-in",window.styleMask.contains(.resizable) && window.collectionBehavior.contains(.fullScreenPrimary) && window.standardWindowButton(.zoomButton) != nil && resizeItem.state == .on)
+        test("window-resize-menu-on-at-launch",validateMenuItem(resizeItem) && resizeItem.state == .on)
         let lockedRatio=window.aspectRatio,frameSize=window.frame.size
-        test("window-resize-preserves-aspect-ratio",lockedRatio.height>0 && abs(lockedRatio.width/lockedRatio.height-frameSize.width/frameSize.height)<0.0001)
+        test("window-default-resize-preserves-aspect-ratio",lockedRatio.height>0 && abs(lockedRatio.width/lockedRatio.height-frameSize.width/frameSize.height)<0.0001)
         toggleWindowResizing(resizeItem);root.layoutSubtreeIfNeeded()
-        test("window-resize-relocked",!window.styleMask.contains(.resizable) && window.collectionBehavior.contains(.fullScreenNone) && resizeItem.state == .off)
+        test("window-resize-opt-out",!window.styleMask.contains(.resizable) && window.collectionBehavior.contains(.fullScreenNone) && resizeItem.state == .off && window.aspectRatio == .zero)
+        toggleWindowResizing(resizeItem);root.layoutSubtreeIfNeeded()
+        test("window-resize-reenabled",window.styleMask.contains(.resizable) && window.collectionBehavior.contains(.fullScreenPrimary) && resizeItem.state == .on)
+        let enabledRatio=window.aspectRatio,enabledSize=window.frame.size
+        test("window-reenabled-preserves-aspect-ratio",enabledRatio.height>0 && abs(enabledRatio.width/enabledRatio.height-enabledSize.width/enabledSize.height)<0.0001)
+        // The remaining layout cases intentionally test independent width/height combinations.
+        toggleWindowResizing(resizeItem);root.layoutSubtreeIfNeeded()
         test("window-resize-preserves-content",window.contentView === root && phone.window === window)
         test("native-titlebar-layout-guide",window.titlebarAppearsTransparent && window.styleMask.contains(.fullSizeContentView) && (window.contentLayoutGuide as? NSLayoutGuide) != nil)
         if let frame=root as? MirrorWindowFrame {
