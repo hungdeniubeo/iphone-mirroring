@@ -739,14 +739,15 @@ private struct ManagerEvent: Decodable {
             self.renewingBundles.removeAll()
             let auth=self.lastErrorCode=="xcode_account_required"
             let folder=self.lastErrorCode=="profile_folder_repair_required"
+            let unchanged=self.lastErrorCode=="profile_not_extended"
             if auth {self.autoAuthPaused.insert(target.id)}
             if ok && !automatic {self.autoAuthPaused.remove(target.id)}
             if automatic {
-                let result=auth ? "Auto Renew paused · sign in to Xcode, then Renew manually":((ok ? "Auto Renew complete: ":"Auto Renew failed; retry manually: ")+selection.map(\.name).joined(separator:", "))
+                let result=auth ? "Auto Renew paused · sign in to Xcode, then Renew manually":(unchanged ? "Auto Renew · Apple returned unchanged expiry":((ok ? "Auto Renew complete: ":"Auto Renew failed; retry manually: ")+selection.map(\.name).joined(separator:", ")))
                 UserDefaults.standard.set(result,forKey:Self.resultKey)
             }
             if ok{self.refresh(note:"Renewal complete · launch app to confirm")}
-            else if selection.count==1 && (auth || folder) {
+            else if selection.count==1 && (auth || folder || unchanged) {
                 // Structured preflight failures have not touched this app.
                 // Keep its row visible; the helper verifies the device again
                 // on the next click. Never retry automatically on sign-in.
@@ -1331,7 +1332,9 @@ private struct ManagerEvent: Decodable {
     }
     private func recordFailure(_ action:String,_ message:String,present:Bool=true,code:String?=nil){
         let detail=message.isEmpty ? "No error details were returned. Refresh before retrying.":message
-        lastFailure=(action,detail,code);status.stringValue=code=="xcode_account_required" ? "Sign in to Xcode · Renew paused":failureTitle(action);status.textColor = .systemRed;status.toolTip=detail
+        lastFailure=(action,detail,code)
+        status.stringValue=code=="profile_not_extended" ? "No newer profile · expiry unchanged":(code=="xcode_account_required" ? "Sign in to Xcode · Renew paused":failureTitle(action))
+        status.textColor=code=="profile_not_extended" ? .secondaryLabelColor:.systemRed;status.toolTip=detail
         syncControls()
         if present,action != "snapshot",action != "battery",activeSheet.isVisible {showError(nil)}
     }
@@ -1341,6 +1344,7 @@ private struct ManagerEvent: Decodable {
         let auth=failure.code=="xcode_account_required"
         let repair=failure.code=="profile_folder_repair_required" && renewalRepairTarget != nil && !misplacedProfileIPAs().isEmpty
         if auth {alert.messageText="Sign in to Xcode"}
+        else if failure.code=="profile_not_extended" {alert.messageText="Profile expiry unchanged"}
         else if repair {alert.messageText="Repair Xcode profile folder?"}
         let detail=NSTextView(frame:NSRect(x:0,y:0,width:516,height:230))
         detail.isEditable=false;detail.isSelectable=true;detail.font = .systemFont(ofSize:12);detail.string=failure.message
@@ -1427,7 +1431,7 @@ private struct ManagerEvent: Decodable {
                 } else {
                     let message=self.lastError ?? launchError.map{"Could not start the USB helper: \($0)"} ?? "USB helper exited with status \(exitCode) without a complete result. Check the connected iPhone and refresh before retrying."
                     let failureCode=self.lastErrorCode
-                    completion(false);self.recordFailure(action,message,present:!arguments.contains("--auto-renew"),code:failureCode)
+                    completion(false);self.recordFailure(action,message,present:!arguments.contains("--auto-renew") && !(action=="renew" && failureCode=="profile_not_extended"),code:failureCode)
                 }
             }
         }

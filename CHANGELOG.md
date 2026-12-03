@@ -1,3 +1,8 @@
+# 2.1.7
+
+- Fix the stale-local-profile provisioning path: if no newer compatible cached profile exists, temporarily isolate only exact-family older Xcode profiles on the Mac before the direct renewal provisioning build. Restore without overwriting newly generated files; keep original bytes and a recovery journal if interrupted or conflicting. No device profile deletion, certificate revocation, app uninstall or change to bundle ID. Based on Apple's documented automatic-signing cache refresh.
+- Distinguish an unchanged Apple expiry from a failed USB install. Keep the app row available, skip redundant IPA fallback and display a concise unchanged-expiry status without a modal for single-app Renew. A newer compatible Apple-issued profile is still required; an unchanged result never counts as renewed.
+
 # 2.1.6
 
 - Start normal single-app Renew immediately; defer optional misplaced-IPA repair until actual provisioning failure. Recover cached profiles first. Classify Xcode account rejection before trimming diagnostics, stop redundant IPA fallback on login failure, retain the app row after single-app preflight failures, and offer Open Xcode for account recovery. No password collection or Apple authentication bypass. Auto Renew avoids modal alerts and pauses further automatic attempts on that device after rejected login until successful manual renewal or app restart.

@@ -144,6 +144,14 @@ class ProfileMutationTests(unittest.IsolatedAsyncioTestCase):
         dt.quick_install.assert_not_awaited()
         dt.install_profile_refresh.assert_not_awaited()
 
+    async def test_unchanged_expiry_does_not_mutate_or_fallback(self):
+        dt.prepare_profile_refresh.side_effect=dt.ProfileNotExtended('expiry remains unchanged')
+        with self.assertRaisesRegex(dt.ProfileNotExtended,'expiry remains unchanged'):
+            await self.run_renew()
+        dt.library_entry.assert_not_called()
+        dt.quick_install.assert_not_awaited()
+        dt.install_profile_refresh.assert_not_awaited()
+
     async def test_auto_not_due(self):
         self.args.auto_renew=True
         with self.assertRaisesRegex(dt.DeviceError,'no longer due'):await self.run_renew()

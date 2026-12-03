@@ -11,6 +11,7 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import fcntl
 import hashlib
 import importlib.metadata
 import io
@@ -51,6 +52,10 @@ class XcodeAccountRequired(DeviceError):
 
 class ProfileFolderRepairRequired(DeviceError):
     code = 'profile_folder_repair_required'
+
+
+class ProfileNotExtended(DeviceError):
+    code = 'profile_not_extended'
 
 
 def emit(event, **fields):
@@ -710,8 +715,95 @@ def provision_command(work, project, bundle, team=None, serial=None):
     return args
 
 
+def profile_backup_root(home=None):
+    home=Path.home() if home is None else Path(home)
+    return home/'Library/Application Support/iPhoneMirror Unified/Profile Cache Backups'
+
+
+@contextlib.asynccontextmanager
+async def fresh_profile_request(work,bundle,serial,old,home=None):
+    """Temporarily isolate only older exact-family LOCAL profiles.
+
+    Apple's documented automatic-signing cache refresh, with a reversible
+    backup instead of deleting files. Never touch device profiles, account
+    certificates, wildcard/other-app profiles or the developer portal.
+    """
+    if old is None:
+        yield
+        return
+    home=Path.home() if home is None else Path(home)
+    work=Path(work)
+    root=profile_backup_root(home)
+    root.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if root.is_symlink() or not root.resolve().is_relative_to(home.resolve()):
+        raise DeviceError('Profile cache backup folder is not a safe local directory.')
+    lock_fd=os.open(root/'refresh.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    moved=[]
+    try:
+        try:
+            fcntl.flock(lock_fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise DeviceError('Another local profile refresh is running. Try again after it finishes.') from exc
+        deadline=asyncio.get_running_loop().time()+25
+        snapshot=work/'old-profile-probe.mobileprovision'
+        for directory in profile_directories(home):
+            if not directory.is_dir() or directory.is_symlink() or not directory.resolve().is_relative_to(home.resolve()):
+                continue
+            for path in sorted(directory.glob('*.mobileprovision'))[:512]:
+                if len(moved)>=32 or asyncio.get_running_loop().time()>=deadline:break
+                try:
+                    info=path.lstat()
+                    if not stat.S_ISREG(info.st_mode) or not 0<info.st_size<=MAX_PROFILE:continue
+                    with path.open('rb') as stream:data=stream.read(MAX_PROFILE+1)
+                    if len(data)!=info.st_size:continue
+                    snapshot.write_bytes(data)
+                    value=plistlib.loads(await apple_tool(SECURITY,'cms','-D','-i',snapshot,timeout=5))
+                    if not same_profile_family(old,value,bundle,serial) or profile_date(value)>profile_date(old):continue
+                    # Recheck the exact file we decoded before moving it.
+                    current=path.lstat()
+                    if (current.st_dev,current.st_ino,current.st_size,current.st_mtime_ns)!=(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns):continue
+                    if path.read_bytes()!=data:continue
+                    folder=Path(tempfile.mkdtemp(prefix='profile-',dir=root))
+                    backup=folder/path.name
+                    journal=folder/'original.json'
+                    journal.write_text(json.dumps({'original':str(path),'sha256':hashlib.sha256(data).hexdigest()}),encoding='utf-8')
+                    # Atomic move on the local filesystem, into a fresh
+                    # private directory. The backup survives a process crash.
+                    try:
+                        path.rename(backup)
+                    except OSError:
+                        journal.unlink(missing_ok=True)
+                        folder.rmdir()
+                        continue
+                    moved.append((path,backup,journal,directory.resolve()))
+                except (DeviceError,OSError,ValueError,TypeError,KeyError,TimeoutError,plistlib.InvalidFileException):
+                    continue
+        if moved:
+            emit('progress',text=f'Requesting a fresh Apple profile · temporarily backed up {len(moved)} older local profile(s)…')
+        yield
+    finally:
+        # A successful Xcode request may have recreated the same filename.
+        # Never overwrite it. If restoration is blocked, keep the original
+        # backup and its journal in Application Support for recovery.
+        for source,backup,journal,original_parent in reversed(moved):
+            try:
+                if source.parent.resolve()!=original_parent or not source.parent.is_dir() or source.parent.is_symlink():
+                    raise OSError('Profile cache directory changed')
+                try:
+                    os.link(backup,source,follow_symlinks=False)
+                except FileExistsError:
+                    if source.is_symlink() or not source.is_file() or source.stat().st_size!=backup.stat().st_size or source.read_bytes()!=backup.read_bytes():
+                        raise
+                backup.unlink()
+                journal.unlink()
+                backup.parent.rmdir()
+            except OSError:
+                emit('progress',text='Original local profile preserved in '+str(backup))
+        os.close(lock_fd)
+
+
 async def get_quick_profile(work, bundle, team, serial, preferred=None, newer_than=None, compatible=None,
-                            repair=False, cached_only=False):
+                            repair=False, cached_only=False, renewal_base=None):
     if not any(t['id'] == team for t in await signing_teams(preferred)):
         raise DeviceError('The selected development team no longer has a valid Keychain identity. Open Signing Setup.')
     async def find_cached():
@@ -731,10 +823,11 @@ async def get_quick_profile(work, bundle, team, serial, preferred=None, newer_th
     project=make_provision_project(work)
     profile=Path(work)/'DerivedData/Build/Products/Debug-iphoneos/QuickProvision.app/embedded.mobileprovision'
     build_error=None
-    try:
-        await apple_tool(XCODEBUILD,*provision_command(work,project,bundle,team,serial),timeout=600)
-    except DeviceError as exc:
-        build_error=exc
+    async with fresh_profile_request(work,bundle,serial,renewal_base):
+        try:
+            await apple_tool(XCODEBUILD,*provision_command(work,project,bundle,team,serial),timeout=600)
+        except DeviceError as exc:
+            build_error=exc
     # Xcode may obtain an Apple profile successfully and then fail another
     # build step. Recover that valid profile instead of rebuilding blindly.
     if newer_than is not None or build_error is not None or not profile.is_file():
@@ -1396,7 +1489,7 @@ async def prepare_profile_refresh(old,team,identity,bundle,serial,repair=False):
     with tempfile.TemporaryDirectory(prefix='iphonemirror-profile-') as directory:
         work=Path(directory)
         path=Path(await get_quick_profile(work,bundle,team,serial,preferred=identity,
-                                          newer_than=profile_date(old).timestamp(),compatible=compatible,repair=repair))
+                                          newer_than=profile_date(old).timestamp(),compatible=compatible,repair=repair,renewal_base=old))
         if not path.is_file() or not 0<path.stat().st_size<=MAX_PROFILE:
             raise DeviceError('Xcode did not return a usable profile.')
         with path.open('rb') as stream:
@@ -1405,6 +1498,12 @@ async def prepare_profile_refresh(old,team,identity,bundle,serial,repair=False):
             raise DeviceError('Replacement profile exceeds size limit.')
         copy=work/'renewal.mobileprovision';copy.write_bytes(data)
         new=plistlib.loads(await apple_tool(SECURITY,'cms','-D','-i',copy))
+        if same_profile_family(old,new,bundle,serial) and profile_date(new)<=profile_date(old):
+            # This classification is strictly PRE-WRITE. No renewal actually
+            # happened. Do not classify a failed device readback as unchanged.
+            expiry=profile_date(old)
+            state='still valid' if expiry>datetime.now(timezone.utc) else 'expired'
+            raise ProfileNotExtended('Xcode returned the existing or an older profile after requesting a fresh one. The installed profile is '+state+'; expiry remains '+expiry.strftime('%Y-%m-%d %H:%M UTC')+'. Apple must issue a newer compatible profile. No app or device profile was changed.')
         validate_profile_replacement(old,new,bundle,serial)
         return data,new
 
@@ -1480,9 +1579,9 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
                 attempted_profile=True
                 data,new=await prepare_profile_refresh(old,team,identity,bundle,serial,
                     repair=getattr(args,'repair_profile_folder',False) and not getattr(args,'auto_renew',False))
-            except (XcodeAccountRequired,ProfileFolderRepairRequired):
-                # These failures occur before any device write. A cached IPA
-                # cannot fix a rejected Apple login. Do not start fallback.
+            except (XcodeAccountRequired,ProfileFolderRepairRequired,ProfileNotExtended):
+                # Pre-write: an IPA cannot fix a rejected login or an
+                # unchanged Apple expiry. Do not attempt redundant signing.
                 raise
             except (DeviceError,OSError,ValueError,TimeoutError) as exc:
                 # Only pre-install failure may use the original archive.
@@ -1524,7 +1623,7 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
                 await install_profile_refresh(serial,bundle,row['version'],old,data,new,list_devices,connect,proxy_type)
             completed+=1
         except Exception as exc:
-            error_type=type(exc) if isinstance(exc,(XcodeAccountRequired,ProfileFolderRepairRequired)) else DeviceError
+            error_type=type(exc) if isinstance(exc,(XcodeAccountRequired,ProfileFolderRepairRequired,ProfileNotExtended)) else DeviceError
             raise error_type(f'Renewed {completed} of {len(targets)} apps. Stopped at {bundle}. No automatic retry.\n\n'+describe_error(exc,'renew')) from exc
     emit('progress',text=f'Renewed {completed} app(s). Refresh to read device profiles; launch the app to confirm.')
 
@@ -2198,7 +2297,7 @@ def main(argv=None):
         emit('done')
         return 0
     except Exception as exc:
-        emit('error', text=describe_error(exc, args.action), code=getattr(exc,'code',None) if isinstance(exc,(XcodeAccountRequired,ProfileFolderRepairRequired)) else None)
+        emit('error', text=describe_error(exc, args.action), code=getattr(exc,'code',None) if isinstance(exc,(XcodeAccountRequired,ProfileFolderRepairRequired,ProfileNotExtended)) else None)
         return 1
 
 
