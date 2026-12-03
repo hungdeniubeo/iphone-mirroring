@@ -51,6 +51,20 @@ class LibraryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.install.await_args.args[0].display_name,'QA Copy')
         self.assertIsNone(dt.library_entry(SERIAL,TARGET))
 
+    async def test_custom_bundle_and_versions_persist(self):
+        custom='com.example.custom';self.args.new_bundle=custom
+        self.args.version_override='6.33.1';self.args.build_override='123'
+        self.install.return_value=dict(signingIdentity=IDENTITY,signingIdentifier=TEAM+'.'+custom,version='6.33.1',buildVersion='123')
+        await self.run_install()
+        record,path=dt.library_entry(SERIAL,custom)
+        self.assertEqual(path.read_bytes(),self.original.read_bytes())
+        self.assertEqual(record['customBundle'],custom)
+        self.assertEqual(record['version'],'6.33.1')
+        self.assertEqual(record['versionOverride'],'6.33.1')
+        self.assertEqual(record['buildOverride'],'123')
+        self.assertTrue(dt.annotate_library([dict(bundleID=custom,version='6.33.1',profileExpiry=1)],SERIAL)[0]['librarySaved'])
+        self.assertIsNone(dt.library_entry(SERIAL,TARGET))
+
     async def test_failure_leaves_no_record(self):
         self.install.side_effect=dt.DeviceError('rejected')
         with self.assertRaisesRegex(dt.DeviceError,'rejected'):await self.run_install()

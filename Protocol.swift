@@ -55,8 +55,8 @@ struct HEVCConfig {
 func normalizedRotation(_ degrees: Int) -> Int { let d = (degrees%360+360)%360; return [0,90,180,270].contains(d) ? d : 0 }
 // Window sizing is independent of device orientation and display pixel density.
 struct MirrorWindowLayout {
-    static let defaultSize=CGSize(width:360,height:640)
-    static let minimumSize=CGSize(width:344,height:440)
+    static let defaultSize=CGSize(width:328,height:760)
+    static let minimumSize=CGSize(width:328,height:440)
     static func preferredSize(visible:CGSize)->CGSize {
         let w=visible.width.isFinite && visible.width>0 ? visible.width-24:defaultSize.width
         let h=visible.height.isFinite && visible.height>0 ? visible.height-74:defaultSize.height
@@ -67,8 +67,8 @@ struct MirrorWindowLayout {
 // Shared point-based viewport for the live image, exterior phone shell and
 // disconnected placeholder. The bezel is outside the rectangular image.
 struct PhoneStageLayout {
-    static let inset:CGFloat = 14
-    static let bezel:CGFloat = 6
+    static let inset:CGFloat = 6
+    static let bezel:CGFloat = 3
     static let defaultSize=CGSize(width:390,height:844)
     static func screen(in bounds:CGRect, size:CGSize=defaultSize, rotation:Int=0)->CGRect {
         guard bounds.origin.x.isFinite,bounds.origin.y.isFinite,

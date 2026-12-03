@@ -190,6 +190,27 @@ class ProfileMutationTests(unittest.IsolatedAsyncioTestCase):
         dt.quick_install.assert_not_awaited()
         dt.install_profile_refresh.assert_not_awaited()
 
+    async def test_managed_fallback_preserves_custom_metadata(self):
+        import pathlib,tempfile
+        from unittest.mock import Mock
+        self.row['version']='6.33.1'
+        dt.prepare_profile_refresh.side_effect=dt.DeviceError('no direct profile')
+        with tempfile.TemporaryDirectory() as directory:
+            path=pathlib.Path(directory)/'fixture.ipa';path.write_bytes(b'original')
+            record=dict(original='com.example.original',team=TEAM,identity=FINGERPRINT,
+                        identifier=IDENTIFIER,version='6.33.1',sha256=dt.file_digest(path),allowReduced=False,
+                        customBundle=BUNDLE,versionOverride='6.33.1',buildOverride='123',displayName='Renamed')
+            dt.library_entry.return_value=(record,path)
+            await self.run_renew()
+        dt.install_profile_refresh.assert_not_awaited()
+        dt.quick_install.assert_awaited_once()
+        options=dt.quick_install.await_args.args[0]
+        self.assertEqual(options.new_bundle,BUNDLE)
+        self.assertEqual(options.version_override,'6.33.1')
+        self.assertEqual(options.build_override,'123')
+        self.assertEqual(options.display_name,'Renamed')
+        self.assertTrue(options.cached_only)
+
     async def test_auto_not_due(self):
         self.args.auto_renew=True
         with self.assertRaisesRegex(dt.DeviceError,'no longer due'):await self.run_renew()

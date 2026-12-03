@@ -35,6 +35,32 @@ class QuickIdentity(unittest.TestCase):
         self.assertEqual(dt.quick_bundle_id(BUNDLE, TEAM), TARGET)
         self.assertEqual(dt.validate_bundle_id(TARGET), TARGET)
         self.assertNotEqual(TARGET, BUNDLE)
+    def test_custom_target_and_clone_conflict(self):
+        custom='com.example.custom'
+        self.assertEqual(dt.quick_target_bundle(BUNDLE,TEAM,custom=custom),custom)
+        self.assertEqual(dt.quick_target_bundle(BUNDLE,TEAM),TARGET)
+        for invalid in ('com.bad.*','single','com..bad','com.bad;id'):
+            with self.assertRaises(dt.DeviceError):dt.quick_target_bundle(BUNDLE,TEAM,custom=invalid)
+        with self.assertRaises(dt.DeviceError):dt.quick_target_bundle(BUNDLE,TEAM,'a'*32,custom)
+        with self.assertRaises(dt.DeviceError):dt.quick_requested_bundle(argparse.Namespace(bundle=BUNDLE,team=TEAM,new_copy=True,new_bundle=custom))
+
+    def test_versions(self):
+        for version in ('1','1.2','6.33.1','123'):
+            self.assertEqual(dt.validated_version(version),version)
+        for value in ('','1..2','1.2.3.4','v1','1;cmd','1234567890',1):
+            with self.assertRaises(dt.DeviceError):dt.validated_version(value)
+
+    def test_custom_replacement_requires_original_identity(self):
+        from test_profile_renewal import profile,RAW,BUNDLE as installed_bundle,TEAM as installed_team,FINGERPRINT,SERIAL as installed_serial
+        metadata=RAW[installed_bundle];candidate=dict(signingIdentifier=installed_team+'.'+installed_bundle,signingIdentity=FINGERPRINT)
+        dt.ensure_custom_replacement(installed_bundle,metadata,[profile()],installed_serial,installed_team,candidate)
+        with self.assertRaisesRegex(dt.DeviceError,'different or ambiguous'):
+            dt.ensure_custom_replacement(installed_bundle,metadata,[profile()],installed_serial,installed_team,dict(candidate,signingIdentity='F'*40))
+        with self.assertRaisesRegex(dt.DeviceError,'App Store'):
+            dt.ensure_custom_replacement(installed_bundle,dict(metadata,IsAppStoreVendable=True),[profile()],installed_serial,installed_team,candidate)
+        with self.assertRaisesRegex(dt.DeviceError,'unambiguous'):
+            dt.ensure_custom_replacement(installed_bundle,metadata,[],installed_serial,installed_team,candidate)
+
     def test_different_app_id(self):
         self.assertNotEqual(dt.quick_bundle_id('com.example.other', TEAM), TARGET)
     def test_different_team(self):
@@ -162,6 +188,44 @@ class QuickFlow(unittest.IsolatedAsyncioTestCase):
         await self.run_quick();self.sign.assert_awaited_once();self.verify.assert_awaited_once();self.connect.assert_awaited_once()
         self.assertEqual(self.verify.await_args.args[1],self.out);self.assertTrue(self.verify.await_args.args[3]);self.assertEqual(self.verify.await_args.args[4],SERIAL)
         self.assertFalse(self.out.exists());self.assertEqual(self.source.read_bytes(),self.before)
+    async def test_version_options_passed_to_sign_and_verified(self):
+        self.args.version_override='6.33.1';self.args.build_override='123'
+        async def fake_sign(args,serial,**kwargs):
+            candidate=await self.fake_sign(args,serial,**kwargs)
+            self.assertEqual(args.version_override,'6.33.1');self.assertEqual(args.build_override,'123')
+            return dict(candidate,version='6.33.1',buildVersion='123')
+        self.sign.side_effect=fake_sign
+        await self.run_quick()
+        self.verify.assert_awaited_once()
+    async def test_custom_bundle_flow_checks_existing_identity_before_install(self):
+        custom='com.example.custom'
+        self.args.new_bundle=custom
+        self.args.version_override='6.33.1'
+        async def fake_sign(args,serial,**kwargs):
+            self.assertEqual(args.new_bundle,custom)
+            self.assertEqual(args.version_override,'6.33.1')
+            self.out=Path(args.output);self.out.write_bytes(b'signed fixture')
+            return dict(bundleID=custom,profile=True,resources=True,size=self.out.stat().st_size,
+                        version='6.33.1',signingIdentity=IDENTITY,signingIdentifier=TEAM+'.'+custom)
+        self.sign.side_effect=fake_sign
+        class Proxy:
+            def __init__(self,**kwargs):pass
+            async def __aenter__(self):return self
+            async def __aexit__(self,*args):pass
+            async def get_apps(self,**kwargs):return {custom:{'ApplicationIdentifier':TEAM+'.'+custom}}
+        modules={'pymobiledevice3.services.installation_proxy':types.SimpleNamespace(InstallationProxyService=Proxy)}
+        with patch.dict(sys.modules,modules),patch.object(dt,'read_device_profiles',AsyncMock(return_value=[])):
+            with self.assertRaisesRegex(dt.DeviceError,'unambiguous'):await self.run_quick()
+            self.verify.assert_not_awaited()
+        with patch.dict(sys.modules,modules),patch.object(dt,'read_device_profiles',AsyncMock(return_value=[dev_profile(custom)])):
+            await self.run_quick()
+            self.verify.assert_awaited_once()
+        self.assertEqual(self.source.read_bytes(),self.before)
+
+    async def test_mismatched_version_never_installs(self):
+        self.args.version_override='6.33.1'
+        with self.assertRaisesRegex(dt.DeviceError,'expected IPA'):await self.run_quick()
+        self.verify.assert_not_awaited()
     async def test_preferred_identity_is_passed_to_signing(self):
         self.args.preferred_identity=IDENTITY
         with patch.object(dt,'signing_teams',AsyncMock(return_value=[TEAM_ROW])):
