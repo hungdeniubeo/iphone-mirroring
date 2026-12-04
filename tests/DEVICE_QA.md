@@ -224,3 +224,9 @@ A release is not considered hardware-validated until these results are recorded.
 
 - Update from v6 saved frame: verify the new 304 × 750 point default, display clamping, unchanged window width on first portrait geometry, centered controls, complete aspect-fit image and correct touch mapping. Resize, quit and reopen to verify the v7 frame is retained; rotate landscape and back; confirm manual Fit Window to iPhone still works.
 - Confirm previous USB recovery and local media optimizations on a real phone; regression tests cover DDI status classification and blocked status, not physical link speed.
+
+## v2.1.18 tunnel recovery and keyboard
+
+- Occupy the former port 8766 with an unrelated local process; launch the app, verify an OS-assigned loopback port, authenticated input and no effect on the unrelated process. Repeat USB disconnect/reconnect at least ten times; record tunnel-close timestamp, actual recovery time and any leftover processes. Confirm no overlapping bridge, stale input, unauthorized device action or interrupted device operation. Compare IORegistry and app logs during the same interval.
+- With no Mac typing since connecting, tap a text field on the physical phone and on the mirrored screen; verify the software keyboard appears. Type from the Mac, hold/release modifiers, paste Unicode, then wait two seconds and tap the phone again. Verify idle HID retirement, no lost touch/keyboard reports, no video restart, no app closure, and correct input after reconnect. Confirm behavior on the actual iOS version; upstream virtual keyboard registration lifetime is device-dependent.
+- Verify the v8 saved frame starts at 350 × 700 logical points on an adequate display; first portrait geometry preserves the frame and subsequent resizing is saved. Check landscape round-trip, image aspect and all controls.

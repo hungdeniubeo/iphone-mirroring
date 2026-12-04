@@ -2,6 +2,8 @@ import asyncio
 import contextlib
 import importlib.util
 import json
+import logging
+import tempfile
 import pathlib
 import sys
 import types
@@ -351,6 +353,104 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await bridge.classify_mount_result('phone','connection closed'),'detached')
         with patch.object(bridge,'scan_usb_serials',new=AsyncMock(return_value={'PHONE'})):
             self.assertEqual(await bridge.classify_mount_result('phone','connection closed'),'retry')
+
+    async def test_dynamic_listener_publishes_actual_port_and_authenticates(self):
+        class Patched(FakeServer):
+            async def serve(self):
+                ssl_ctx = None
+                http_server = await asyncio.start_server(
+                    self._serve_connection,
+                    '127.0.0.1',
+                    self._http_port,
+                    ssl=ssl_ctx,
+                )
+                watchdog = None
+                async with http_server:
+                    await self._device_disconnected.wait()
+        module=types.ModuleType('dynamic_fixture');module.__dict__.update(asyncio=asyncio,_respond=_respond);module.ScreenStreamServer=Patched
+        with tempfile.TemporaryDirectory() as folder:
+            status=str(pathlib.Path(folder)/'status.json')
+            occupied=await asyncio.start_server(lambda r,w:w.close(),'127.0.0.1',0)
+            async with occupied:
+                # Simulate an occupied previous bridge port. No check-then-bind race.
+                bridge.install_patch(module,'test-secret',0,status_file=status)
+                s=Patched();s._broadcast_device_silent=lambda _:None
+                with patch.object(bridge,'scan_usb_serials',new=AsyncMock(return_value=set())):
+                    task=asyncio.create_task(s.serve())
+                    try:
+                        for _ in range(100):
+                            if pathlib.Path(status).exists():break
+                            await asyncio.sleep(.01)
+                        info=json.loads(pathlib.Path(status).read_text())
+                        port=info['port'];self.assertEqual(info['state'],'stream')
+                        self.assertNotEqual(port,occupied.sockets[0].getsockname()[1])
+                        async def request(host,token):
+                            r,w=await asyncio.open_connection('127.0.0.1',port)
+                            body=b'{"op":"button","name":"home"}'
+                            try:
+                                w.write(f'POST /native-input HTTP/1.1\r\nHost: {host}\r\nX-Mirror-Token: {token}\r\nConnection: close\r\nContent-Length: {len(body)}\r\n\r\n'.encode()+body)
+                                await w.drain();return await asyncio.wait_for(r.read(),1)
+                            finally:
+                                w.close();await w.wait_closed()
+                        self.assertIn(b'403',await request('127.0.0.1:8766' if port!=8766 else '127.0.0.1:8765','test-secret'))
+                        self.assertIn(b'403',await request(f'127.0.0.1:{port}','wrong'))
+                        self.assertIn(b'200 OK',await request(f'127.0.0.1:{port}','test-secret'))
+                    finally:
+                        s._device_disconnected.set();await asyncio.wait_for(task,2)
+
+    async def test_confirmed_tunnel_log_signals_loss_not_ordinary_stall(self):
+        s=FakeServer();s._broadcast_device_silent=lambda x:s.calls.append(('silent',x))
+        with tempfile.TemporaryDirectory() as folder:
+            path=str(pathlib.Path(folder)/'status.json')
+            handler=bridge.TunnelLossHandler(asyncio.get_running_loop(),lambda:bridge.mark_tunnel_lost(s,path))
+            def emit(message,name='pymobiledevice3.remote.userspace_tunnel'):
+                handler.emit(logging.LogRecord(name,logging.WARNING,'fixture',1,message,(),None))
+            emit('ordinary video stall');await asyncio.sleep(0)
+            self.assertFalse(s._device_disconnected.is_set())
+            emit('userspace tunnel transport closed (device disconnected?); tearing down','unrelated');await asyncio.sleep(0)
+            self.assertFalse(s._device_disconnected.is_set())
+            emit('userspace tunnel transport closed (device disconnected?); tearing down');await asyncio.sleep(0)
+            self.assertTrue(s._device_disconnected.is_set())
+            self.assertEqual(s.calls,[('silent',True)])
+            self.assertEqual(json.loads(pathlib.Path(path).read_text())['state'],'usb-lost')
+            bridge.mark_tunnel_lost(s,path);self.assertEqual(len(s.calls),1)
+
+    async def test_empty_key_report_does_not_attach_virtual_keyboard(self):
+        s=FakeServer();s._kb_service_id=None
+        original=AsyncMock(return_value=(200,b'ok'))
+        self.assertEqual(await bridge.keyboard_report(s,b'{"usages":[]}',original),(200,b'ok'))
+        original.assert_not_awaited()
+        self.assertIsNone(getattr(s,'_native_keyboard_idle',None))
+
+    async def test_keyboard_idle_cleanup_and_session_fence(self):
+        s=FakeServer();s._kb_service_id=9;s._stop_hid=AsyncMock()
+        await bridge.retire_idle_keyboard(s,1,9,delay=0)
+        s._stop_hid.assert_awaited_once()
+        s._stop_hid.reset_mock();s._active_session_id=2
+        await bridge.retire_idle_keyboard(s,1,9,delay=0)
+        s._stop_hid.assert_not_awaited()
+        s._active_session_id=1;s._native_touch=(1,2)
+        task=asyncio.create_task(bridge.retire_idle_keyboard(s,1,9,delay=0))
+        await asyncio.sleep(.01);s._stop_hid.assert_not_awaited()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):await task
+
+    async def test_real_key_retires_only_after_release_and_cancels_old_timer(self):
+        s=FakeServer();s._kb_service_id=9
+        original=AsyncMock(return_value=(200,b'ok'))
+        await bridge.keyboard_report(s,b'{"usages":[4]}',original)
+        self.assertIsNone(getattr(s,'_native_keyboard_idle',None))
+        await bridge.keyboard_report(s,b'{"usages":[]}',original)
+        task=s._native_keyboard_idle;self.assertIsNotNone(task)
+        await bridge.keyboard_report(s,b'{"usages":[5]}',original)
+        with self.assertRaises(asyncio.CancelledError):await task
+        self.assertIsNone(s._native_keyboard_idle)
+        self.assertEqual(original.await_count,3)
+
+    async def test_mount_usbmux_race_is_transient(self):
+        with patch.object(bridge,'scan_usb_serials',new=AsyncMock(return_value={'phone'})) as scan:
+            self.assertEqual(await bridge.classify_mount_result('phone','Device not found: usbmux has no device matching udid phone'),'detached')
+            scan.assert_not_awaited()
 
     async def test_http_patch(self):
         # Patch a subclass so the original fixture remains available to other tests.

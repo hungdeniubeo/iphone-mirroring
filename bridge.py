@@ -18,7 +18,6 @@ import json
 import logging
 import os
 import signal
-import socket
 import sys
 import textwrap
 import time
@@ -529,10 +528,101 @@ async def watch_usb_presence(server, serial, status_file, scan=None, interval=1.
     LOG.info('USB session lost; automatic recovery requested')
 
 
+# A fresh virtual physical keyboard hides iOS's software keyboard. Empty
+# release-all reports at connection time must never register one. After real
+# Mac typing, retire the idle HID session using the upstream cleanup method.
+async def retire_idle_keyboard(server, session, service_id, delay=2.0):
+    try:
+        await asyncio.sleep(delay)
+        while True:
+            async with server._native_lock:
+                if (server._device_disconnected.is_set() or server._active_service is None
+                        or server._active_session_id != session or server._kb_service_id != service_id):
+                    return
+                if server._native_touch is None:
+                    await asyncio.wait_for(server._stop_hid(), timeout=3)
+                    return
+            await asyncio.sleep(.5)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        LOG.info('Idle keyboard cleanup unavailable (%s)', type(exc).__name__)
+    finally:
+        if getattr(server, '_native_keyboard_idle', None) is asyncio.current_task():
+            server._native_keyboard_idle = None
+
+
+async def keyboard_report(server, body, original):
+    usages = json.loads(body).get('usages', [])
+    task = getattr(server, '_native_keyboard_idle', None)
+    if task is not None:
+        task.cancel()
+        server._native_keyboard_idle = None
+    if not usages and server._kb_service_id is None:
+        return 200, b'ok'
+    result = await original(server, body)
+    if result[0] == 200 and not usages and server._kb_service_id is not None:
+        server._native_keyboard_idle = asyncio.create_task(retire_idle_keyboard(
+            server, server._active_session_id, server._kb_service_id))
+    return result
+
+
+class TunnelLossHandler(logging.Handler):
+    # The pinned upstream watcher has already confirmed outer transport EOF.
+    # Do not confuse a video stall or an orderly cancellation with a dead tunnel.
+    def __init__(self, loop, callback):
+        super().__init__(logging.WARNING)
+        self.loop = loop
+        self.callback = callback
+
+    def emit(self, record):
+        if (record.name == 'pymobiledevice3.remote.userspace_tunnel'
+                and record.getMessage().startswith('userspace tunnel transport closed (device disconnected?)')):
+            if not self.loop.is_closed():
+                self.loop.call_soon_threadsafe(self.callback)
+
+
+def mark_tunnel_lost(server, status_file):
+    if server._device_disconnected.is_set():
+        return
+    server._device_disconnected.set()
+    setup_status(status_file, 'usb-lost', 'USB tunnel closed. Reconnecting automatically...')
+    with contextlib.suppress(Exception):
+        server._broadcast_device_silent(True)
+
+
+def publish_http_listener(server, listener, status_file):
+    sockets = listener.sockets or []
+    if len(sockets) != 1 or sockets[0].getsockname()[0] != '127.0.0.1':
+        listener.close()
+        raise RuntimeError('Expected one private IPv4 loopback listener')
+    server._http_port = sockets[0].getsockname()[1]
+    if server._device_disconnected.is_set():
+        return
+    setup_status(status_file, 'stream', 'USB bridge ready. Connecting video...', port=server._http_port)
+    LOG.info('Private HTTP listener ready on port %d', server._http_port)
+
+
 def install_patch(module, token, port, parent=0, status_file=None):
     cls = module.ScreenStreamServer
     orig_init, orig_serve, orig_refuse = cls.__init__, cls.serve, cls._refuse_request
     orig_fresh = getattr(cls, "_ensure_fresh_stream", None)
+    # Patch only the pinned serve() bind boundary, not asyncio globally.
+    # Port 0 lets the OS assign a port atomically when the server actually binds.
+    if status_file is not None or port == 0:
+        serve_source = textwrap.dedent(inspect.getsource(orig_serve))
+        anchor = '        ssl=ssl_ctx,\n    )\n    watchdog ='
+        serve_source = replace_once(serve_source, anchor,
+            '        ssl=ssl_ctx,\n    )\n    _native_http_ready(self, http_server)\n    watchdog =')
+        module._native_http_ready = lambda server, listener: publish_http_listener(server, listener, status_file)
+        serve_namespace = {}
+        exec(compile(serve_source, '<native-listener>', 'exec'), vars(module), serve_namespace)
+        orig_serve = serve_namespace['serve']
+    if hasattr(cls, '_stop_hid'):
+        orig_key = cls._handle_key
+        async def native_key(self, body):
+            return await keyboard_report(self, body, orig_key)
+        cls._handle_key = native_key
     source = textwrap.dedent(inspect.getsource(cls._serve_connection))
     anchor = '        if method == "POST" and path in ("/touch", "/button", "/key"):'
     # inspect.getsource dedent removes the class indentation: the HTTP loop
@@ -632,6 +722,9 @@ def install_patch(module, token, port, parent=0, status_file=None):
 
     def init(self, *args, **kwargs):
         orig_init(self,*args,**kwargs)
+        if port == 0:
+            self._http_port = 0
+        self._native_keyboard_idle = None
         self._native_lock = asyncio.Lock()
         self._native_clip_lock = asyncio.Lock()
         self._native_capture_lock = asyncio.Lock()
@@ -641,7 +734,8 @@ def install_patch(module, token, port, parent=0, status_file=None):
 
     def refuse(self, headers):
         supplied = headers.get('x-mirror-token','')
-        if (headers.get('host','').lower() != f'127.0.0.1:{port}' or 'origin' in headers
+        actual_port = self._http_port if port == 0 else port
+        if (not actual_port or headers.get('host','').lower() != f'127.0.0.1:{actual_port}' or 'origin' in headers
                 or not hmac.compare_digest(supplied.encode('utf-8'), token.encode('utf-8'))):
             return b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
         return orig_refuse(self, headers)
@@ -660,9 +754,18 @@ def install_patch(module, token, port, parent=0, status_file=None):
         if status_file:
             serial = getattr(getattr(self, '_rsd', None), 'udid', None)
             usb_task = asyncio.create_task(watch_usb_presence(self, serial, status_file))
+        tunnel_logger = logging.getLogger('pymobiledevice3.remote.userspace_tunnel')
+        tunnel_handler = TunnelLossHandler(asyncio.get_running_loop(), lambda: mark_tunnel_lost(self, status_file))
+        tunnel_logger.addHandler(tunnel_handler)
         try:
             return await orig_serve(self,*args,**kwargs)
         finally:
+            tunnel_logger.removeHandler(tunnel_handler)
+            keyboard_task = getattr(self, '_native_keyboard_idle', None)
+            if keyboard_task is not None:
+                keyboard_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await keyboard_task
             # Report a real upstream disconnect even if teardown won the race.
             if status_file and self._device_disconnected.is_set():
                 setup_status(status_file, 'usb-lost', 'USB connection lost. Reconnecting automatically...')
@@ -682,14 +785,17 @@ def install_patch(module, token, port, parent=0, status_file=None):
         cls._ensure_fresh_stream = fresh
 
 
-def setup_status(path, state, message):
+def setup_status(path, state, message, port=None):
     """Private status channel to the parent app; never includes a device ID."""
     if not path:
         return
     dest = Path(path)
     temporary = dest.with_suffix('.tmp')
     try:
-        temporary.write_text(json.dumps(dict(state=state, message=message)), encoding='utf-8')
+        payload = dict(state=state, message=message)
+        if port is not None:
+            payload['port'] = port
+        temporary.write_text(json.dumps(payload), encoding='utf-8')
         os.chmod(temporary, 0o600)
         os.replace(temporary, dest)
     except OSError:
@@ -765,6 +871,10 @@ async def classify_mount_result(udid, output):
     # Actionable Developer Mode failures must never turn into a retry loop.
     if 'Developer Mode required' in mount_failure(output):
         return 'developer-mode'
+    # The mount subprocess may see a brief USBMux disappearance even if
+    # the device has reappeared by the time a follow-up scan runs.
+    if 'usbmux has no device matching udid' in output.lower():
+        return 'detached'
     try:
         serials = await scan_usb_serials()
     except Exception:
@@ -830,7 +940,7 @@ async def prepare_usb(args):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--check', action='store_true')
-    ap.add_argument('--port',type=int,default=8766)
+    ap.add_argument('--port',type=int,default=0)
     ap.add_argument('--parent',type=int,default=0)
     ap.add_argument('--status-file')
     ap.add_argument('--kernel',action='store_true',help='existing USB tunnel helper on port 49151')
@@ -838,7 +948,7 @@ def main():
     args=ap.parse_args()
     if importlib.metadata.version('pymobiledevice3') != VERSION:
         raise SystemExit('Wrong pymobiledevice3 version')
-    if not 1024 <= args.port <= 65535:
+    if args.port != 0 and not 1024 <= args.port <= 65535:
         raise SystemExit('Invalid port')
     from pymobiledevice3.remote.core_device import screen_stream
     token = os.environ.pop('MIRROR_TOKEN','')
@@ -863,9 +973,6 @@ def main():
     for k in tuple(os.environ):
         if k.startswith('PYMOBILEDEVICE3_'):
             os.environ.pop(k,None)
-    with socket.socket() as sock:
-        try: sock.bind(('127.0.0.1',args.port))
-        except OSError: raise SystemExit('Port already in use; quit the old viewer.')
     async def wait_usb():
         task = asyncio.create_task(prepare_usb(args))
         try:
@@ -885,10 +992,10 @@ def main():
     udid=asyncio.run(wait_usb())
     if udid is None:
         return SETUP_BLOCKED
-    setup_status(args.status_file, 'stream', 'Developer services ready. Starting USB mirroring...')
+    setup_status(args.status_file, 'starting', 'Developer services ready. Starting USB mirroring...')
     connection=['--tunnel',f'{udid}:49151'] if args.kernel else ['--userspace','--udid',udid]
     sys.argv[:]=['pymobiledevice3','developer','core-device','display','serve-web',*connection,
-                 '--bind','127.0.0.1','--http-port',str(args.port),'--no-audio','--no-motion-idr',
+                 '--bind','127.0.0.1','--http-port',str(args.port or 8766),'--no-audio','--no-motion-idr',
                  '--rctl' if args.rctl else '--no-rctl']
     from pymobiledevice3.__main__ import main as pmd_main
     return pmd_main()

@@ -298,7 +298,7 @@ private final class MirrorPhoneStage:NSView {
     private let shortcutPreference="iPhoneMirror.shortcuts.v1"
     private var nativeAudio:NativeAudio?, audioEpoch=0,lowLatencyMode=false
     private var chromeViews=[NSView](), normalStageConstraints=[NSLayoutConstraint](), miniStageConstraints=[NSLayoutConstraint]()
-    private struct SetupStatus:Decodable {let state:String;let message:String}
+    private struct SetupStatus:Decodable {let state:String;let message:String;let port:Int?}
     private var setupDirectory:URL?, setupTimer:Timer?, lastSetup:SetupStatus?
     private var restartRequested=false,restartImmediate=false
     private var bridgeRecovery=USBRecoveryBudget(),restartWork:DispatchWorkItem?
@@ -314,7 +314,6 @@ private final class MirrorPhoneStage:NSView {
     private var bridge:Process?, bridgeGeneration=0, closing=false, connected=false
     private var logURL:URL?, logHandle:FileHandle?
     private var stats:StreamStats?, hidWait=0.0,hidAck=0.0,hidQ=0
-    private let port=8766
     private var token=""
     private var clipboardEnabled=false
     func applicationDidFinishLaunching(_ notification:Notification) {
@@ -584,7 +583,7 @@ private final class MirrorPhoneStage:NSView {
         if present {
             // Use the new wider, shorter portrait default once on upgrade.
             // Subsequent launches restore deliberate resizes under this key.
-            let frameName="iPhoneMirrorUnified.main.v7"
+            let frameName="iPhoneMirrorUnified.main.v8"
             _ = window.setFrameUsingName(frameName)
             portraitAutosaveName=frameName
             window.setFrameAutosaveName(frameName)
@@ -1061,12 +1060,12 @@ private final class MirrorPhoneStage:NSView {
     }
     private func pollSetup(_ generation:Int) {
         guard !closing,!restartRequested,bridgeGeneration==generation,let next=readSetup() else{return}
-        if lastSetup?.state==next.state && lastSetup?.message==next.message{return}
+        if lastSetup?.state==next.state && lastSetup?.message==next.message && lastSetup?.port==next.port{return}
         lastSetup=next;setStatus(next.message)
-        if next.state=="stream" {
-            stream?.start()
+        if next.state=="stream",let port=next.port,(1024...65535).contains(port),api==nil {
+            connectBridgeClient(port:port,generation:generation)
         }else if next.state=="usb-lost" {
-            requestBridgeRestart("USB device or tunnel disconnected")
+            requestBridgeRestart("USB device or tunnel disconnected",confirmedLoss:true)
         }
     }
     private func setLiveActivity(_ on:Bool) {
@@ -1125,31 +1124,32 @@ private final class MirrorPhoneStage:NSView {
         }
         restartWork=work;DispatchQueue.main.asyncAfter(deadline:.now()+delay,execute:work)
     }
-    private func finishBridgeRestartRequest(_ process:Process,generation:Int) {
+    private func finishBridgeRestartRequest(_ process:Process,generation:Int,confirmedLoss:Bool) {
         guard !closing,restartRequested,bridgeGeneration==generation,bridge===process else{return}
         if deviceManager?.isDeviceOperationRunning==true {
             setStatus("Waiting for the device operation before reconnecting…")
             let work=DispatchWorkItem{[weak self,weak process] in
                 guard let self=self,let process=process else{return}
-                self.finishBridgeRestartRequest(process,generation:generation)
+                self.finishBridgeRestartRequest(process,generation:generation,confirmedLoss:confirmedLoss)
             }
             restartWork?.cancel();restartWork=work;DispatchQueue.main.asyncAfter(deadline:.now()+2,execute:work)
             return
         }
+        api?.stop()
         if process.isRunning {process.interrupt()}
         // Upstream has bounded graceful teardown, but a wedged device RPC
         // may outlive it. Never create a replacement before this process
         // has actually exited. Only hard-kill our own embedded runtime.
-        DispatchQueue.main.asyncAfter(deadline:.now()+35){[weak self,weak process] in
+        DispatchQueue.main.asyncAfter(deadline:.now()+(confirmedLoss ? 12:35)){[weak self,weak process] in
             guard let self=self,let process=process,!self.closing,self.bridgeGeneration==generation,self.bridge===process,process.isRunning else{return}
             process.terminate()
-            DispatchQueue.main.asyncAfter(deadline:.now()+15){[weak self,weak process] in
+            DispatchQueue.main.asyncAfter(deadline:.now()+(confirmedLoss ? 6:15)){[weak self,weak process] in
                 guard let self=self,let process=process,!self.closing,self.bridgeGeneration==generation,self.bridge===process,process.isRunning,self.bridgeEmbedded else{return}
                 Darwin.kill(process.processIdentifier,SIGKILL)
             }
         }
     }
-    private func requestBridgeRestart(_ reason:String,manual:Bool=false) {
+    private func requestBridgeRestart(_ reason:String,manual:Bool=false,confirmedLoss:Bool=false) {
         guard !closing,!restartRequested else{return}
         lastRecoveryReason=reason;bridgeRestartCount+=1
         if manual {bridgeRecovery=USBRecoveryBudget()}
@@ -1160,7 +1160,7 @@ private final class MirrorPhoneStage:NSView {
         guard let process=bridge else{launchBridge();return}
         restartRequested=true;restartImmediate=manual
         setupTimer?.invalidate();setupTimer=nil;stream?.stop()
-        finishBridgeRestartRequest(process,generation:bridgeGeneration)
+        finishBridgeRestartRequest(process,generation:bridgeGeneration,confirmedLoss:confirmedLoss)
     }
     private func launchBridge() {
         guard !closing,bridge==nil else{return}
@@ -1194,7 +1194,7 @@ private final class MirrorPhoneStage:NSView {
         catch {setStatus("Cannot create private setup directory");try? logHandle?.close();logHandle=nil;return}
         setupDirectory=dir
         let p=Process();p.executableURL=executable;p.currentDirectoryURL=FileManager.default.homeDirectoryForCurrentUser
-        var arguments=(embedded ? ["-I","-B","-u",script.path] : ["run","--managed-python","--script",script.path])+["--port",String(port),"--parent",String(ProcessInfo.processInfo.processIdentifier),"--status-file",dir.appendingPathComponent("status.json").path]
+        var arguments=(embedded ? ["-I","-B","-u",script.path] : ["run","--managed-python","--script",script.path])+["--port","0","--parent",String(ProcessInfo.processInfo.processIdentifier),"--status-file",dir.appendingPathComponent("status.json").path]
         if ProcessInfo.processInfo.arguments.contains("--kernel"){arguments.append("--kernel")}
         if ProcessInfo.processInfo.arguments.contains("--rctl"){arguments.append("--rctl")}
         p.arguments=arguments;var environment=ProcessInfo.processInfo.environment;environment["MIRROR_TOKEN"]=token
@@ -1207,7 +1207,7 @@ private final class MirrorPhoneStage:NSView {
             let setup=self.readSetup() ?? self.lastSetup,requested=self.restartRequested,immediate=self.restartImmediate
             self.restartRequested=false;self.restartImmediate=false;self.restartWork?.cancel();self.restartWork=nil;self.clearSetup();self.bridgeGeneration+=1
             self.cancelInputHandshake();self.setLiveActivity(false);self.bridgeRecovery.unavailable(at:ProcessInfo.processInfo.systemUptime)
-            self.connected=false;self.pump?.reset();self.phone.stopInputLocally();self.clipboard?.setConnected(false);self.setControls(false);self.stream?.stop();self.api?.stop();self.bridge=nil
+            self.connected=false;self.pump?.reset();self.phone.stopInputLocally();self.clipboard?.setConnected(false);self.setControls(false);self.stream?.stop();self.api?.stop();self.phone.pump=nil;self.phone.clipboard=nil;self.stream=nil;self.api=nil;self.pump=nil;self.clipboard=nil;self.bridge=nil
             try? self.logHandle?.close();self.logHandle=nil
             if requested && immediate {self.launchBridge()}
             else if proc.terminationStatus==42 && !requested {self.setStatus(setup?.message ?? "Developer Disk Image setup failed. Click Reconnect after checking the iPhone.")}
@@ -1218,6 +1218,11 @@ private final class MirrorPhoneStage:NSView {
         }}
         do {try p.run()}catch{clearSetup();setStatus("Cannot start USB bridge: \(error.localizedDescription)");try? logHandle?.close();logHandle=nil;return}
         bridge=p;setStatus("Starting USB bridge…")
+        let timer=Timer(timeInterval:0.25,repeats:true){[weak self] _ in DispatchQueue.main.async {self?.pollSetup(g)}}
+        setupTimer=timer;RunLoop.main.add(timer,forMode:.common);pollSetup(g)
+    }
+    private func connectBridgeClient(port:Int,generation g:Int) {
+        guard !closing,!restartRequested,bridgeGeneration==g,bridge != nil,api==nil else{return}
         api=NativeAPI(port:port,token:token);pump=InputPump(api:api);clipboard=ClipboardSync(api:api,pump:pump)
         phone.pump=pump;phone.clipboard=clipboard
         pump.onError={[weak self] text in
@@ -1236,7 +1241,7 @@ private final class MirrorPhoneStage:NSView {
             self.streamRecoveryCount+=1;self.lastRecoveryReason=reason
         }
         stream.onBridgeRecovery={[weak self] reason in
-            guard let self=self,self.bridgeGeneration==g,!self.closing,!self.restartRequested else{return};self.requestBridgeRestart(reason)
+            guard let self=self,self.bridgeGeneration==g,!self.closing,!self.restartRequested else{return};self.requestBridgeRestart(reason,confirmedLoss:reason=="iPhone disconnected")
         }
         stream.onStatus={[weak self] text,ready in
             guard let self=self,self.bridgeGeneration==g,!self.closing,!self.restartRequested else{return}
@@ -1251,8 +1256,7 @@ private final class MirrorPhoneStage:NSView {
             }
         }
         stream.onStats={[weak self] s in guard let self=self,self.bridgeGeneration==g else{return};self.stats=s;self.renderStats()}
-        let timer=Timer(timeInterval:0.5,repeats:true){[weak self] _ in DispatchQueue.main.async {self?.pollSetup(g)}}
-        setupTimer=timer;RunLoop.main.add(timer,forMode:.common);pollSetup(g)
+        stream.start()
     }
     private func renderStats() {
         guard let s=stats else{return}

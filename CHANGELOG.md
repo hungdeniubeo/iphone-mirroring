@@ -1,3 +1,11 @@
+# 2.1.18
+
+- Replace the fixed native HTTP port with an OS-assigned loopback listener. Publish the actual port only after bind, use per-session token/host validation and defer client setup until the listener is ready. Confirmed outer tunnel closure triggers immediate session recovery; cancel stale API requests and use a bounded faster shutdown for a confirmed lost transport. Keep single-process restart fencing and never kill another viewer or unrelated port owner.
+- Treat an explicit USBMux device-not-found race during developer setup as transient. Preserve existing USB enumeration, Smart Performance, recording and IPA workflows.
+- Prevent empty release reports from registering a virtual hardware keyboard; after real Mac typing, attempt idle HID retirement two seconds after all keys are released, deferring while touch is active. This avoids eager keyboard suppression and is intended to restore iOS software keyboard availability without restarting video or the phone. First Mac keystroke after retirement can incur HID setup delay. Real iPhone testing is required; no physical-link stability or keyboard visibility guarantee is claimed.
+
+- Set the default portrait window to 350 × 700 logical points (46 wider and 50 shorter than v2.1.17); migrate the saved frame once and retain aspect-fit video and proportional resizing.
+
 # 2.1.17
 
 - Fix stale DDI regression tests after the v2.1.15 setup state-machine change. Test all four setup outcomes with deterministic USB mocks, and verify the coordinator reports actionable Developer Mode failures immediately and blocks after three persistent failures. Preserve automatic reconnect and the v2.1.16 media transport improvements.

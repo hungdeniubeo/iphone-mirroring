@@ -285,12 +285,12 @@ test("phone-stage/tiny-bounds") {
 }
 // The compact default must not depend on the phone aspect or an old window frame.
 for (name,visible,expected) in [
-    ("large",CGSize(width:1920,height:1080),CGSize(width:304,height:750)),
-    ("standard",CGSize(width:900,height:900),CGSize(width:304,height:750)),
-    ("short",CGSize(width:1280,height:700),CGSize(width:265,height:626)),
-    ("narrow",CGSize(width:300,height:900),CGSize(width:276,height:750)),
+    ("large",CGSize(width:1920,height:1080),CGSize(width:350,height:700)),
+    ("standard",CGSize(width:900,height:900),CGSize(width:350,height:700)),
+    ("short",CGSize(width:1280,height:700),CGSize(width:316,height:626)),
+    ("narrow",CGSize(width:300,height:900),CGSize(width:276,height:700)),
     ("minimum",CGSize(width:250,height:400),CGSize(width:265,height:440)),
-    ("invalid",CGSize(width:CGFloat.nan,height:CGFloat.infinity),CGSize(width:304,height:750))
+    ("invalid",CGSize(width:CGFloat.nan,height:CGFloat.infinity),CGSize(width:350,height:700))
 ] {
     test("window-layout/\(name)") {
         try expect(MirrorWindowLayout.preferredSize(visible:visible)==expected,"incorrect compact window size")
@@ -298,7 +298,7 @@ for (name,visible,expected) in [
 }
 test("window-layout/wider-shorter-default-preserves-aspect") {
     let window=MirrorWindowLayout.defaultSize
-    try expect(window.width==304 && window.height==750,"requested window dimensions")
+    try expect(window.width==350 && window.height==700,"requested window dimensions")
     let stage=CGRect(x:0,y:0,width:window.width-2*MirrorWindowLayout.stageSidePadding,height:window.height-140)
     let image=PhoneStageLayout.screen(in:stage)
     try expect(stage.contains(image) && image.height>0 && abs(image.width/image.height-390.0/844.0)<0.000001,"portrait stretched or cropped")
