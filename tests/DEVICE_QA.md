@@ -185,3 +185,7 @@ A release is not considered hardware-validated until these results are recorded.
 ## v2.1.9 installer metadata and compact frame
 
 - Select IPA offline; Rename IPA is labeled and changes only filename, no overwrite or managed-library rename. Check Apple Account opens Xcode and Team / Key selects a valid identity without collecting credentials. Sign a legitimate test IPA with explicit custom ID, version and build; original bytes unchanged, signed plist and device metadata match, custom ID replacement checks identity. Test conflicting clone/custom ID, malformed values, already-signed install, managed renewal and duplicate preservation of edits. On macOS test compact 328 × 760 default, short displays, dark/light, corner fit, rotation, fullscreen, mini mode and aspect-locked diagonal resizing; no cropping or toolbar overlap. Real device and account validation required.
+
+## v2.1.10 hairline mirroring frame
+
+- Update from the v5 saved frame; confirm the new default is 294 × 760 points or display-clamped, and first portrait geometry fits the untouched window once. Verify manual resize, saved v6 frame, mini mode, rotation, full screen, short display and minimum 264-point width. Check 1-point decorative bezel, no extra accent outline or phone shadow, all dock/header actions visible, exact video aspect and corner hit-testing. Intentional letterboxing is allowed when the minimum control width or available display prevents an exact fit. No change to IPA signing or renewal.

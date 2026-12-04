@@ -53,22 +53,42 @@ struct HEVCConfig {
     }
 }
 func normalizedRotation(_ degrees: Int) -> Int { let d = (degrees%360+360)%360; return [0,90,180,270].contains(d) ? d : 0 }
-// Window sizing is independent of device orientation and display pixel density.
+// Fit a compact portrait window while reserving enough width for every control.
 struct MirrorWindowLayout {
-    static let defaultSize=CGSize(width:328,height:760)
-    static let minimumSize=CGSize(width:328,height:440)
+    static let defaultSize=CGSize(width:294,height:760)
+    static let minimumSize=CGSize(width:264,height:440)
+    static let stageSidePadding:CGFloat=1
+    static let dockButtonSize:CGFloat=30
+    static let dockSpacing:CGFloat=3
+    static let dockContentWidth:CGFloat=7*dockButtonSize+2+8*dockSpacing
+    static let dockWidth:CGFloat=dockContentWidth+12
+    static let quickButtonWidth:CGFloat=78
     static func preferredSize(visible:CGSize)->CGSize {
         let w=visible.width.isFinite && visible.width>0 ? visible.width-24:defaultSize.width
         let h=visible.height.isFinite && visible.height>0 ? visible.height-74:defaultSize.height
-        return CGSize(width:min(defaultSize.width,max(minimumSize.width,w)),
-                      height:min(defaultSize.height,max(minimumSize.height,h)))
+        let height=min(defaultSize.height,max(minimumSize.height,h))
+        let portrait=PhoneStageLayout.defaultSize
+        let preferredWidth=ceil(defaultSize.width-(defaultSize.height-height)*portrait.width/portrait.height)
+        return CGSize(width:max(minimumSize.width,min(preferredWidth,w)),height:height)
+    }
+    // Use the actual available stage, not the already aspect-fitted video
+    // height. Include the outer padding once; preserve the whole source frame.
+    static func fittedWidth(stageHeight:CGFloat,size:CGSize=PhoneStageLayout.defaultSize,rotation:Int=0,visibleWidth:CGFloat)->CGFloat? {
+        guard stageHeight.isFinite,stageHeight>2*PhoneStageLayout.inset,
+              visibleWidth.isFinite,visibleWidth>0,
+              size.width.isFinite,size.height.isFinite,size.width>0,size.height>0 else{return nil}
+        let r=normalizedRotation(rotation),side=r==90 || r==270
+        let ratio=side ? size.height/size.width:size.width/size.height
+        let width=ceil((stageHeight-2*PhoneStageLayout.inset)*ratio+2*(PhoneStageLayout.inset+stageSidePadding))
+        guard width.isFinite else{return nil}
+        return max(minimumSize.width,min(width,visibleWidth-20))
     }
 }
 // Shared point-based viewport for the live image, exterior phone shell and
 // disconnected placeholder. The bezel is outside the rectangular image.
 struct PhoneStageLayout {
-    static let inset:CGFloat = 6
-    static let bezel:CGFloat = 3
+    static let inset:CGFloat = 2
+    static let bezel:CGFloat = 1
     static let defaultSize=CGSize(width:390,height:844)
     static func screen(in bounds:CGRect, size:CGSize=defaultSize, rotation:Int=0)->CGRect {
         guard bounds.origin.x.isFinite,bounds.origin.y.isFinite,

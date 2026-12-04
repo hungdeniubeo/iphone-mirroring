@@ -1,3 +1,7 @@
+# 2.1.10
+
+- Hairline mirroring frame: 1-point phone bezel, 2-point screen inset, 1-point outer side padding; remove redundant colored outer outline and decorative phone shadow. Narrower header/dock retain all existing actions; portrait default 294 × 760 points, minimum width 264. Fit Window to iPhone uses actual stage height, with one automatic portrait fit for a new untouched saved-frame slot. Preserve rectangular video, touch mapping, proportional resize and saved user sizes. Signing and device operations are unchanged.
+
 # 2.1.9
 
 - Reorganize IPA Installer into file, USB device/Apple Account, signing metadata, and install controls. Explicit Rename IPA button, Xcode account entry, Team / Key setup, editable display name, destination Bundle ID, version and build. Preserve overrides across managed renewals and duplicates; validate before signing, check custom-ID replacement identity, never alter the source archive except an explicit filename rename. No separate account-password storage or private login implementation.
