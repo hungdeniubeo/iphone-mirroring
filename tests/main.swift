@@ -60,20 +60,52 @@ test("manager-filter/empty-source") {
     try expect(ManagerApp.filtered([],query:"notes").isEmpty,"empty source unexpectedly matched")
 }
 
-test("memory-monitor/largest-observed-footprint") {
-    let bytes=Data(#"{"deviceID":"sample","processes":[{"memory":42},{"memory":512},{"memory":null},{"memory":-1},{}]}"#.utf8)
-    let result=try JSONDecoder().decode(MemoryMonitorSnapshot.self,from:bytes)
-    try expect(result.largestFootprint==512,"wrong sampled footprint")
+test("performance/sustained-congestion-and-recovery") {
+    var policy=SmartPerformancePolicy()
+    for _ in 0..<2 {policy.observe(eligible:true,congested:true)}
+    try expect(!policy.constrained,"adapted too early")
+    policy.observe(eligible:true,congested:true)
+    try expect(policy.mode(enabled:true,manual:false,recording:false) == .adaptive,"did not adapt")
+    for _ in 0..<7 {policy.observe(eligible:true,congested:false)}
+    try expect(policy.constrained,"restored too early")
+    policy.observe(eligible:true,congested:false)
+    try expect(!policy.constrained,"did not restore")
 }
-test("memory-monitor/no-metrics") {
-    let result=try JSONDecoder().decode(MemoryMonitorSnapshot.self,from:Data(#"{"processes":[{},{"memory":null},{"memory":-2}]}"#.utf8))
-    try expect(result.largestFootprint==nil,"missing metric treated as free RAM")
+test("performance/idle-and-intermittent-congestion") {
+    var policy=SmartPerformancePolicy()
+    for _ in 0..<30 {policy.observe(eligible:true,congested:true);policy.observe(eligible:true,congested:false)}
+    try expect(!policy.constrained,"intermittent load caused mode change")
+    for _ in 0..<30 {policy.observe(eligible:true,congested:false)}
+    try expect(!policy.constrained,"idle incorrectly treated as congestion")
 }
-test("memory-monitor/malformed-payload") {
-    do {
-        _ = try JSONDecoder().decode(MemoryMonitorSnapshot.self,from:Data(#"{"processes":[{"memory":"unknown"}]}"#.utf8))
-        throw TestFailure(description:"accepted invalid memory metric")
-    } catch is DecodingError {}
+test("performance/manual-recording-and-disconnect") {
+    var policy=SmartPerformancePolicy()
+    for _ in 0..<3 {policy.observe(eligible:true,congested:true)}
+    try expect(policy.mode(enabled:false,manual:false,recording:false) == .balanced,"off did not override")
+    try expect(policy.mode(enabled:true,manual:false,recording:true) == .balanced,"adaptive changed recording policy")
+    try expect(policy.mode(enabled:true,manual:true,recording:true) == .manual,"manual override lost")
+    policy.observe(eligible:false,congested:true)
+    try expect(!policy.constrained,"stale adaptation after unavailable session")
+}
+test("performance/queue-bounds") {
+    try expect(VideoQueueMode.balanced.maximumPending==5 && VideoQueueMode.adaptive.maximumPending==4 && VideoQueueMode.manual.maximumPending==2,"queue limits")
+    try expect(VideoQueueMode.balanced.maximumAge==0.12 && VideoQueueMode.adaptive.maximumAge==0.09 && VideoQueueMode.manual.maximumAge==0.05,"queue ages")
+}
+test("wire/trim-empty-large-buffer") {
+    var parser=RecordParser()
+    let large=record(0,Array(repeating:7,count:600_000))
+    let result=try parser.append(large)
+    try expect(result.count==1 && result[0].data.count==600_000,"large record lost")
+    try expect(parser.trimIdleStorage(),"idle storage not released")
+    try expect(!parser.trimIdleStorage(),"repeated empty trim")
+    try verifyRecords(try parser.append(record(1,[1,2,3])),[1],[Data([1,2,3])])
+}
+test("wire/trim-preserves-partial-record") {
+    var parser=RecordParser();let large=record(0,Array(repeating:5,count:700_000))
+    let first=try parser.append(large.prefix(600_000))
+    try expect(first.isEmpty && !parser.trimIdleStorage(),"partial record trimmed")
+    try verifyRecords(try parser.append(large.dropFirst(600_000)),[0],[Data(repeating:5,count:700_000)])
+    try expect(parser.trimIdleStorage(),"completed buffer not trimmed")
 }
 
 let payloads = [Data([0,1,2,3]), Data([4,5,6]), Data("{\"rotation\":90}".utf8), Data(), Data([255,0,128])]

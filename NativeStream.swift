@@ -19,6 +19,7 @@ final class NativeAPI {
         self.port=port; self.token=token
         let config=URLSessionConfiguration.ephemeral
         config.httpMaximumConnectionsPerHost=4
+        config.urlCache=nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.connectionProxyDictionary = [:]
         config.timeoutIntervalForRequest=15
@@ -55,6 +56,7 @@ struct VideoGeometry: Equatable {
 }
 struct StreamStats {
     let rx: Double, enqueued: Double, mbps: Double, skipped: Int, wait: Int, width: Int, height: Int
+    let queueMode:VideoQueueMode, bufferTrims:Int
 }
 
 // Separate authenticated PCM HTTP reader and native player. Bound queued
@@ -422,7 +424,11 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
     private var statsTimer:DispatchSourceTimer?
     private var recorder:HEVCRecorder?, recordingID:UUID?
     private var recordingAudio:NativeAudio?
-    private var lowLatency=false
+    private var lowLatency=false,smartPerformance=true
+    private var performance=SmartPerformancePolicy(),peakPending=0,expiredQueue=false
+    private var nextBufferTrim:TimeInterval=0,bufferTrims=0
+    private var queueMode:VideoQueueMode {performance.mode(enabled:smartPerformance,manual:lowLatency,recording:recordingID != nil)}
+    private func resetPerformance(){performance.reset();peakPending=0;expiredQueue=false}
     var onGeometry:((VideoGeometry)->Void)?
     var onStatus:((String,Bool)->Void)?
     var onBridgeRecovery:((String)->Void)?
@@ -432,6 +438,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
         self.api=api;self.layer=layer
         super.init()
         let config=URLSessionConfiguration.ephemeral
+        config.urlCache=nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.connectionProxyDictionary = [:]
         config.timeoutIntervalForRequest=90
@@ -449,13 +456,18 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
         guard let self=self,self.running,!self.escalated,self.hasSample else{return}
         self.retry(reason)
     } }
-    func setLowLatency(_ enabled:Bool){queue.async{[weak self] in self?.lowLatency=enabled}}
+    func setLowLatency(_ enabled:Bool){queue.async{[weak self] in
+        guard let self=self else{return};self.lowLatency=enabled;self.resetPerformance()
+    }}
+    func setSmartPerformance(_ enabled:Bool){queue.async{[weak self] in
+        guard let self=self else{return};self.smartPerformance=enabled;self.resetPerformance()
+    }}
     func startRecording(url:URL,completion:@escaping (URL?,String)->Void){
         queue.async { [self] in
             guard running,hasSample,format != nil,recordingID==nil else {
                 DispatchQueue.main.async {completion(nil,"Connect a live iPhone and finish any previous recording first")};return
             }
-            let id=UUID();recordingID=id
+            let id=UUID();recordingID=id;resetPerformance()
             let capture=HEVCRecorder(url:url){[weak self] file,message in
                 guard let self=self else{DispatchQueue.main.async{completion(file,message)};return}
                 self.queue.async {
@@ -483,7 +495,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
         finishRecording("USB stream closed")
         running=false;generation+=1;firstDeadline?.cancel();firstDeadline=nil;configTask?.cancel();task?.cancel();task=nil
         lastRecordAt=nil;pausedSince=nil;recoverySince=nil;keyRequests=0
-        statsTimer?.cancel();statsTimer=nil;pending.removeAll();session.invalidateAndCancel();layer.flushAndRemoveImage()
+        statsTimer?.cancel();statsTimer=nil;pending.removeAll();parser.reset();resetPerformance();session.invalidateAndCancel();layer.flushAndRemoveImage()
     } }
     private func startStats() {
         let timer=DispatchSource.makeTimerSource(queue:queue)
@@ -507,8 +519,18 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
                 }
             }
         }
+        // Reuse the existing stats timer. No phone telemetry, extra timer,
+        // forced decoder flush, input command or restart is needed.
+        let live=running && !escalated && task != nil && hasSample && pausedSince==nil && recoverySince==nil
+        let eligible=smartPerformance && live && recordingID==nil
+        performance.observe(eligible:eligible && !lowLatency,congested:peakPending>=3 || expiredQueue)
+        peakPending=pending.count;expiredQueue=false
+        if eligible,pending.isEmpty,now>=nextBufferTrim {
+            nextBufferTrim=now+30
+            if parser.trimIdleStorage(){bufferTrims+=1}
+        }
         let dims=format.map { CMVideoFormatDescriptionGetDimensions($0) }
-        let stats=StreamStats(rx:Double(rx)/dt,enqueued:Double(sent)/dt,mbps:Double(bytes)*8/1_000_000/dt,skipped:skipped,wait:pending.count,width:Int(dims?.width ?? 0),height:Int(dims?.height ?? 0))
+        let stats=StreamStats(rx:Double(rx)/dt,enqueued:Double(sent)/dt,mbps:Double(bytes)*8/1_000_000/dt,skipped:skipped,wait:pending.count,width:Int(dims?.width ?? 0),height:Int(dims?.height ?? 0),queueMode:queueMode,bufferTrims:bufferTrims)
         rx=0;sent=0;bytes=0;skipped=0;lastStats=now
         DispatchQueue.main.async { [weak self] in self?.onStats?(stats) }
     }
@@ -517,7 +539,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
         finishRecording("Stream reconnected")
         generation+=1;let g=generation
         firstDeadline?.cancel();configTask?.cancel();task?.cancel();task=nil
-        parser.reset();pending.removeAll();format=nil;display=nil;rotation=0;waitingKey=true;hasSample=false;recoverySince=nil;lastGeometry=nil
+        parser.reset();pending.removeAll();resetPerformance();format=nil;display=nil;rotation=0;waitingKey=true;hasSample=false;recoverySince=nil;lastGeometry=nil
         lastRecordAt=nil;pausedSince=nil;keyRequests=0;lastPLI = -100
         layer.flush();status("Connecting to USB iPhone…",false)
         configTask=api.send("/codec",timeout:12) { [weak self] result in
@@ -538,7 +560,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
         guard running,!escalated else{return}
         finishRecording("USB connection interrupted")
         generation+=1;let g=generation;firstDeadline?.cancel();firstDeadline=nil;configTask?.cancel();task?.cancel();task=nil
-        pending.removeAll();waitingKey=true;hasSample=false;recoverySince=nil;pausedSince=nil;lastRecordAt=nil;keyRequests=0
+        pending.removeAll();parser.reset();resetPerformance();waitingKey=true;hasSample=false;recoverySince=nil;pausedSince=nil;lastRecordAt=nil;keyRequests=0
         let now=ProcessInfo.processInfo.systemUptime
         recovery.failed(at:now)
         DispatchQueue.main.async{[weak self] in self?.onRecovery?(reason)}
@@ -630,11 +652,11 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
             }
             if rec.type==2 {pending.removeAll();waitingKey=true;layer.flush()}
             if waitingKey && rec.type==1 && pending.isEmpty {skipped+=1;requestKey();return}
-            if pending.count >= (lowLatency ? 2:5) {
+            if pending.count >= queueMode.maximumPending {
                 skipped+=pending.count;pending.removeAll();waitingKey=true
                 if rec.type==1 {skipped+=1;requestKey();return}
             }
-            pending.append(Pending(record:rec,time:ProcessInfo.processInfo.systemUptime));drain()
+            pending.append(Pending(record:rec,time:ProcessInfo.processInfo.systemUptime));peakPending=max(peakPending,pending.count);drain()
         default: break
         }
     }
@@ -649,8 +671,10 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
     private func drain() {
         guard running,!pending.isEmpty else{return}
         let now=ProcessInfo.processInfo.systemUptime
-        let maximumAge=lowLatency ? 0.05:0.12
-        if now-pending[0].time>maximumAge || layer.status == .failed {
+        let maximumAge=queueMode.maximumAge
+        let expired=now-pending[0].time>maximumAge
+        if expired || layer.status == .failed {
+            if expired && layer.status != .failed {expiredQueue=true}
             if let key=pending.lastIndex(where:{$0.record.type != 1}),now-pending[key].time<maximumAge {
                 skipped+=key;pending.removeFirst(key);waitingKey=true;layer.flush()
             } else {skipped+=pending.count;pending.removeAll();waitingKey=true;requestKey();return}

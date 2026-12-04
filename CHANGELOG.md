@@ -1,3 +1,9 @@
+# 2.1.14
+
+- Replace background iPhone RAM polling with silent Mac-side video queue adaptation based on sustained congestion. Return to balanced mode after calm samples; preserve manual Low Latency and suspend automatic changes while recording or recovering.
+- Release unused large parser storage periodically without discarding partial records; disable local HTTP caching for the video/API sessions. Show queue mode and buffer-trim counts in tooltips and Stream Diagnostics.
+- Replace the RAM chip with a matching outline speedometer. Keep the circular Home, camera, other controls, existing USB and IPA workflows. No app closures, iPhone restart or system-wide RAM purge. Measured performance improvements and real-device validation remain unverified.
+
 # 2.1.13
 
 - Replace the Refresh RAM dialog with a silent, default-enabled, user-toggleable read-only Auto Memory Monitor. Sample the existing authenticated process telemetry no more than once per minute while connected and idle of guarded device operations; show the largest observed footprint in a tooltip, not total memory or reclaimed RAM. Cancel stale samples and suppress popups; never restart the phone, close apps or force memory pressure. Use a custom eight-glyph rounded outline dock icon set with native template rendering and a neutral circular Home button. Preserve all other actions, layout, screenshots and signing operations.

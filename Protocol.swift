@@ -11,9 +11,16 @@ struct StreamRecord { let type: UInt8; let data: Data }
 struct RecordParser {
     private var buffer = Data()
     private var cursor = 0
-    mutating func reset() { buffer.removeAll(keepingCapacity: false); cursor = 0 }
+    private var storageHighWater = 0
+    mutating func reset() { buffer = Data(); cursor = 0; storageHighWater = 0 }
+    // Release only unused storage. A partial record must survive maintenance.
+    // High-water size is not an RSS or reclaimed-memory measurement.
+    mutating func trimIdleStorage() -> Bool {
+        guard buffer.isEmpty, cursor == 0, storageHighWater >= 512 * 1024 else{return false}
+        reset();return true
+    }
     mutating func append(_ data: Data) throws -> [StreamRecord] {
-        buffer.append(data)
+        buffer.append(data);storageHighWater=max(storageHighWater,buffer.count)
         var records: [StreamRecord] = []
         while buffer.count - cursor >= 4 {
             let i = buffer.startIndex + cursor
@@ -225,12 +232,31 @@ struct PCMRecordParser {
 }
 
 
-// A passive sample of the existing process telemetry, not total device RAM
-// or a claim of memory reclaimed. Discard process names and device identifiers.
-struct MemoryMonitorSnapshot:Decodable {
-    struct Process:Decodable {let memory:Int64?}
-    let processes:[Process]
-    var largestFootprint:Int64? {processes.compactMap{$0.memory}.filter{$0>=0}.max()}
+// Local display queue only. Explicit Low Latency always takes precedence.
+// Adapt only to observed congestion, never to low FPS or idle content.
+enum VideoQueueMode:String {
+    case balanced="Balanced", adaptive="Adaptive", manual="Manual low latency"
+    var maximumPending:Int {switch self {case .balanced:return 5;case .adaptive:return 4;case .manual:return 2}}
+    var maximumAge:TimeInterval {switch self {case .balanced:return 0.12;case .adaptive:return 0.09;case .manual:return 0.05}}
+}
+struct SmartPerformancePolicy {
+    private(set) var constrained=false
+    private var pressure=0,calm=0
+    mutating func reset(){constrained=false;pressure=0;calm=0}
+    mutating func observe(eligible:Bool,congested:Bool){
+        guard eligible else{reset();return}
+        if congested {
+            calm=0;pressure=min(3,pressure+1)
+            if pressure>=3{constrained=true}
+        } else {
+            pressure=0;calm=min(8,calm+1)
+            if calm>=8{constrained=false}
+        }
+    }
+    func mode(enabled:Bool,manual:Bool,recording:Bool)->VideoQueueMode {
+        if manual{return .manual}
+        return enabled && !recording && constrained ? .adaptive:.balanced
+    }
 }
 
 // Manual, in-memory touch macro. No keyboard, clipboard or background capture.
