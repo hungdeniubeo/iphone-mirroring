@@ -463,7 +463,51 @@ async def capture_performance(server,timeout=15):
             return 503,b'performance telemetry unavailable'
 
 
-def install_patch(module, token, port, parent=0):
+async def scan_usb_serials():
+    from pymobiledevice3.usbmux import list_devices
+    devices = await asyncio.wait_for(list_devices(), 3)
+    return {d.serial for d in devices if d.is_usb}
+
+
+class USBPresence:
+    """Two consecutive successful enumerations; errors are not detach evidence."""
+    def __init__(self, serial):
+        self.serial = serial.casefold()
+        self.misses = 0
+
+    def absent(self, serials):
+        if serials is None or self.serial in {s.casefold() for s in serials}:
+            self.misses = 0
+        else:
+            self.misses = min(2, self.misses + 1)
+        return self.misses >= 2
+
+
+async def watch_usb_presence(server, serial, status_file, scan=None, interval=1.0):
+    # Host-only USB enumeration, not a device RPC or a video/FPS test.
+    scan = scan or scan_usb_serials
+    presence = USBPresence(serial) if serial else None
+    while not server._device_disconnected.is_set():
+        if presence is not None:
+            try:
+                serials = await scan()
+            except Exception:
+                serials = None
+            if presence.absent(serials):
+                LOG.warning('USB device absent in two successful scans; ending stale session')
+                server._device_disconnected.set()
+                server._broadcast_device_silent(True)
+                break
+        try:
+            await asyncio.wait_for(server._device_disconnected.wait(), timeout=interval)
+        except TimeoutError:
+            pass
+    # Upstream can also signal a dead tunnel before USB enumeration changes.
+    setup_status(status_file, 'usb-lost', 'USB connection lost. Reconnecting automatically...')
+    LOG.info('USB session lost; automatic recovery requested')
+
+
+def install_patch(module, token, port, parent=0, status_file=None):
     cls = module.ScreenStreamServer
     orig_init, orig_serve, orig_refuse = cls.__init__, cls.serve, cls._refuse_request
     orig_fresh = getattr(cls, "_ensure_fresh_stream", None)
@@ -589,13 +633,21 @@ def install_patch(module, token, port, parent=0):
                     os.kill(os.getpid(),signal.SIGINT)
                     return
         task = asyncio.create_task(monitor()) if parent > 1 else None
+        usb_task = None
+        if status_file:
+            serial = getattr(getattr(self, '_rsd', None), 'udid', None)
+            usb_task = asyncio.create_task(watch_usb_presence(self, serial, status_file))
         try:
             return await orig_serve(self,*args,**kwargs)
         finally:
-            if task:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+            # Report a real upstream disconnect even if teardown won the race.
+            if status_file and self._device_disconnected.is_set():
+                setup_status(status_file, 'usb-lost', 'USB connection lost. Reconnecting automatically...')
+            for worker in (task, usb_task):
+                if worker:
+                    worker.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await worker
     cls.__init__, cls._refuse_request, cls.serve = init, refuse, serve
     cls._serve_connection = namespace['_serve_connection']
     if orig_fresh is not None:
@@ -644,6 +696,8 @@ async def prepare_ddi(udid, args):
                                                stderr=asyncio.subprocess.STDOUT)
     task = asyncio.create_task(proc.communicate())
     deadline = time.monotonic() + 1200
+    presence = USBPresence(udid)
+    next_scan = time.monotonic()
     try:
         while not task.done():
             if args.parent > 1:
@@ -653,16 +707,24 @@ async def prepare_ddi(udid, args):
                     raise SystemExit('Viewer closed')
             if time.monotonic() >= deadline:
                 setup_status(args.status_file, 'blocked', 'Developer Disk Image setup timed out. Check Internet and click Reconnect.')
-                return False
+                return 'blocked'
+            if time.monotonic() >= next_scan:
+                next_scan = time.monotonic() + 1
+                try:
+                    serials = await scan_usb_serials()
+                except Exception:
+                    serials = None
+                if presence.absent(serials):
+                    LOG.info('USB detached during developer setup; waiting for the same iPhone')
+                    return 'detached'
             await asyncio.wait({task}, timeout=0.5)
         output, _ = await task
         text = output.decode('utf-8', errors='replace')
         if text:
             print(text, flush=True)
         if proc.returncode != 0:
-            setup_status(args.status_file, 'blocked', mount_failure(text))
-            return False
-        return True
+            return await classify_mount_result(udid, text)
+        return 'ready'
     finally:
         if proc.returncode is None:
             with contextlib.suppress(ProcessLookupError):
@@ -676,23 +738,70 @@ async def prepare_ddi(udid, args):
                     await task
 
 
-async def select_usb(status_file=None):
-    from pymobiledevice3.usbmux import list_devices
+async def classify_mount_result(udid, output):
+    # Actionable Developer Mode failures must never turn into a retry loop.
+    if 'Developer Mode required' in mount_failure(output):
+        return 'developer-mode'
+    try:
+        serials = await scan_usb_serials()
+    except Exception:
+        return 'retry'
+    if udid.casefold() not in {s.casefold() for s in serials}:
+        return 'detached'
+    return 'retry'
+
+
+async def select_usb(status_file=None, expected=None, scan=None, interval=0.6):
+    scan = scan or scan_usb_serials
     last = None
+    candidate = None
     while True:
         try:
-            devices = await asyncio.wait_for(list_devices(), 5)
-            serials = sorted({d.serial for d in devices if d.is_usb})
-            if len(serials) == 1:
-                return serials[0]
-            message = 'Connect and trust exactly one USB iPhone; found %d.' % len(serials)
+            serials = sorted(await scan())
+            if len(serials) == 1 and (expected is None or serials[0].casefold() == expected.casefold()):
+                if candidate == serials[0]:
+                    return candidate
+                candidate = serials[0]
+                message = 'USB detected; checking connection stability.'
+            else:
+                candidate = None
+                message = ('Waiting for the previously selected USB iPhone.' if expected
+                           else 'Connect and trust exactly one USB iPhone; found %d.' % len(serials))
         except Exception as exc:
+            candidate = None
             message = 'Waiting for USB service (%s)' % type(exc).__name__
         if message != last:
             print(message, flush=True)
             setup_status(status_file, 'waiting', 'Waiting for iPhone. ' + message)
             last = message
-        await asyncio.sleep(2.0)
+        await asyncio.sleep(interval)
+
+
+async def prepare_usb(args):
+    # Keep the selected serial within this setup attempt. Repeated brief cable
+    # loss does not exhaust the failure budget or require a manual reconnect.
+    udid = None
+    failures = 0
+    while True:
+        udid = await select_usb(args.status_file, expected=udid)
+        result = await prepare_ddi(udid, args)
+        if result == 'ready':
+            return udid
+        if result == 'developer-mode':
+            setup_status(args.status_file, 'blocked', mount_failure('Developer Mode is disabled'))
+            return None
+        if result == 'blocked':
+            return None
+        if result == 'detached':
+            failures = 0
+            setup_status(args.status_file, 'waiting', 'Waiting for iPhone. USB interrupted during setup; automatic retry.')
+        else:
+            failures += 1
+            if failures >= 3:
+                setup_status(args.status_file, 'blocked', mount_failure(''))
+                return None
+            setup_status(args.status_file, 'waiting', 'Waiting for iPhone. Developer setup interrupted; retrying automatically.')
+        await asyncio.sleep(min(4, 0.6 * 2 ** failures))
 
 
 def main():
@@ -712,7 +821,7 @@ def main():
     token = os.environ.pop('MIRROR_TOKEN','')
     if not args.check and len(token)<32:
         raise SystemExit('Start through the native app.')
-    install_patch(screen_stream, token or 'preflight-only', args.port, args.parent)
+    install_patch(screen_stream, token or 'preflight-only', args.port, args.parent, args.status_file)
     if args.check:
         # Import the same CLI and USB discovery entrypoints used at runtime.
         # No device is accessed and no service is started by this preflight.
@@ -735,7 +844,7 @@ def main():
         try: sock.bind(('127.0.0.1',args.port))
         except OSError: raise SystemExit('Port already in use; quit the old viewer.')
     async def wait_usb():
-        task = asyncio.create_task(select_usb(args.status_file))
+        task = asyncio.create_task(prepare_usb(args))
         try:
             while not task.done():
                 if args.parent > 1:
@@ -751,7 +860,7 @@ def main():
                 with contextlib.suppress(asyncio.CancelledError): await task
     setup_status(args.status_file, 'waiting', 'Waiting for one unlocked, trusted USB iPhone.')
     udid=asyncio.run(wait_usb())
-    if not asyncio.run(prepare_ddi(udid, args)):
+    if udid is None:
         return SETUP_BLOCKED
     setup_status(args.status_file, 'stream', 'Developer services ready. Starting USB mirroring...')
     connection=['--tunnel',f'{udid}:49151'] if args.kernel else ['--userspace','--udid',udid]

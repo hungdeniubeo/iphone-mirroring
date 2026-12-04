@@ -1,3 +1,9 @@
+# 2.1.15
+
+- Detect confirmed USB detach using debounced host enumeration and react immediately to a reported dead tunnel instead of retrying a stale stream. Automatically restart only the Mac bridge; never restart the iPhone.
+- Confirm stable USB discovery, wait for the same selected phone during interrupted developer setup, retry transient setup failures, and shorten bridge restart backoff to 0.8–12 seconds. Keep explicit setup-required states and the existing device-operation and input-session safeguards.
+- Include HTTP stream completion error domain/code in recovery diagnostics. Preserve Smart Performance, UI, screenshots, audio and IPA workflows. Physical USB reliability and recovery time still depend on the cable, port, macOS and iOS; real-device validation is required.
+
 # 2.1.14
 
 - Replace background iPhone RAM polling with silent Mac-side video queue adaptation based on sustained congestion. Return to balanced mode after calm samples; preserve manual Low Latency and suspend automatic changes while recording or recovering.

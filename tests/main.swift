@@ -524,7 +524,7 @@ test("usb-recovery/startup-grace-and-backoff") {
     var r=USBRecoveryBudget()
     for i in 0..<10 {r.failed(at:Double(i));try expect(!r.shouldRestartBridge(at:Double(i)),"allow eager device startup")}
     try expect(r.shouldRestartBridge(at:45),"persistent outage escalates")
-    try expect(r.streamDelay==8 && r.bridgeDelay==60,"bounded delay")
+    try expect(r.streamDelay==8 && r.bridgeDelay==12,"bounded delay")
 }
 test("usb-recovery/short-lived-reconnect") {
     var r=USBRecoveryBudget()
@@ -534,7 +534,15 @@ test("usb-recovery/short-lived-reconnect") {
     try expect(r.failures==4 && r.shouldRestartBridge(at:45),"rapid HID failures must not reset recovery budget")
     r.ready(at:50);r.ready(at:80);r.failed(at:110)
     try expect(r.failures==1 && !r.shouldRestartBridge(at:110),"reset after one minute of continuous health")
-    try expect(r.streamDelay==0.6 && r.bridgeDelay==2,"fresh recovery")
+    try expect(r.streamDelay==0.6 && r.bridgeDelay==0.8,"fresh recovery")
+}
+test("usb-recovery/bridge-retry-is-quick-and-bounded") {
+    var r=USBRecoveryBudget()
+    r.failed(at:0)
+    try expect(r.bridgeDelay==0.8,"first restart delay")
+    for i in 1...20 {r.failed(at:Double(i));try expect(r.bridgeDelay<=12,"excessive restart delay")}
+    r.ready(at:30);r.failed(at:90)
+    try expect(r.bridgeDelay==0.8,"healthy session did not reset backoff")
 }
 print("Swift protocol: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }

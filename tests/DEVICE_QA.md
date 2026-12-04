@@ -209,3 +209,8 @@ A release is not considered hardware-validated until these results are recorded.
 ## v2.1.14 Smart Performance
 
 - Compare identical 10-minute mirroring sessions with Smart Performance off/on; record Mac RSS, queue depth, skipped access units and end-to-end latency. Confirm idle video alone does not trigger adaptation, transient congestion does not change mode, sustained congestion adapts and calm samples restore balanced mode. Check manual Low Latency precedence, recording/recovery suspension, preference persistence and the speedometer toggle with no popup or device restart. Check that partial wire records survive buffer trimming. No performance gain or hardware validation is implied by portable tests.
+
+## v2.1.15 USB recovery
+
+- Briefly disconnect/reconnect the same USB iPhone repeatedly, including during developer setup, while playing a game, and during touch/keyboard input. Verify automatic recovery without replaying old commands, restarting the phone, or overlapping bridge processes. Record measured outage duration and diagnostics; do not claim uninterrupted video during physical link loss.
+- Verify a single missing USB scan or enumeration error does not end a live session; two successful absent scans or a confirmed tunnel loss do. Test multiple phones, prolonged unplug, explicit Developer Mode required, repeated mount failures, and disconnection during a device operation. Verify no automatic retry of an IPA write and no change to Smart Performance or the UI.

@@ -556,7 +556,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
             }
         }
     }
-    private func retry(_ reason:String) {
+    private func retry(_ reason:String,bridgeLost:Bool=false) {
         guard running,!escalated else{return}
         finishRecording("USB connection interrupted")
         generation+=1;let g=generation;firstDeadline?.cancel();firstDeadline=nil;configTask?.cancel();task?.cancel();task=nil
@@ -564,7 +564,8 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
         let now=ProcessInfo.processInfo.systemUptime
         recovery.failed(at:now)
         DispatchQueue.main.async{[weak self] in self?.onRecovery?(reason)}
-        if recovery.shouldRestartBridge(at:now) {
+        // A confirmed dead device/tunnel cannot recover by retrying /codec.
+        if bridgeLost || recovery.shouldRestartBridge(at:now) {
             escalated=true;status("Reconnecting USB bridge…",false)
             DispatchQueue.main.async{[weak self] in self?.onBridgeRecovery?(reason)}
             return
@@ -618,7 +619,9 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
         catch {retry("Video format: \(error.localizedDescription)")}
     }
     func urlSession(_ session:URLSession,task ended:URLSessionTask,didCompleteWithError error:Error?) {
-        guard running,ended===task else{return};retry("USB stream ended")
+        guard running,ended===task else{return}
+        let detail=(error as NSError?).map{" (\($0.domain) \($0.code))"} ?? " (EOF)"
+        retry("USB stream ended"+detail)
     }
     private func process(_ rec:StreamRecord) throws {
         switch rec.type {
@@ -627,7 +630,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
             if let j=try JSONSerialization.jsonObject(with:rec.data) as? [String:Any],let r=j["rotation"] as? Int {if r != rotation {finishRecording("iPhone rotated")};rotation=r;publishGeometry()}
         case 5:
             if let j=try JSONSerialization.jsonObject(with:rec.data) as? [String:Any] {
-                if j["disconnected"] as? Bool == true {retry("iPhone disconnected")}
+                if j["disconnected"] as? Bool == true {retry("iPhone disconnected",bridgeLost:true)}
                 else if j["online"] as? Bool == false {
                     if pausedSince==nil {
                         let now=ProcessInfo.processInfo.systemUptime

@@ -338,7 +338,7 @@ struct USBRecoveryBudget {
         failures>=4 && firstFailure.map{now-$0>=45}==true
     }
     var streamDelay:TimeInterval {min(8,0.6*pow(1.6,Double(max(0,failures-1))))}
-    var bridgeDelay:TimeInterval {min(60,2*pow(1.8,Double(max(0,failures-1))))}
+    var bridgeDelay:TimeInterval {min(12,0.8*pow(1.8,Double(max(0,failures-1))))}
     static func transportExpired(lastRecord:TimeInterval?,now:TimeInterval)->Bool {
         lastRecord.map{now-$0>=20} ?? false
     }

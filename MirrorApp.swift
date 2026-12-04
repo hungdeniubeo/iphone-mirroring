@@ -1079,7 +1079,9 @@ private final class MirrorPhoneStage:NSView {
         if lastSetup?.state==next.state && lastSetup?.message==next.message{return}
         lastSetup=next;setStatus(next.message)
         if next.state=="stream" {
-            setupTimer?.invalidate();setupTimer=nil;stream?.start()
+            stream?.start()
+        }else if next.state=="usb-lost" {
+            requestBridgeRestart("USB device or tunnel disconnected")
         }
     }
     private func setLiveActivity(_ on:Bool) {

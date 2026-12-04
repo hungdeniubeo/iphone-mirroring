@@ -271,6 +271,52 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         old=b"\x00\x00\x00\x02\x04a";new=b"\x00\x00\x00\x02\x04b"
         q.put_nowait(old);q.get_nowait();q.put_nowait(new)
         self.assertEqual(await q.get(),new)
+    async def test_usb_presence_debounces_and_ignores_scan_errors(self):
+        p=bridge.USBPresence('PHONE')
+        for sample in (set(), {'phone'}, set(), None, set()):
+            self.assertFalse(p.absent(sample))
+        self.assertTrue(p.absent({'other'}))
+        self.assertFalse(p.absent({'phone'}))
+
+    async def test_usb_watcher_reports_confirmed_detach(self):
+        s=FakeServer();s._broadcast_device_silent=lambda value:s.calls.append(('silent',value))
+        scan=AsyncMock(side_effect=[set(), {'phone'}, RuntimeError('mux busy'), set(), set()])
+        with patch.object(bridge,'setup_status') as status:
+            await bridge.watch_usb_presence(s,'phone','unused',scan=scan,interval=0.001)
+        self.assertEqual(scan.await_count,5)
+        self.assertTrue(s._device_disconnected.is_set())
+        self.assertEqual(s.calls,[('silent',True)])
+        self.assertEqual(status.call_args.args[1],'usb-lost')
+
+    async def test_usb_select_requires_two_stable_scans_and_same_device(self):
+        scan=AsyncMock(side_effect=[{'other'},{'phone'},{'phone','other'}, {'phone'},RuntimeError('mux busy'),{'phone'},{'phone'}])
+        self.assertEqual(await bridge.select_usb(expected='phone',scan=scan,interval=0),'phone')
+        self.assertEqual(scan.await_count,7)
+
+    async def test_usb_setup_recovers_after_detach_and_transient_failure(self):
+        args=types.SimpleNamespace(status_file=None)
+        select=AsyncMock(return_value='phone');mount=AsyncMock(side_effect=['detached','retry','ready'])
+        with patch.object(bridge,'select_usb',select),patch.object(bridge,'prepare_ddi',mount),patch.object(bridge.asyncio,'sleep',new=AsyncMock()):
+            self.assertEqual(await bridge.prepare_usb(args),'phone')
+        self.assertEqual([c.kwargs['expected'] for c in select.await_args_list],[None,'phone','phone'])
+        self.assertEqual(mount.await_count,3)
+
+    async def test_usb_setup_blocks_actionable_or_persistent_failures(self):
+        args=types.SimpleNamespace(status_file=None)
+        for results in (['developer-mode'],['retry']*3):
+            mount=AsyncMock(side_effect=results)
+            with patch.object(bridge,'select_usb',new=AsyncMock(return_value='phone')),patch.object(bridge,'prepare_ddi',mount),patch.object(bridge.asyncio,'sleep',new=AsyncMock()):
+                self.assertIsNone(await bridge.prepare_usb(args))
+            self.assertEqual(mount.await_count,len(results))
+
+    async def test_usb_mount_classifies_missing_phone(self):
+        with patch.object(bridge,'scan_usb_serials',new=AsyncMock(return_value=set())) as scan:
+            self.assertEqual(await bridge.classify_mount_result('phone','Developer Mode is disabled'),'developer-mode')
+            scan.assert_not_awaited()
+            self.assertEqual(await bridge.classify_mount_result('phone','connection closed'),'detached')
+        with patch.object(bridge,'scan_usb_serials',new=AsyncMock(return_value={'PHONE'})):
+            self.assertEqual(await bridge.classify_mount_result('phone','connection closed'),'retry')
+
     async def test_http_patch(self):
         # Patch a subclass so the original fixture remains available to other tests.
         class Patched(FakeServer):pass
