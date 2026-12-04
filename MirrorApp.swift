@@ -1337,8 +1337,12 @@ private final class MirrorPhoneStage:NSView {
         test("fit-window-preserves-height",abs(fitted.height-740)<1)
         test("fit-window-no-control-overlap",chromeButtons.allSatisfy{!$0.convert($0.bounds,to:root).intersects(phoneStage.convert(phoneStage.screenRect,to:root))})
         test("fit-window-full-rectangular-preview",phoneStage.screenRect==phone.contentRect && abs(phone.contentRect.width/phone.contentRect.height-1248.0/2704.0)<0.0001)
-        // Exercise the actual orientation transition after the layout tests.
+        // Exercise a screen-bounded portrait frame rather than the artificial
+        // 740-point layout fixture, which can exceed a small CI display.
         if !window.styleMask.contains(.resizable){toggleWindowResizing(resizeItem)}
+        window.aspectRatio = .zero
+        window.setContentSize(MirrorWindowLayout.preferredSize(visible:available.size))
+        lockResizeAspectRatio();root.layoutSubtreeIfNeeded();phoneStage.layoutSubtreeIfNeeded()
         let portrait=window.frame
         let landscapeGeometry=VideoGeometry(fullW:2704,fullH:1248,contentW:2704,contentH:1248,rotation:0,deviceRotation:90)
         phoneStage.updateGeometry(landscapeGeometry);adaptWindow(landscapeGeometry)
