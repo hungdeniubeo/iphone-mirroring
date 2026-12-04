@@ -266,6 +266,14 @@ test("phone-stage/slim-frame") {
     try expect(abs(screen.height-616)<0.000001 && screen.width>280,"preview should use available height")
     try expect(MirrorWindowLayout.dockWidth+16==MirrorWindowLayout.minimumSize.width,"dock fits minimum width")
     try expect(3*MirrorWindowLayout.quickButtonWidth+8<=MirrorWindowLayout.dockWidth,"quick buttons fit")
+    let offsets=MirrorWindowLayout.dockOffsets
+    try expect(offsets.count==8 && offsets[3]==0,"Home at exact center")
+    let halfWidths=offsets.indices.map{$0==3 ? MirrorWindowLayout.homeButtonSize/2:MirrorWindowLayout.dockButtonSize/2}
+    try expect(offsets.first! - halfWidths.first! == -MirrorWindowLayout.dockContentWidth/2 && offsets.last!+halfWidths.last! == MirrorWindowLayout.dockContentWidth/2,"balanced dock extents")
+    for i in 1..<offsets.count {
+        try expect(offsets[i]-halfWidths[i]>=offsets[i-1]+halfWidths[i-1]+2,"dock buttons do not overlap")
+    }
+    try expect(68+5*MirrorWindowLayout.headerButtonSize+70+7*MirrorWindowLayout.headerSpacing<=MirrorWindowLayout.minimumSize.width-8,"header fits with screenshot")
 }
 test("window-layout/fit-actual-stage") {
     let size=CGSize(width:1248,height:2704),height:CGFloat=620

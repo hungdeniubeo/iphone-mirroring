@@ -61,8 +61,16 @@ struct MirrorWindowLayout {
     static let stageSidePadding:CGFloat=1
     static let dockButtonSize:CGFloat=24
     static let dockSpacing:CGFloat=2
-    static let dockContentWidth:CGFloat=9*dockButtonSize+1+9*dockSpacing
-    static let dockWidth:CGFloat=dockContentWidth+14
+    static let homeButtonSize:CGFloat=30
+    static let dockInnerOffset:CGFloat=homeButtonSize/2+dockButtonSize/2+4
+    static let dockOuterOffset:CGFloat=dockInnerOffset+3*(dockButtonSize+dockSpacing)
+    // Three controls left of Home, four right. Equal outer margins and a fixed
+    // center independent of stack fitting and the odd-width panel background.
+    static let dockOffsets:[CGFloat]=[-dockOuterOffset,-(dockOuterOffset+dockInnerOffset)/2,-dockInnerOffset,0,dockInnerOffset,dockInnerOffset+dockButtonSize+dockSpacing,dockInnerOffset+2*(dockButtonSize+dockSpacing),dockOuterOffset]
+    static let dockContentWidth:CGFloat=2*dockOuterOffset+dockButtonSize
+    static let dockWidth:CGFloat=dockContentWidth+7
+    static let headerButtonSize:CGFloat=22
+    static let headerSpacing:CGFloat=1
     static let quickButtonWidth:CGFloat=78
     static func preferredSize(visible:CGSize)->CGSize {
         let w=visible.width.isFinite && visible.width>0 ? visible.width-24:defaultSize.width

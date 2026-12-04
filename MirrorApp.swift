@@ -63,6 +63,7 @@ private final class MirrorToolButton: MirrorFrameButton {
     private var hovering = false, pressing = false
     var accent = false
     var primary = false
+    var circular = false
     private func feedback(from opacity:Float) {
         guard isEnabled,!NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,let layer=layer else{return}
         let fade=CABasicAnimation(keyPath:"opacity");fade.fromValue=opacity;fade.toValue=1;fade.duration=0.14
@@ -82,6 +83,11 @@ private final class MirrorToolButton: MirrorFrameButton {
         pressing=true;needsDisplay=true;displayIfNeeded()
         super.mouseDown(with:event)
         pressing=false;needsDisplay=true;feedback(from:0.78)
+        if circular,isEnabled,!NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,let layer=layer {
+            let bounce=CAKeyframeAnimation(keyPath:"transform.scale")
+            bounce.values=[0.92,1.035,1.0];bounce.keyTimes=[0,0.55,1];bounce.duration=0.20
+            layer.add(bounce,forKey:"homePress")
+        }
     }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
     override func draw(_ dirtyRect: NSRect) {
@@ -89,7 +95,15 @@ private final class MirrorToolButton: MirrorFrameButton {
             let tint=accent ? NSColor.controlAccentColor:NSColor.labelColor
             let opacity:CGFloat = isEnabled ? (pressing ? 0.19 : (hovering ? 0.12 : (primary ? 0.065 : 0.10))) : 0.035
             tint.withAlphaComponent(opacity).setFill()
-            NSBezierPath(roundedRect:bounds.insetBy(dx:1,dy:1),xRadius:9,yRadius:9).fill()
+            if circular {
+                let inset:CGFloat=pressing ? 3:1
+                let circle=NSBezierPath(ovalIn:bounds.insetBy(dx:inset,dy:inset))
+                circle.fill()
+                tint.withAlphaComponent(isEnabled ? (pressing ? 0.6:0.36):0.12).setStroke()
+                circle.lineWidth=1;circle.stroke()
+            } else {
+                NSBezierPath(roundedRect:bounds.insetBy(dx:1,dy:1),xRadius:9,yRadius:9).fill()
+            }
         }
         super.draw(dirtyRect)
     }
@@ -405,12 +419,14 @@ private final class MirrorPhoneStage:NSView {
         NSLayoutConstraint.activate([statusStack.leadingAnchor.constraint(equalTo:chip.leadingAnchor,constant:5),statusStack.trailingAnchor.constraint(equalTo:chip.trailingAnchor,constant:-5),statusStack.centerYAnchor.constraint(equalTo:chip.centerYAnchor),chip.heightAnchor.constraint(equalToConstant:24)])
         chip.setContentHuggingPriority(.defaultHigh,for:.horizontal)
         NSLayoutConstraint.activate([chip.widthAnchor.constraint(equalToConstant:68)])
-        let retry=iconButton("Reconnect","arrow.clockwise",#selector(reconnect(_:)),size:26)
-        managerButton=iconButton("App Manager (⌘⇧A)","square.grid.2x2",#selector(showDeviceManager(_:)),size:26)
+        let retry=iconButton("Reconnect","arrow.clockwise",#selector(reconnect(_:)),size:MirrorWindowLayout.headerButtonSize)
+        let capture=iconButton("Capture screenshot (⌘⇧S)","camera.fill",#selector(captureScreenshot(_:)),"capture",size:MirrorWindowLayout.headerButtonSize,fallback:"camera")
+        capture.primary=true;captureButton=capture
+        managerButton=iconButton("App Manager (⌘⇧A)","square.grid.2x2",#selector(showDeviceManager(_:)),size:MirrorWindowLayout.headerButtonSize)
         (managerButton as? MirrorToolButton)?.accent=true
         managerButton.contentTintColor = .controlAccentColor
-        ipaButton=iconButton("IPA Installer (⌘⇧I)","shippingbox",#selector(showIPAInstaller(_:)),size:26)
-        pinButton=iconButton("Keep window on top","pin",#selector(togglePin(_:)),size:26)
+        ipaButton=iconButton("IPA Installer (⌘⇧I)","shippingbox",#selector(showIPAInstaller(_:)),size:MirrorWindowLayout.headerButtonSize)
+        pinButton=iconButton("Keep window on top","pin",#selector(togglePin(_:)),size:MirrorWindowLayout.headerButtonSize)
         let update=MirrorToolButton(title:"Update",target:self,action:#selector(checkUpdate(_:)))
         update.accent=true;update.wantsLayer=true;update.isBordered=false;update.contentTintColor = .controlAccentColor
         updateButton=update
@@ -424,32 +440,36 @@ private final class MirrorPhoneStage:NSView {
         updateButton.translatesAutoresizingMaskIntoConstraints=false
         NSLayoutConstraint.activate([updateButton.widthAnchor.constraint(equalToConstant:70),updateButton.heightAnchor.constraint(equalToConstant:26)])
         let spacer=NSView();spacer.setContentHuggingPriority(.defaultLow,for:.horizontal)
-        let header=NSStackView(views:[chip,spacer,retry,pinButton,ipaButton,managerButton,updateButton])
-        header.orientation = .horizontal;header.alignment = .centerY;header.spacing=2
+        let header=NSStackView(views:[chip,spacer,retry,capture,pinButton,ipaButton,managerButton,updateButton])
+        header.orientation = .horizontal;header.alignment = .centerY;header.spacing=MirrorWindowLayout.headerSpacing
         header.translatesAutoresizingMaskIntoConstraints=false
         header.heightAnchor.constraint(equalToConstant:28).isActive=true
 
-        let home=control("Home","home","house.fill")
+        let home=iconButton("Home","house.fill",#selector(hardware(_:)),"home",size:MirrorWindowLayout.homeButtonSize,fallback:"house")
+        home.circular=true;home.accent=true;home.primary=true;home.contentTintColor = .controlAccentColor
+        controlButtons.append(home)
         let lock=control("Lock","lock","lock.fill")
         appSwitcherButton=iconButton("App Switcher · swipe app cards up to close","rectangle.on.rectangle",#selector(openAppSwitcher(_:)),"app-switcher",size:MirrorWindowLayout.dockButtonSize,fallback:"square.stack")
         controlButtons.append(appSwitcherButton)
         rotateButton=iconButton("Rotate right","iphone.landscape",#selector(rotateRight(_:)),"rotate",size:MirrorWindowLayout.dockButtonSize,fallback:"rotate.right")
         clipboardButton=iconButton("Clipboard and Unicode text","doc.on.clipboard",#selector(showClipboardMenu(_:)),"clipboard",size:MirrorWindowLayout.dockButtonSize,fallback:"clipboard")
-        let capture=iconButton("Capture screenshot (⌘⇧S)","camera.fill",#selector(captureScreenshot(_:)),"capture",size:MirrorWindowLayout.dockButtonSize,fallback:"camera")
-        capture.primary=true;captureButton=capture
-        let audio=iconButton("Sound controls","speaker.wave.2.fill",#selector(showAudioMenu(_:)),"audio",size:MirrorWindowLayout.dockButtonSize,fallback:"speaker.wave.2")
+         let audio=iconButton("Sound controls","speaker.wave.2.fill",#selector(showAudioMenu(_:)),"audio",size:MirrorWindowLayout.dockButtonSize,fallback:"speaker.wave.2")
         let more=iconButton("More controls and settings","ellipsis",#selector(showMoreMenu(_:)),"more",size:MirrorWindowLayout.dockButtonSize,fallback:"ellipsis.circle")
         ramButton=iconButton("Refresh RAM · choose app switcher or restart","memorychip",#selector(refreshRAM(_:)),"refresh-ram",size:MirrorWindowLayout.dockButtonSize,fallback:"arrow.clockwise")
-        // Nine controls fit the existing dock without widening the phone window.
         controlButtons += [rotateButton,clipboardButton,audio,ramButton]
-        dockButtons=[home,lock,appSwitcherButton,rotateButton,capture,clipboardButton,audio,ramButton,more]
-        let dock=NSStackView(views:[home,lock,appSwitcherButton,dockSeparator(),rotateButton,capture,clipboardButton,audio,ramButton!,more])
-        chromeButtons=dockButtons+[retry,pinButton!,ipaButton!,managerButton!,updateButton!]
-        dock.orientation = .horizontal;dock.alignment = .centerY;dock.spacing=MirrorWindowLayout.dockSpacing
-        dock.translatesAutoresizingMaskIntoConstraints=false
+        dockButtons=[lock,appSwitcherButton,rotateButton,home,clipboardButton,audio,ramButton,more]
+        // Center directly against the root, like the quick shortcut row.
+        // The even-width control row avoids nested half-point rounding.
+        let dock=NSView();dock.translatesAutoresizingMaskIntoConstraints=false
+        for button in dockButtons {dock.addSubview(button)}
+        NSLayoutConstraint.activate(zip(dockButtons,MirrorWindowLayout.dockOffsets).flatMap { button,offset in
+            [button.centerXAnchor.constraint(equalTo:dock.centerXAnchor,constant:offset),
+             button.centerYAnchor.constraint(equalTo:dock.centerYAnchor)]
+        })
+        chromeButtons=dockButtons+[retry,capture,pinButton!,ipaButton!,managerButton!,updateButton!]
         let dockPanel=MirrorSurface();dockPanel.radius=11;dockPanel.outlined=false
         dockPanel.fill=NSColor.controlBackgroundColor.withAlphaComponent(0.55)
-        dockPanel.translatesAutoresizingMaskIntoConstraints=false;dockPanel.addSubview(dock)
+        dockPanel.translatesAutoresizingMaskIntoConstraints=false
         // Keep all existing actions plus App Switcher in a narrower dock.
         // The second row fits the same narrow window without overlap.
         let notifications=quickButton("Notifications","bell",#selector(openNotifications(_:)),"notifications","Open iPhone Notification Center")
@@ -460,7 +480,7 @@ private final class MirrorPhoneStage:NSView {
         // dock background: rounding a half-point at both levels shifts it by 1pt.
         let quickRow=NSView();quickRow.translatesAutoresizingMaskIntoConstraints=false
         for button in quickButtons {quickRow.addSubview(button)}
-        root.addSubview(header);root.addSubview(phoneStage);root.addSubview(dockPanel);root.addSubview(quickRow)
+        root.addSubview(header);root.addSubview(phoneStage);root.addSubview(dockPanel);root.addSubview(quickRow);root.addSubview(dock)
         let line=NSBox();line.boxType = .separator;line.translatesAutoresizingMaskIntoConstraints=false;dockPanel.addSubview(line)
         NSLayoutConstraint.activate([
             dockPanel.widthAnchor.constraint(equalToConstant:MirrorWindowLayout.dockWidth),dockPanel.heightAnchor.constraint(equalToConstant:64),
@@ -471,7 +491,7 @@ private final class MirrorPhoneStage:NSView {
             network.leadingAnchor.constraint(equalTo:settings.trailingAnchor,constant:4),network.centerYAnchor.constraint(equalTo:quickRow.centerYAnchor),
             line.topAnchor.constraint(equalTo:quickRow.bottomAnchor,constant:1),line.heightAnchor.constraint(equalToConstant:1),
             line.leadingAnchor.constraint(equalTo:dockPanel.leadingAnchor,constant:6),line.trailingAnchor.constraint(equalTo:dockPanel.trailingAnchor,constant:-6),
-            dock.leadingAnchor.constraint(equalTo:dockPanel.leadingAnchor,constant:7),dock.trailingAnchor.constraint(equalTo:dockPanel.trailingAnchor,constant:-7),
+            dock.centerXAnchor.constraint(equalTo:root.centerXAnchor),dock.widthAnchor.constraint(equalToConstant:MirrorWindowLayout.dockContentWidth),
             dock.topAnchor.constraint(equalTo:line.bottomAnchor,constant:2),dock.bottomAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:-2)
         ])
         clipLabel=label("⌘C / ⌘V · Text sync off",size:10);clipLabel.alignment = .center
@@ -480,7 +500,7 @@ private final class MirrorPhoneStage:NSView {
         // Keep full telemetry in Diagnostics instead of constantly displaying debug numbers.
         statsLabel=label("Waiting for stream…",size:10,mono:true)
         root.addSubview(clipLabel)
-        chromeViews=[header,dockPanel,quickRow,clipLabel]
+        chromeViews=[header,dockPanel,quickRow,dock,clipLabel]
         normalStageConstraints=[
             phoneStage.topAnchor.constraint(equalTo:header.bottomAnchor,constant:1),
             dockPanel.topAnchor.constraint(equalTo:phoneStage.bottomAnchor,constant:1)
@@ -1284,7 +1304,9 @@ private final class MirrorPhoneStage:NSView {
         test("hardware-commands",Set(direct+menuHardware.compactMap{$0.representedObject as? String}) == Set(["home","lock","volume-up","volume-down","mute","siri"]))
         test("hardware-menu-actions",menuHardware.allSatisfy{$0.action == #selector(hardwareMenu(_:)) && $0.target === self})
         test("offline-hardware-menu-disabled",menuHardware.allSatisfy{!$0.isEnabled && !validateMenuItem($0)})
-        test("dock-order",dockButtons.compactMap{$0.identifier?.rawValue} == ["home","lock","app-switcher","rotate","capture","clipboard","audio","refresh-ram","more"])
+        test("dock-order",dockButtons.compactMap{$0.identifier?.rawValue} == ["lock","app-switcher","rotate","home","clipboard","audio","refresh-ram","more"])
+        test("home-round-primary",(dockButtons[3] as? MirrorToolButton)?.circular == true && (dockButtons[3] as? MirrorToolButton)?.primary == true && dockButtons[3].action == #selector(hardware(_:)))
+        test("capture-outside-dock",!dockButtons.contains{$0 === captureButton} && captureButton.superview !== dockButtons[3].superview)
         test("ram-button-action",ramButton.action == #selector(refreshRAM(_:)) && ramButton.target === self && !ramButton.isEnabled)
         test("legacy-switcher-menu",systemMenuItems().contains{$0.action == #selector(openHomeAppSwitcher(_:))})
         test("dock-all-icons",dockButtons.allSatisfy{$0.image != nil && !($0.toolTip ?? "").isEmpty})
@@ -1341,9 +1363,16 @@ private final class MirrorPhoneStage:NSView {
                 test("\(label)-no-video-overlap",overlaps.isEmpty)
                 let dockRects=dockButtons.map{$0.convert($0.bounds,to:root)}
                 let ordered=zip(dockRects,dockRects.dropFirst()).allSatisfy{$0.0.maxX <= $0.1.minX+0.5}
-                test("\(label)-dock-spacing",ordered && dockRects.allSatisfy{abs($0.width-MirrorWindowLayout.dockButtonSize)<0.5 && abs($0.height-MirrorWindowLayout.dockButtonSize)<0.5})
-                test("\(label)-camera-near-center",abs(captureButton.convert(captureButton.bounds,to:root).midX-root.bounds.midX)<MirrorWindowLayout.dockButtonSize)
+                test("\(label)-dock-spacing",ordered && dockRects.enumerated().allSatisfy{index,rect in
+                    let expected=index==3 ? MirrorWindowLayout.homeButtonSize:MirrorWindowLayout.dockButtonSize
+                    return abs(rect.width-expected)<0.5 && abs(rect.height-expected)<0.5
+                })
+                let homeRect=dockRects[3],cameraRect=captureButton.convert(captureButton.bounds,to:root)
+                test("\(label)-home-centered",abs(homeRect.midX-root.bounds.midX)<1)
+                test("\(label)-camera-outside-dock",dockRects.allSatisfy{!$0.intersects(cameraRect)} && cameraRect.minY>=videoRect.maxY-0.5)
                 test("\(label)-compact-dock",abs(dockRects.last!.maxX-dockRects.first!.minX-MirrorWindowLayout.dockContentWidth)<0.5)
+                let allRects=buttons.map{$0.convert($0.bounds,to:root)}
+                test("\(label)-chrome-no-overlap",allRects.enumerated().allSatisfy{index,rect in allRects.dropFirst(index+1).allSatisfy{!rect.intersects($0)}})
                 let quickRects=quickButtons.map{$0.convert($0.bounds,to:root)}
                 let quickOrdered=zip(quickRects,quickRects.dropFirst()).allSatisfy{$0.0.maxX<=$0.1.minX+0.5}
                 test("\(label)-quick-row-fit",quickOrdered && quickRects.allSatisfy{abs($0.width-MirrorWindowLayout.quickButtonWidth)<0.5 && abs($0.height-26)<0.5 && allowed.contains($0)})

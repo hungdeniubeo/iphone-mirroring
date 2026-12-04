@@ -1,3 +1,7 @@
+# 2.1.12
+
+- Put a round 30-point Home button at the exact center of the bottom dock, with accent ring, pressed feedback and a short release bounce that respects Reduce Motion. Move Screenshot to the top header, retaining its keyboard shortcut and device screenshot behavior. Preserve all other controls including App Switcher and Refresh RAM, the 265-point minimum window, and proportional resizing. Add portable geometry and native overlap/centering checks.
+
 # 2.1.11
 
 - Add a compact Refresh RAM dock button and Device/More menu action. Offer an explicit choice between opening App Switcher and restarting the connected USB iPhone through diagnostics after confirmation. Never kill apps in bulk or claim an unsupported live RAM purge. Restart may disconnect mirroring and lose unsaved work; unlock after reboot. Improve Face ID App Switcher with in-bounds bottom-edge contact and repeated held samples; add an explicit double-Home alternative. Retain session/orientation fences and the existing 265-point minimum window width. Hardware validation remains required.

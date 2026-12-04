@@ -196,3 +196,7 @@ A release is not considered hardware-validated until these results are recorded.
 
 - On an unlocked Face ID iPhone, open App Switcher in portrait and landscape and manually close an unresponsive app. Verify the actual panel, not merely the HID acknowledgement; if unsupported, use manual swipe or double Home on Home-button devices. Check cancellation, rotation and session change release contact.
 - Check the new RAM icon in light/dark at all window sizes; cancel its sheet and ensure no reboot; choose App Switcher and verify no reboot. With saved work, explicitly confirm Restart on the connected USB iPhone; verify only that device reboots, no command is replayed, unsupported diagnostics is reported, and unlock/reconnect restores input. Repeat with recording and device-operation guards. No physical-device result is implied by CI.
+
+## v2.1.12 centered Home and header camera
+
+- Confirm the circular Home button stays at the exact horizontal center in light/dark mode at minimum, default, large and landscape sizes. Check the pressed ring and release bounce; enable Reduce Motion and verify the animation is suppressed. Confirm a single click sends the existing Home action. The header camera must remain visible, not overlap other buttons, and retain screenshot/keyboard behavior. Check all remaining dock actions, mini mode and saved window resizing.
