@@ -455,15 +455,15 @@ private final class MirrorPhoneStage:NSView {
         let settings=quickButton("Settings","gearshape",#selector(openPhoneSettings(_:)),"settings","Open the iPhone Settings app (not Mac Settings)")
         let network=quickButton("Network","wifi",#selector(openNetwork(_:)),"network","Open Control Center to switch Wi-Fi networks or cellular data")
         quickButtons=[notifications,settings,network];controlButtons += quickButtons;chromeButtons += quickButtons
-        // Anchor the middle button directly to the row's center. NSStackView's
-        // fitted width can shift its arranged content after a window resize.
+        // Center the even-width shortcut row in the root, not in the odd-width
+        // dock background: rounding a half-point at both levels shifts it by 1pt.
         let quickRow=NSView();quickRow.translatesAutoresizingMaskIntoConstraints=false
-        dockPanel.addSubview(quickRow)
         for button in quickButtons {quickRow.addSubview(button)}
+        root.addSubview(header);root.addSubview(phoneStage);root.addSubview(dockPanel);root.addSubview(quickRow)
         let line=NSBox();line.boxType = .separator;line.translatesAutoresizingMaskIntoConstraints=false;dockPanel.addSubview(line)
         NSLayoutConstraint.activate([
             dockPanel.widthAnchor.constraint(equalToConstant:MirrorWindowLayout.dockWidth),dockPanel.heightAnchor.constraint(equalToConstant:64),
-            quickRow.leadingAnchor.constraint(equalTo:dockPanel.leadingAnchor),quickRow.trailingAnchor.constraint(equalTo:dockPanel.trailingAnchor),
+            quickRow.centerXAnchor.constraint(equalTo:root.centerXAnchor),quickRow.widthAnchor.constraint(equalToConstant:3*MirrorWindowLayout.quickButtonWidth+8),
             quickRow.topAnchor.constraint(equalTo:dockPanel.topAnchor,constant:2),quickRow.heightAnchor.constraint(equalToConstant:26),
             settings.centerXAnchor.constraint(equalTo:quickRow.centerXAnchor),settings.centerYAnchor.constraint(equalTo:quickRow.centerYAnchor),
             notifications.trailingAnchor.constraint(equalTo:settings.leadingAnchor,constant:-4),notifications.centerYAnchor.constraint(equalTo:quickRow.centerYAnchor),
@@ -478,8 +478,8 @@ private final class MirrorPhoneStage:NSView {
         clipLabel.translatesAutoresizingMaskIntoConstraints=false
         // Keep full telemetry in Diagnostics instead of constantly displaying debug numbers.
         statsLabel=label("Waiting for stream…",size:10,mono:true)
-        root.addSubview(header);root.addSubview(phoneStage);root.addSubview(dockPanel);root.addSubview(clipLabel)
-        chromeViews=[header,dockPanel,clipLabel]
+        root.addSubview(clipLabel)
+        chromeViews=[header,dockPanel,quickRow,clipLabel]
         normalStageConstraints=[
             phoneStage.topAnchor.constraint(equalTo:header.bottomAnchor,constant:1),
             dockPanel.topAnchor.constraint(equalTo:phoneStage.bottomAnchor,constant:1)
