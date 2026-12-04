@@ -60,6 +60,22 @@ test("manager-filter/empty-source") {
     try expect(ManagerApp.filtered([],query:"notes").isEmpty,"empty source unexpectedly matched")
 }
 
+test("memory-monitor/largest-observed-footprint") {
+    let bytes=Data(#"{"deviceID":"sample","processes":[{"memory":42},{"memory":512},{"memory":null},{"memory":-1},{}]}"#.utf8)
+    let result=try JSONDecoder().decode(MemoryMonitorSnapshot.self,from:bytes)
+    try expect(result.largestFootprint==512,"wrong sampled footprint")
+}
+test("memory-monitor/no-metrics") {
+    let result=try JSONDecoder().decode(MemoryMonitorSnapshot.self,from:Data(#"{"processes":[{},{"memory":null},{"memory":-2}]}"#.utf8))
+    try expect(result.largestFootprint==nil,"missing metric treated as free RAM")
+}
+test("memory-monitor/malformed-payload") {
+    do {
+        _ = try JSONDecoder().decode(MemoryMonitorSnapshot.self,from:Data(#"{"processes":[{"memory":"unknown"}]}"#.utf8))
+        throw TestFailure(description:"accepted invalid memory metric")
+    } catch is DecodingError {}
+}
+
 let payloads = [Data([0,1,2,3]), Data([4,5,6]), Data("{\"rotation\":90}".utf8), Data(), Data([255,0,128])]
 let types: [UInt8] = [0,1,4,6,2]
 let wire = zip(types,payloads).reduce(into:Data()) { $0.append(record($1.0,Array($1.1))) }

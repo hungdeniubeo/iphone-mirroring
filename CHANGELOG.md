@@ -1,3 +1,7 @@
+# 2.1.13
+
+- Replace the Refresh RAM dialog with a silent, default-enabled, user-toggleable read-only Auto Memory Monitor. Sample the existing authenticated process telemetry no more than once per minute while connected and idle of guarded device operations; show the largest observed footprint in a tooltip, not total memory or reclaimed RAM. Cancel stale samples and suppress popups; never restart the phone, close apps or force memory pressure. Use a custom eight-glyph rounded outline dock icon set with native template rendering and a neutral circular Home button. Preserve all other actions, layout, screenshots and signing operations.
+
 # 2.1.12
 
 - Put a round 30-point Home button at the exact center of the bottom dock, with accent ring, pressed feedback and a short release bounce that respects Reduce Motion. Move Screenshot to the top header, retaining its keyboard shortcut and device screenshot behavior. Preserve all other controls including App Switcher and Refresh RAM, the 265-point minimum window, and proportional resizing. Add portable geometry and native overlap/centering checks.

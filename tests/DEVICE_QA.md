@@ -200,3 +200,8 @@ A release is not considered hardware-validated until these results are recorded.
 ## v2.1.12 centered Home and header camera
 
 - Confirm the circular Home button stays at the exact horizontal center in light/dark mode at minimum, default, large and landscape sizes. Check the pressed ring and release bounce; enable Reduce Motion and verify the animation is suppressed. Confirm a single click sends the existing Home action. The header camera must remain visible, not overlap other buttons, and retain screenshot/keyboard behavior. Check all remaining dock actions, mini mode and saved window resizing.
+
+## v2.1.13 outline icons and quiet memory telemetry
+
+- On an unlocked USB iPhone, confirm default-on Auto Memory Monitor polls no more than once per minute, with largest sampled process footprint (not total/free RAM) shown only in the tooltip. Toggle off and back on without any sheet, popup, restart, app close or HID action; confirm preference persistence, unavailable/unsupported service behavior and disconnection fencing. Check that new requests are skipped while recording, capturing screenshots, replaying/recording gestures or using the device workspace. Measure mirroring latency, device CPU and USB traffic with monitoring on/off; do not assert zero overhead.
+- Check all eight new outline icons, neutral round Home, press animation, disabled/enabled appearances, and no overlaps at the supported window sizes in light and dark modes. Confirm camera stays in the header and every unchanged action still functions.

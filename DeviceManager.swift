@@ -319,6 +319,7 @@ private struct ManagerEvent: Decodable {
     private var performanceRows=[ManagerProcess]()
     var hasActiveRenewal:Bool {!renewingBundles.isEmpty}
     var isDeviceOperationRunning:Bool {busy}
+    var isDeviceWorkspaceVisible:Bool {panel.isVisible || installerPanel.isVisible}
     private var remoteFiles=[ManagerRemoteFile](), remoteMore=false
     private var logWindow:NSPanel?, logText:NSTextView?, batteryTimer:Timer?
     private let emptyList=NSTextField(labelWithString:"Connect an iPhone to see its apps.")

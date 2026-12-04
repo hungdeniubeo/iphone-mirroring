@@ -225,6 +225,14 @@ struct PCMRecordParser {
 }
 
 
+// A passive sample of the existing process telemetry, not total device RAM
+// or a claim of memory reclaimed. Discard process names and device identifiers.
+struct MemoryMonitorSnapshot:Decodable {
+    struct Process:Decodable {let memory:Int64?}
+    let processes:[Process]
+    var largestFootprint:Int64? {processes.compactMap{$0.memory}.filter{$0>=0}.max()}
+}
+
 // Manual, in-memory touch macro. No keyboard, clipboard or background capture.
 struct TouchMacroStep:Equatable {
     let offset:Double, release:Bool, x:Int, y:Int

@@ -58,6 +58,74 @@ private class MirrorFrameButton: NSButton {
     }
 }
 
+// Original, resolution-independent outline artwork. The eight dock glyphs
+// share a 24-unit grid, optical scale, rounded caps and the same stroke weight.
+// Template rendering preserves native disabled, light and dark appearances.
+private enum MirrorDockGlyph:String,CaseIterable {
+    case lock,switcher="app-switcher",rotate,home,clipboard,audio,memory="memory-monitor",more
+    func image()->NSImage {
+        let glyph=self
+        let result=NSImage(size:NSSize(width:18,height:18),flipped:true){ rect in
+            let scale=min(rect.width,rect.height)/24
+            func point(_ x:CGFloat,_ y:CGFloat)->NSPoint {NSPoint(x:rect.midX+(x-12)*scale,y:rect.midY+(y-12)*scale)}
+            func box(_ x:CGFloat,_ y:CGFloat,_ w:CGFloat,_ h:CGFloat)->NSRect {
+                let origin=point(x,y);return NSRect(origin:origin,size:NSSize(width:w*scale,height:h*scale))
+            }
+            let path=NSBezierPath()
+            path.lineWidth=1.9*scale;path.lineCapStyle = .round;path.lineJoinStyle = .round
+            func move(_ x:CGFloat,_ y:CGFloat){path.move(to:point(x,y))}
+            func line(_ x:CGFloat,_ y:CGFloat){path.line(to:point(x,y))}
+            func curve(_ x:CGFloat,_ y:CGFloat,_ a:CGFloat,_ b:CGFloat,_ c:CGFloat,_ e:CGFloat){
+                path.curve(to:point(x,y),controlPoint1:point(a,b),controlPoint2:point(c,e))
+            }
+            func rounded(_ x:CGFloat,_ y:CGFloat,_ w:CGFloat,_ h:CGFloat,_ r:CGFloat){
+                path.appendRoundedRect(box(x,y,w,h),xRadius:r*scale,yRadius:r*scale)
+            }
+            switch glyph {
+            case .lock:
+                rounded(5,10,14,11,2.4)
+                move(8,10);line(8,7);curve(12,3,8,4.7,9.8,3);curve(16,7,14.2,3,16,4.7);line(16,10)
+                move(12,14.5);line(12,17)
+            case .switcher:
+                rounded(7,7,14,13,2.3)
+                move(3,15);line(3,5.5);curve(5.5,3,3,4,4,3);line(15,3)
+            case .rotate:
+                rounded(3,9,17,11,2.3)
+                move(9,17);line(13,17)
+                move(8,5);curve(18,5,10,1.5,16,1.5);line(20,7)
+                move(16,7);line(20,7);line(20,3)
+            case .home:
+                move(3,11);line(12,3.5);line(21,11)
+                move(5.5,9.5);line(5.5,20);line(10,20);line(10,14);line(14,14);line(14,20);line(18.5,20);line(18.5,9.5)
+            case .clipboard:
+                move(8,5);line(6,5);curve(4,7,4.7,5,4,5.7);line(4,19);curve(6,21,4,20.3,4.7,21);line(18,21);curve(20,19,19.3,21,20,20.3);line(20,7);curve(18,5,20,5.7,19.3,5);line(16,5)
+                rounded(8,3,8,5,1.4)
+                move(8,12);line(16,12);move(8,16);line(14,16)
+            case .audio:
+                move(3,9);line(7,9);line(12,5);line(12,19);line(7,15);line(3,15);path.close()
+                move(15.5,8);curve(15.5,16,18,10,18,14)
+                move(19,5);curve(19,19,23,8,23,16)
+            case .memory:
+                rounded(5,5,14,14,2.4)
+                move(8,12);line(10,12);line(11.5,9);line(13.5,15);line(15,12);line(16,12)
+                for n:CGFloat in [9,15] {
+                    move(n,2.5);line(n,5);move(n,19);line(n,21.5)
+                    move(2.5,n);line(5,n);move(19,n);line(21.5,n)
+                }
+            case .more:
+                for x:CGFloat in [5,12,19] {
+                    path.appendOval(in:box(x-1.4,10.6,2.8,2.8))
+                }
+            }
+            NSColor.black.setStroke();NSColor.black.setFill()
+            if glyph == .more {path.fill()} else {path.stroke()}
+            return true
+        }
+        result.isTemplate=true
+        return result
+    }
+}
+
 private final class MirrorToolButton: MirrorFrameButton {
     private var tracking: NSTrackingArea?
     private var hovering = false, pressing = false
@@ -223,7 +291,13 @@ private final class MirrorPhoneStage:NSView {
     private var initialFitSize:CGSize?
     private var windowLandscape=false,portraitFrame:NSRect?
     private var portraitAutosaveName:String?
-    private var appSwitcherButton:NSButton!,ramButton:NSButton!
+    private var appSwitcherButton:NSButton!,ramButton:MirrorToolButton!
+    private let memoryMonitorKey="iPhoneMirror.autoMemoryMonitor.v1"
+    private var memoryMonitoring=UserDefaults.standard.object(forKey:"iPhoneMirror.autoMemoryMonitor.v1") as? Bool ?? true
+    private var memoryTimer:Timer?,memorySampleTask:URLSessionDataTask?
+    private var memorySampleEpoch=0
+    private var nextMemorySample=0.0
+    private var memorySampleText:String?
     private var recording=false, recordingStopping=false, pendingRecordingQuit=false
     private var lastRecording:URL?
     private let shortcutNames=["Home","Lock","Rotate Right","Screenshot","Screen Recording","App Manager"]
@@ -254,6 +328,8 @@ private final class MirrorPhoneStage:NSView {
         NSApp.setActivationPolicy(.regular);makeMenu();makeWindow();launchBridge();NSApp.activate(ignoringOtherApps:true)
         let timer=Timer(timeInterval:60,repeats:true){[weak self] _ in DispatchQueue.main.async {self?.pollExpiryAlerts()}}
         expiryTimer=timer;RunLoop.main.add(timer,forMode:.common)
+        let monitor=Timer(timeInterval:10,repeats:true){[weak self] _ in DispatchQueue.main.async{self?.sampleMemoryIfDue()}}
+        monitor.tolerance=2;memoryTimer=monitor;RunLoop.main.add(monitor,forMode:.common)
     }
     private func makeMenu() {
         let main=NSMenu();let appItem=NSMenuItem();main.addItem(appItem)
@@ -328,7 +404,7 @@ private final class MirrorPhoneStage:NSView {
         b.refusesFirstResponder=true;b.setButtonType(.momentaryChange)
         b.identifier=NSUserInterfaceItemIdentifier(id);b.toolTip=title
         b.setAccessibilityLabel(title)
-        if let image=toolImage(symbol,title,fallback:fallback) {
+        if let image=MirrorDockGlyph(rawValue:id)?.image() ?? toolImage(symbol,title,fallback:fallback) {
             b.image=image
             b.imagePosition = .imageOnly
         } else {b.title=String(title.prefix(1))}
@@ -446,7 +522,7 @@ private final class MirrorPhoneStage:NSView {
         header.heightAnchor.constraint(equalToConstant:28).isActive=true
 
         let home=iconButton("Home","house.fill",#selector(hardware(_:)),"home",size:MirrorWindowLayout.homeButtonSize,fallback:"house")
-        home.circular=true;home.accent=true;home.primary=true;home.contentTintColor = .controlAccentColor
+        home.circular=true;home.primary=true;home.contentTintColor = .labelColor
         controlButtons.append(home)
         let lock=control("Lock","lock","lock.fill")
         appSwitcherButton=iconButton("App Switcher · swipe app cards up to close","rectangle.on.rectangle",#selector(openAppSwitcher(_:)),"app-switcher",size:MirrorWindowLayout.dockButtonSize,fallback:"square.stack")
@@ -455,7 +531,7 @@ private final class MirrorPhoneStage:NSView {
         clipboardButton=iconButton("Clipboard and Unicode text","doc.on.clipboard",#selector(showClipboardMenu(_:)),"clipboard",size:MirrorWindowLayout.dockButtonSize,fallback:"clipboard")
          let audio=iconButton("Sound controls","speaker.wave.2.fill",#selector(showAudioMenu(_:)),"audio",size:MirrorWindowLayout.dockButtonSize,fallback:"speaker.wave.2")
         let more=iconButton("More controls and settings","ellipsis",#selector(showMoreMenu(_:)),"more",size:MirrorWindowLayout.dockButtonSize,fallback:"ellipsis.circle")
-        ramButton=iconButton("Refresh RAM · choose app switcher or restart","memorychip",#selector(refreshRAM(_:)),"refresh-ram",size:MirrorWindowLayout.dockButtonSize,fallback:"arrow.clockwise")
+        ramButton=iconButton("Auto Memory Monitor","memorychip",#selector(toggleMemoryMonitor(_:)),"memory-monitor",size:MirrorWindowLayout.dockButtonSize,fallback:"waveform.path.ecg")
         controlButtons += [rotateButton,clipboardButton,audio,ramButton]
         dockButtons=[lock,appSwitcherButton,rotateButton,home,clipboardButton,audio,ramButton,more]
         // Center directly against the root, like the quick shortcut row.
@@ -530,10 +606,11 @@ private final class MirrorPhoneStage:NSView {
     }
     private func setControls(_ on:Bool) {
         controlButtons.forEach{$0.isEnabled=on}
-        if !on {captureEpoch+=1;captureTask?.cancel();captureTask=nil;captureBusy=false;stopNativeAudio();systemActionEpoch+=1;systemActionBusy=false}
+        if !on {captureEpoch+=1;captureTask?.cancel();captureTask=nil;captureBusy=false;stopNativeAudio();systemActionEpoch+=1;systemActionBusy=false;cancelMemorySample()}
         quickButtons.forEach{$0.isEnabled=on && !systemActionBusy}
         appSwitcherButton.isEnabled=on && !systemActionBusy
         ramButton.isEnabled=on && !systemActionBusy
+        refreshMemoryButton()
         deviceManager?.setPerformanceConnection(on ? api:nil)
         refreshCaptureButton(available:on)
     }
@@ -583,7 +660,7 @@ private final class MirrorPhoneStage:NSView {
         let cellular=actionItem("Cellular — LTE / 5G in Settings",#selector(openCellularSettings(_:)))
         let switcher=actionItem("App Switcher",#selector(openAppSwitcher(_:)))
         let homeSwitcher=actionItem("App Switcher — double Home",#selector(openHomeAppSwitcher(_:)))
-        let ram=actionItem("Refresh RAM…",#selector(refreshRAM(_:)))
+        let ram=actionItem("Auto Memory Monitor",#selector(toggleMemoryMonitor(_:)))
         let items=[notifications,settings,network,legacy,wifi,cellular,switcher,homeSwitcher,ram]
         for item in items {item.isEnabled=validateMenuItem(item)}
         return items
@@ -593,11 +670,6 @@ private final class MirrorPhoneStage:NSView {
         var payload:[String:Any]=["op":"open-settings"]
         if name == "app-switcher-home" {
             payload=["op":"app-switcher-home"]
-        } else if name == "restart-device" {
-            guard !recording,!recordingStopping,deviceManager?.isDeviceOperationRunning != true else {
-                setClipStatus("Finish recording or device operations first");return
-            }
-            payload=["op":"restart-device","confirm":true]
         } else if name != "settings" {
             guard let geometry=phone.geometry else{setClipStatus("Wait for iPhone screen orientation");return}
             payload=["op":"system-panel","name":name,"rotation":geometry.deviceRotation ?? geometry.rotation,"touchRotation":geometry.rotation]
@@ -605,33 +677,63 @@ private final class MirrorPhoneStage:NSView {
         window.makeFirstResponder(phone);phone.cancelInput()
         systemActionBusy=true;systemActionEpoch+=1;let epoch=systemActionEpoch
         quickButtons.forEach{$0.isEnabled=false};appSwitcherButton.isEnabled=false;ramButton.isEnabled=false
-        setClipStatus(name=="restart-device" ? "Requesting iPhone restart…":"Sending iPhone shortcut…")
+        setClipStatus("Sending iPhone shortcut…")
         pump.enqueue(payload,kind:"system"){[weak self] ok in
             guard let self=self,self.systemActionEpoch==epoch else{return}
             self.systemActionBusy=false;self.quickButtons.forEach{$0.isEnabled=self.connected};self.appSwitcherButton.isEnabled=self.connected;self.ramButton.isEnabled=self.connected
-            let failure=name=="restart-device" ? "Restart not confirmed · check iPhone before retrying":"Shortcut unavailable · check iPhone or use the mirrored screen"
-            self.setClipStatus(ok ? successHint:failure)
+            self.refreshMemoryButton()
+            self.setClipStatus(ok ? successHint:"Shortcut unavailable · check iPhone or use the mirrored screen")
         }
     }
     @objc private func openNotifications(_ sender:Any?){requestSystemAction("notifications",successHint:"Notification gesture sent · check iPhone screen")}
     @objc private func openAppSwitcher(_ sender:Any?){requestSystemAction("app-switcher",successHint:"App Switcher gesture sent · check iPhone screen")}
     @objc private func openHomeAppSwitcher(_ sender:Any?){requestSystemAction("app-switcher-home",successHint:"Double Home sent · check iPhone screen")}
-    @objc private func refreshRAM(_ sender:Any?) {
-        guard connected,!systemActionBusy,window.attachedSheet==nil,
-              !recording,!recordingStopping,deviceManager?.isDeviceOperationRunning != true else {
-            setClipStatus("Finish recording or device operations first");return
-        }
-        let generation=bridgeGeneration,epoch=systemActionEpoch
-        let alert=NSAlert();alert.messageText="Refresh iPhone RAM"
-        alert.informativeText="iOS manages RAM automatically. Restarting clears volatile memory but disconnects mirroring and can lose unsaved work. Save your work first. Alternatively, open App Switcher to close only an unresponsive app; this does not clear all RAM."
-        alert.addButton(withTitle:"Restart iPhone")
-        alert.addButton(withTitle:"Open App Switcher")
-        alert.addButton(withTitle:"Cancel")
-        alert.buttons[0].hasDestructiveAction=true
-        alert.beginSheetModal(for:window){[weak self] response in
-            guard let self=self,self.bridgeGeneration==generation,self.systemActionEpoch==epoch,self.connected,!self.closing else{return}
-            if response == .alertFirstButtonReturn {self.requestSystemAction("restart-device",successHint:"Restart acknowledged · unlock iPhone after reboot")}
-            else if response == .alertSecondButtonReturn {self.openAppSwitcher(nil)}
+    // Read-only sampling on the existing authenticated performance endpoint.
+    // Never schedule a restart, process termination, HID event or popup.
+    private func refreshMemoryButton() {
+        guard let button=ramButton else{return}
+        button.primary=memoryMonitoring && button.isEnabled
+        let state=memoryMonitoring ? "On":"Off"
+        let detail=memoryMonitoring ? (memorySampleText ?? "Read-only sampling every 60 seconds when available"):"Click to enable background sampling"
+        button.toolTip="Auto Memory Monitor · "+state+" · "+detail+" · Does not clear iPhone RAM"
+        button.setAccessibilityLabel("Auto Memory Monitor "+state)
+        button.needsDisplay=true
+    }
+    private func cancelMemorySample() {
+        memorySampleEpoch+=1;memorySampleTask?.cancel();memorySampleTask=nil
+        memorySampleText=nil
+    }
+    private func setMemoryMonitoring(_ enabled:Bool,persist:Bool=true) {
+        memoryMonitoring=enabled
+        if persist {UserDefaults.standard.set(enabled,forKey:memoryMonitorKey)}
+        if !enabled {cancelMemorySample()}
+        refreshMemoryButton()
+    }
+    @objc private func toggleMemoryMonitor(_ sender:Any?) {
+        guard connected,!systemActionBusy,window.attachedSheet==nil else{return}
+        setMemoryMonitoring(!memoryMonitoring)
+    }
+    private func sampleMemoryIfDue() {
+        let now=ProcessInfo.processInfo.systemUptime
+        guard memoryMonitoring,connected,!closing,!systemActionBusy,!recording,!recordingStopping,
+              !captureBusy,window.attachedSheet==nil,!phone.playingTouches,!phone.recordingTouches,
+              deviceManager?.isDeviceOperationRunning != true,deviceManager?.isDeviceWorkspaceVisible != true,
+              memorySampleTask==nil,now>=nextMemorySample,let currentAPI=api else{return}
+        nextMemorySample=now+60
+        let epoch=memorySampleEpoch,generation=bridgeGeneration
+        memorySampleTask=currentAPI.send("/native-performance",method:"POST",timeout:22){[weak self] result in
+            DispatchQueue.main.async {
+                guard let self=self,self.memorySampleEpoch==epoch,self.bridgeGeneration==generation,self.connected,
+                      self.memoryMonitoring,self.api === currentAPI else{return}
+                self.memorySampleTask=nil
+                if let bytes=try? result.get(),let snapshot=try? JSONDecoder().decode(MemoryMonitorSnapshot.self,from:bytes),
+                   let footprint=snapshot.largestFootprint {
+                    self.memorySampleText="Largest sampled process: "+ByteCountFormatter.string(fromByteCount:footprint,countStyle:.memory)+" · "+DateFormatter.localizedString(from:Date(),dateStyle:.none,timeStyle:.short)
+                } else {
+                    self.memorySampleText="Telemetry unavailable · will retry on the next interval"
+                }
+                self.refreshMemoryButton()
+            }
         }
     }
     @objc private func openPhoneSettings(_ sender:Any?){requestSystemAction("settings",successHint:"Settings launch requested · check iPhone screen")}
@@ -804,7 +906,10 @@ private final class MirrorPhoneStage:NSView {
         })==true {lastExpiryCheck=uptime}
     }
     func validateMenuItem(_ menuItem:NSMenuItem)->Bool {
-        if menuItem.action == #selector(refreshRAM(_:)){return connected && !systemActionBusy && window?.attachedSheet==nil && !recording && !recordingStopping && deviceManager?.isDeviceOperationRunning != true}
+        if menuItem.action == #selector(toggleMemoryMonitor(_:)){
+            menuItem.state=memoryMonitoring ? .on:.off
+            return connected && !systemActionBusy && window?.attachedSheet==nil
+        }
         if let action=menuItem.action,[#selector(openNotifications(_:)),#selector(openPhoneSettings(_:)),#selector(openNetwork(_:)),#selector(openLegacyNetwork(_:)),#selector(openWiFiSettings(_:)),#selector(openCellularSettings(_:)),#selector(openAppSwitcher(_:)),#selector(openHomeAppSwitcher(_:))].contains(action){return connected && !systemActionBusy && window?.attachedSheet==nil}
         if menuItem.action == #selector(toggleTouchRecording(_:)){menuItem.title=phone.recordingTouches ? "Stop Touch Recording":"Record Touch Gestures";return connected && window.attachedSheet==nil && !phone.playingTouches}
         if menuItem.action == #selector(playTouchMacro(_:)){return connected && window.attachedSheet==nil && phone.hasTouchMacro && !phone.playingTouches && !phone.recordingTouches}
@@ -1304,10 +1409,20 @@ private final class MirrorPhoneStage:NSView {
         test("hardware-commands",Set(direct+menuHardware.compactMap{$0.representedObject as? String}) == Set(["home","lock","volume-up","volume-down","mute","siri"]))
         test("hardware-menu-actions",menuHardware.allSatisfy{$0.action == #selector(hardwareMenu(_:)) && $0.target === self})
         test("offline-hardware-menu-disabled",menuHardware.allSatisfy{!$0.isEnabled && !validateMenuItem($0)})
-        test("dock-order",dockButtons.compactMap{$0.identifier?.rawValue} == ["lock","app-switcher","rotate","home","clipboard","audio","refresh-ram","more"])
+        test("dock-order",dockButtons.compactMap{$0.identifier?.rawValue} == ["lock","app-switcher","rotate","home","clipboard","audio","memory-monitor","more"])
+        test("dock-outline-artwork",dockButtons.allSatisfy{button in
+            guard let id=button.identifier?.rawValue,MirrorDockGlyph(rawValue:id) != nil,let image=button.image else{return false}
+            return image.isTemplate && image.size == NSSize(width:18,height:18)
+        })
         test("home-round-primary",(dockButtons[3] as? MirrorToolButton)?.circular == true && (dockButtons[3] as? MirrorToolButton)?.primary == true && dockButtons[3].action == #selector(hardware(_:)))
         test("capture-outside-dock",!dockButtons.contains{$0 === captureButton} && captureButton.superview !== dockButtons[3].superview)
-        test("ram-button-action",ramButton.action == #selector(refreshRAM(_:)) && ramButton.target === self && !ramButton.isEnabled)
+        test("memory-button-action",ramButton.action == #selector(toggleMemoryMonitor(_:)) && ramButton.target === self && !ramButton.isEnabled)
+        let savedMemoryMonitoring=memoryMonitoring
+        setMemoryMonitoring(false,persist:false)
+        test("memory-off-no-popup",!memoryMonitoring && !ramButton.primary && memorySampleTask==nil && window.attachedSheet==nil)
+        setMemoryMonitoring(true,persist:false)
+        test("memory-on-no-popup",memoryMonitoring && window.attachedSheet==nil && memorySampleTask==nil)
+        setMemoryMonitoring(savedMemoryMonitoring,persist:false)
         test("legacy-switcher-menu",systemMenuItems().contains{$0.action == #selector(openHomeAppSwitcher(_:))})
         test("dock-all-icons",dockButtons.allSatisfy{$0.image != nil && !($0.toolTip ?? "").isEmpty})
         test("system-shortcut-order",quickButtons.compactMap{$0.identifier?.rawValue}==["notifications","settings","network"])
@@ -1324,7 +1439,7 @@ private final class MirrorPhoneStage:NSView {
         test("connected-placeholder-hidden",phoneStage.standby.isHidden && phone.showsVideo)
         test("connected-device-controls",controlButtons.allSatisfy{$0.isEnabled})
         test("connected-camera-enabled",captureButton.isEnabled)
-        test("connected-ram-enabled",ramButton.isEnabled)
+        test("connected-memory-enabled",ramButton.isEnabled)
         connected=true
         test("connected-hardware-menu-enabled",(audioMenuItems()+[siriMenuItem()]).allSatisfy{$0.isEnabled && validateMenuItem($0)})
         test("connected-system-menu-enabled",systemMenuItems().allSatisfy{$0.isEnabled && validateMenuItem($0)})
@@ -1471,7 +1586,8 @@ private final class MirrorPhoneStage:NSView {
         return .terminateLater
     }
     func applicationWillTerminate(_ notification:Notification) {
-        expiryTimer?.invalidate();expiryTimer=nil;stopNativeAudio();cancelInputHandshake();setLiveActivity(false)
+        expiryTimer?.invalidate();expiryTimer=nil;memoryTimer?.invalidate();memoryTimer=nil;cancelMemorySample()
+        stopNativeAudio();cancelInputHandshake();setLiveActivity(false)
         closing=true;captureEpoch+=1;captureTask?.cancel();restartWork?.cancel();bridgeGeneration+=1;phone.stopInputLocally();clipboard?.setConnected(false);pump?.reset();stream?.stop();api?.stop()
         if let p=bridge,p.isRunning {p.interrupt()};clearSetup();try? logHandle?.close()
     }
