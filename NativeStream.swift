@@ -36,8 +36,8 @@ final class NativeAPI {
         return r
     }
     @discardableResult func send(_ path:String, method:String="GET", body:Data?=nil, timeout:TimeInterval=15,
-                                 completion:@escaping (Result<Data,Error>)->Void) -> URLSessionDataTask {
-        let client=path=="/native-input" ? inputSession:session
+                                 backgroundInput:Bool=false, completion:@escaping (Result<Data,Error>)->Void) -> URLSessionDataTask {
+        let client=path=="/native-input" && !backgroundInput ? inputSession:session
         let task=client.dataTask(with:request(path,method:method,body:body,timeout:timeout)) { data,response,error in
             if let error=error { completion(.failure(error)); return }
             guard let r=response as? HTTPURLResponse, (200...299).contains(r.statusCode) else {

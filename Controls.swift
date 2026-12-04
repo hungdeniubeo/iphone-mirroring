@@ -93,7 +93,8 @@ final class ClipboardSync {
         guard NSApp.isActive, let text=pb.string(forType:.string),!text.isEmpty,text.utf8.count<=40000 else{return}
         guard let data=try? JSONSerialization.data(withJSONObject:["op":"clipboard-set","text":text]),data.count<=48000 else{return}
         let g=generation;localPushPending+=1
-        api.send("/native-input",method:"POST",body:data,timeout:14) { [weak self] result in DispatchQueue.main.async {
+        // Keep automatic clipboard writes out of the interactive HID pool.
+        api.send("/native-input",method:"POST",body:data,timeout:14,backgroundInput:true) { [weak self] result in DispatchQueue.main.async {
             guard let self=self,self.generation==g else{return};self.localPushPending=max(0,self.localPushPending-1)
             if case .success=result{self.onStatus?("Text synced to iPhone")}
             else{self.onStatus?("Auto-sync write failed · Cmd+V can retry")}

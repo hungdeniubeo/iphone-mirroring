@@ -91,14 +91,22 @@ test("performance/queue-bounds") {
     try expect(VideoQueueMode.balanced.maximumPending==5 && VideoQueueMode.adaptive.maximumPending==4 && VideoQueueMode.manual.maximumPending==2,"queue limits")
     try expect(VideoQueueMode.balanced.maximumAge==0.12 && VideoQueueMode.adaptive.maximumAge==0.09 && VideoQueueMode.manual.maximumAge==0.05,"queue ages")
 }
-test("wire/trim-empty-large-buffer") {
+test("wire/complete-large-record-bypasses-staging-buffer") {
     var parser=RecordParser()
     let large=record(0,Array(repeating:7,count:600_000))
     let result=try parser.append(large)
     try expect(result.count==1 && result[0].data.count==600_000,"large record lost")
-    try expect(parser.trimIdleStorage(),"idle storage not released")
-    try expect(!parser.trimIdleStorage(),"repeated empty trim")
+    try expect(!parser.trimIdleStorage(),"complete record entered the staging buffer")
     try verifyRecords(try parser.append(record(1,[1,2,3])),[1],[Data([1,2,3])])
+}
+test("wire/complete-records-with-partial-tail-and-nonzero-start-index") {
+    var parser=RecordParser()
+    let first=record(0,[1,2,3]),second=record(1,[4,5,6]),third=record(4,[7,8,9])
+    let incoming=Data([255,255])+first+second+third.prefix(6)
+    let slice=incoming.dropFirst(2)
+    try verifyRecords(try parser.append(slice),[0,1],[Data([1,2,3]),Data([4,5,6])])
+    try verifyRecords(try parser.append(third.dropFirst(6)),[4],[Data([7,8,9])])
+    try verifyRecords(try parser.append(first),[0],[Data([1,2,3])])
 }
 test("wire/trim-preserves-partial-record") {
     var parser=RecordParser();let large=record(0,Array(repeating:5,count:700_000))

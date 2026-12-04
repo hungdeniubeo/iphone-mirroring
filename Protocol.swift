@@ -19,17 +19,34 @@ struct RecordParser {
         guard buffer.isEmpty, cursor == 0, storageHighWater >= 512 * 1024 else{return false}
         reset();return true
     }
-    mutating func append(_ data: Data) throws -> [StreamRecord] {
-        buffer.append(data);storageHighWater=max(storageHighWater,buffer.count)
-        var records: [StreamRecord] = []
-        while buffer.count - cursor >= 4 {
-            let i = buffer.startIndex + cursor
-            let n = (Int(buffer[i]) << 24) | (Int(buffer[i+1]) << 16) | (Int(buffer[i+2]) << 8) | Int(buffer[i+3])
+    private static func parse(_ data: Data, from offset: Int) throws -> ([StreamRecord], Int) {
+        var records: [StreamRecord] = [], end = offset
+        while data.count - end >= 4 {
+            let i = data.startIndex + end
+            let n = (Int(data[i]) << 24) | (Int(data[i+1]) << 16) | (Int(data[i+2]) << 8) | Int(data[i+3])
             guard n >= 1 && n <= 32 * 1024 * 1024 else { throw WireError.invalidLength }
-            guard buffer.count - cursor >= 4 + n else { break }
-            records.append(StreamRecord(type: buffer[i+4], data: buffer.subdata(in: i+5 ..< i+4+n)))
-            cursor += n+4
+            guard data.count - end >= 4 + n else { break }
+            records.append(StreamRecord(type: data[i+4], data: data.subdata(in: i+5 ..< i+4+n)))
+            end += n+4
         }
+        return (records,end)
+    }
+    mutating func append(_ data: Data) throws -> [StreamRecord] {
+        // Parse directly from a fresh URLSession chunk. Only an incomplete
+        // tail needs persistent storage; complete AUs never enter that buffer.
+        // Payloads remain independent Data values with their original indices.
+        if buffer.isEmpty && cursor == 0 {
+            let (records,end) = try Self.parse(data,from:0)
+            if end < data.count {
+                if end == 0 {buffer.append(data)}
+                else {buffer.append(data.suffix(data.count-end))}
+                storageHighWater=max(storageHighWater,buffer.count)
+            }
+            return records
+        }
+        buffer.append(data);storageHighWater=max(storageHighWater,buffer.count)
+        let (records,end) = try Self.parse(buffer,from:cursor)
+        cursor=end
         if cursor == buffer.count { buffer.removeAll(keepingCapacity: true); cursor = 0 }
         else if cursor >= 65536 { buffer.removeFirst(cursor); cursor = 0 }
         return records

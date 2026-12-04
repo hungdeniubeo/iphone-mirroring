@@ -271,6 +271,41 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         old=b"\x00\x00\x00\x02\x04a";new=b"\x00\x00\x00\x02\x04b"
         q.put_nowait(old);q.get_nowait();q.put_nowait(new)
         self.assertEqual(await q.get(),new)
+    async def test_media_fast_path_preserves_recovered_controls(self):
+        q=bridge.NativeMediaQueue()
+        control=b"\x00\x00\x00\x02\x04a"
+        key=b"\x00\x00\x00\x02\x00b"
+        q.put_nowait(control);q.get_nowait();q.put_nowait(key)
+        reader=types.SimpleNamespace(at_eof=lambda:False)
+        writer=types.SimpleNamespace(is_closing=lambda:False)
+        with patch.object(bridge.asyncio,'wait_for',side_effect=AssertionError('ready queue installed a timeout')):
+            self.assertEqual(await bridge.media_next(q,reader,writer),control)
+            self.assertEqual(await bridge.media_next(q,reader,writer),key)
+            audio=asyncio.Queue();audio.put_nowait(b'pcm')
+            self.assertEqual(await bridge.audio_next(audio,reader,writer),b'pcm')
+        pending=asyncio.create_task(bridge.media_next(q,reader,writer))
+        await asyncio.sleep(0);q.put_nowait(key)
+        self.assertEqual(await asyncio.wait_for(pending,.2),key)
+        self.assertIsNone(await bridge.media_next(q,types.SimpleNamespace(at_eof=lambda:True),writer))
+
+    async def test_media_vectored_http_chunk_matches_wire_bytes(self):
+        payloads=[b"\x00\x00\x00\x01\x06",b"\x00\x00\x00\x02\x00a",b'v'*600000]
+        expected=b''.join(f"{len(p):x}\r\n".encode()+p+b"\r\n" for p in payloads)
+        async def send(reader,writer):
+            try:
+                for payload in payloads:
+                    bridge.write_media_chunk(writer,payload)
+                    await writer.drain()
+            finally:
+                writer.close();await writer.wait_closed()
+        server=await asyncio.start_server(send,'127.0.0.1',0)
+        async with server:
+            r,w=await asyncio.open_connection('127.0.0.1',server.sockets[0].getsockname()[1])
+            try:
+                self.assertEqual(await asyncio.wait_for(r.read(),2),expected)
+            finally:
+                w.close();await w.wait_closed()
+
     async def test_usb_presence_debounces_and_ignores_scan_errors(self):
         p=bridge.USBPresence('PHONE')
         for sample in (set(), {'phone'}, set(), None, set()):

@@ -1,3 +1,9 @@
+# 2.1.16
+
+- Reduce unnecessary copying of complete HEVC records by parsing fresh chunks directly and buffering only incomplete tails. Preserve fragmented-record validation, payload ownership, and the original wire format.
+- Read already queued video/audio without installing a timeout per ready record. Use vectored HTTP chunk writes on the packaged Python 3.13 runtime where supported, preserving write-buffer limits, idle heartbeats, and HEVC keyframe recovery.
+- Route automatic clipboard writes outside the dedicated interactive HID connection pool. Preserve acknowledged input, USB recovery, original source quality, recording and UI. This optimizes host-side processing, not the negotiated USB link speed; real-device latency/FPS improvements require measurement.
+
 # 2.1.15
 
 - Detect confirmed USB detach using debounced host enumeration and react immediately to a reported dead tunnel instead of retrying a stale stream. Automatically restart only the Mac bridge; never restart the iPhone.

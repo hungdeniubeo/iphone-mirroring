@@ -214,3 +214,8 @@ A release is not considered hardware-validated until these results are recorded.
 
 - Briefly disconnect/reconnect the same USB iPhone repeatedly, including during developer setup, while playing a game, and during touch/keyboard input. Verify automatic recovery without replaying old commands, restarting the phone, or overlapping bridge processes. Record measured outage duration and diagnostics; do not claim uninterrupted video during physical link loss.
 - Verify a single missing USB scan or enumeration error does not end a live session; two successful absent scans or a confirmed tunnel loss do. Test multiple phones, prolonged unplug, explicit Developer Mode required, repeated mount failures, and disconnection during a device operation. Verify no automatic retry of an IPA write and no change to Smart Performance or the UI.
+
+## v2.1.16 local media path
+
+- Compare identical 10-minute motion and scrolling sessions with v2.1.15 using the same phone, cable, display and settings. Record RX, enqueue, skipped AUs, queue size, CPU and HID ACK; use high-speed video for end-to-end latency.
+- Exercise idle heartbeat, USB reconnect, rotation, recording with audio, and simultaneous opt-in clipboard sync and manual touch. Verify clean HEVC frames, preserved controls, no replayed input, and no new recovery loops.

@@ -339,15 +339,29 @@ class NativeMediaQueue:
             self.ready.clear()
         return msg
 
+    def take_ready(self):
+        # Consumer read, not the upstream overflow-drain get_nowait().
+        # Retained control records must precede the next video access unit.
+        if self.controls:
+            kind = min(self.controls)
+            return self.controls.pop(kind)
+        if not self.items:
+            raise asyncio.QueueEmpty
+        _, msg = self.items.popleft()
+        return msg
+
     async def get(self):
         while not self.items and not self.controls:
             self.ready.clear()
             await self.ready.wait()
-        if self.controls:
-            kind = min(self.controls)
-            return self.controls.pop(kind)
-        _, msg = self.items.popleft()
-        return msg
+        return self.take_ready()
+
+
+def write_media_chunk(writer, msg):
+    # Python 3.13's selector transport supports vectored writes (sendmsg on
+    # macOS). Avoid assembling another complete copy of each compressed AU.
+    # Other transports may concatenate internally; wire bytes are identical.
+    writer.writelines((f"{len(msg):x}\r\n".encode("ascii"), msg, b"\r\n"))
 
 
 async def media_next(queue, reader, writer):
@@ -355,6 +369,10 @@ async def media_next(queue, reader, writer):
     # viewer's HTTP request alive; the upstream RTCP watchdog judges device health.
     deadline = time.monotonic() + 5.0
     while not reader.at_eof() and not writer.is_closing():
+        try:
+            return queue.take_ready()
+        except asyncio.QueueEmpty:
+            pass
         try:
             return await asyncio.wait_for(queue.get(), 1.0)
         except TimeoutError:
@@ -367,6 +385,10 @@ async def media_next(queue, reader, writer):
 async def audio_next(queue, reader, writer):
     deadline=time.monotonic()+5
     while not reader.at_eof() and not writer.is_closing():
+        try:
+            return queue.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
         try:
             return await asyncio.wait_for(queue.get(),1)
         except TimeoutError:
@@ -572,7 +594,7 @@ def install_patch(module, token, port, parent=0, status_file=None):
             msg = await _native_media_next(queue, reader, writer)
             if msg is None:
                 break
-            writer.write(f"{len(msg):x}\\r\\n".encode() + msg + b"\\r\\n")
+            _native_write_media_chunk(writer, msg)
             try:
                 await asyncio.wait_for(writer.drain(), timeout=1.5)
             except asyncio.TimeoutError:
@@ -590,7 +612,7 @@ def install_patch(module, token, port, parent=0, status_file=None):
                 msg = await _native_audio_next(queue, reader, writer)
                 if msg is None:
                     break
-                writer.write(f"{len(msg):x}\\r\\n".encode() + msg + b"\\r\\n")
+                _native_write_media_chunk(writer, msg)
                 try:
                     await asyncio.wait_for(writer.drain(), timeout=1.5)
                 except asyncio.TimeoutError:
@@ -605,6 +627,7 @@ def install_patch(module, token, port, parent=0, status_file=None):
     module._native_performance = capture_performance
     module._native_media_next = media_next
     module._native_media_queue = NativeMediaQueue
+    module._native_write_media_chunk = write_media_chunk
     exec(compile(source, '<native-http>', 'exec'), vars(module), namespace)
 
     def init(self, *args, **kwargs):
