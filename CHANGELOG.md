@@ -1,3 +1,7 @@
+# 2.1.11
+
+- Add a compact Refresh RAM dock button and Device/More menu action. Offer an explicit choice between opening App Switcher and restarting the connected USB iPhone through diagnostics after confirmation. Never kill apps in bulk or claim an unsupported live RAM purge. Restart may disconnect mirroring and lose unsaved work; unlock after reboot. Improve Face ID App Switcher with in-bounds bottom-edge contact and repeated held samples; add an explicit double-Home alternative. Retain session/orientation fences and the existing 265-point minimum window width. Hardware validation remains required.
+
 # 2.1.10
 
 - Hairline mirroring frame: 1-point phone bezel, 2-point screen inset, 1-point outer side padding; remove redundant colored outer outline and decorative phone shadow. Narrower header/dock retain all existing actions; portrait default 294 × 760 points, minimum width 265. Fit Window to iPhone uses actual stage height, with one automatic portrait fit for a new untouched saved-frame slot. Preserve rectangular video, touch mapping, proportional resize and saved user sizes. Automatically widen and shorten the entire window for landscape video, then restore the portrait frame without overwriting its autosave. Add App Switcher (Face ID bottom-edge swipe, pause and release) to the dock; fix Notification Center gesture origin and separate device orientation fencing from render/touch rotation for pre-rotated frames. Signing and renewal operations are unchanged.

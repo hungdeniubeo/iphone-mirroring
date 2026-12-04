@@ -161,25 +161,59 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 code,_=await bridge.dispatch_job(s,bridge.encode({'op':'system-panel','name':'app-switcher','rotation':rotation}))
             self.assertEqual(code,200)
             touches=[v for k,v in s.calls if k=='touch']
-            self.assertEqual(len(touches),14)
+            self.assertEqual(len(touches),22)
             self.assertEqual((touches[0]['x'],touches[0]['y']),bridge.panel_points('app-switcher',rotation)[0])
+            self.assertTrue(all(v==touches[-2] for v in touches[-9:-1]))
             self.assertEqual(touches[-1],dict(touches[-2],type='release'))
-            self.assertEqual(delay.await_args_list[-1].args,(.45,))
+            self.assertEqual([x.args for x in delay.await_args_list[-8:]],[(.075,)]*8)
             self.assertIsNone(s._native_touch)
         points=bridge.panel_points('app-switcher',0)
-        self.assertEqual(points[0],(32768,65535))
-        self.assertEqual(points[-1],(32768,32768))
+        self.assertEqual(points[0],(32768,round(.995*65535)))
+        self.assertEqual(points[-1],(32768,round(.48*65535)))
 
     async def test_app_switcher_orientation_change_during_hold_releases(self):
         s=FakeServer();s._display_rotation=0
         async def delay(seconds):
-            if seconds==.45:s._display_rotation=90
+            if seconds==.075:s._display_rotation=90
         with patch.object(bridge.asyncio,'sleep',side_effect=delay):
             code,_=await bridge.dispatch_job(s,bridge.encode({'op':'system-panel','name':'app-switcher','rotation':0}))
         self.assertEqual(code,503)
         self.assertEqual(s.calls[-1],('key',[]))
         self.assertIsNone(s._native_touch)
         self.assertEqual([v for k,v in s.calls if k=='touch'][-1]['type'],'release')
+
+    async def test_double_home_switcher(self):
+        s=FakeServer()
+        with patch.object(bridge.asyncio,'sleep',new=AsyncMock()) as delay:
+            self.assertEqual((await bridge.dispatch_job(s,b'{"op":"app-switcher-home"}'))[0],200)
+        self.assertEqual(s.calls,[('key',[]),('button',{'name':'home','state':'press'}),('button',{'name':'home','state':'press'})])
+        delay.assert_awaited_once_with(.12)
+
+    async def test_restart_requires_confirmation_and_live_session(self):
+        s=FakeServer()
+        with patch.object(bridge,'restart_connected_iphone',new=AsyncMock()) as restart:
+            for body in (b'{"op":"restart-device"}',b'{"op":"restart-device","confirm":1}',b'{"op":"restart-device","confirm":false}',b'{"op":"restart-device","confirm":true,"serial":"other"}'):
+                self.assertEqual((await bridge.dispatch_job(s,body))[0],400)
+            restart.assert_not_awaited()
+            s._device_disconnected.set()
+            self.assertEqual((await bridge.dispatch_job(s,b'{"op":"restart-device","confirm":true}'))[0],503)
+            restart.assert_not_awaited()
+
+    async def test_restart_acknowledged_only_once(self):
+        s=FakeServer()
+        async def reboot(server,alive):
+            self.assertTrue(alive())
+            server._device_disconnected.set()
+        with patch.object(bridge,'restart_connected_iphone',new=AsyncMock(side_effect=reboot)) as restart:
+            self.assertEqual(await bridge.dispatch_job(s,b'{"op":"restart-device","confirm":true}'),(200,b'restart acknowledged'))
+            restart.assert_awaited_once()
+
+    async def test_restart_refusal_preserves_input(self):
+        s=FakeServer()
+        with patch.object(bridge,'restart_connected_iphone',new=AsyncMock(side_effect=RuntimeError('unavailable'))) as restart:
+            self.assertEqual((await bridge.dispatch_job(s,b'{"op":"restart-device","confirm":true}'))[0],422)
+            restart.assert_awaited_once()
+        self.assertEqual((await bridge.dispatch_job(s,b'{"op":"button","name":"home"}'))[0],200)
 
     async def test_system_action_bad_requests_and_stale_orientation(self):
         s=FakeServer();s._display_rotation=90

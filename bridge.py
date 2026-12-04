@@ -43,7 +43,7 @@ def encode(obj):
 
 SYSTEM_PANELS = {
     'notifications': (0.16, 0.0, 0.74),
-    'app-switcher': (0.50, 1.0, 0.50),
+    'app-switcher': (0.50, 0.995, 0.48),
     'control-center': (0.94, 0.0, 0.60),
     'control-center-home-button': (0.50, 1.0, 0.40),
 }
@@ -69,6 +69,22 @@ async def open_settings_app(server):
         await service.launch_application('com.apple.Preferences', kill_existing=False)
 
 
+async def restart_connected_iphone(server, alive):
+    # Use only the serial of the active USB device; never choose the first
+    # phone or prompt to pair another device. Do not retry a reboot request.
+    from pymobiledevice3.lockdown import create_using_usbmux
+    from pymobiledevice3.services.diagnostics import DiagnosticsService
+    serial = getattr(server._rsd, 'udid', None)
+    if not isinstance(serial, str) or not serial or not alive():
+        raise ConnectionError('no active iPhone')
+    async with await create_using_usbmux(serial=serial, connection_type='USB', autopair=False) as lockdown:
+        async with DiagnosticsService(lockdown) as service:
+            if not alive():
+                raise ConnectionError('session changed before restart')
+            await service.restart()
+    # The device restarts when the diagnostics connection closes.
+
+
 def parse_job(body):
     if len(body) > 48000:
         raise ValueError('request too large')
@@ -89,9 +105,12 @@ def parse_job(body):
     elif op == 'system-panel':
         panel_points(data.get('name'), data.get('rotation'))
         panel_points(data.get('name'), data.get('touchRotation',data.get('rotation')))
-    elif op == 'open-settings':
+    elif op in ('open-settings', 'app-switcher-home'):
         if set(data) != {'op'}:
-            raise ValueError('invalid Settings request')
+            raise ValueError('invalid system request')
+    elif op == 'restart-device':
+        if set(data) != {'op','confirm'} or data.get('confirm') is not True:
+            raise ValueError('restart requires explicit confirmation')
     elif op in ('paste','clipboard-set'):
         if not isinstance(data.get('text'), str) or not data['text']:
             raise ValueError('no text')
@@ -197,14 +216,44 @@ async def dispatch_job(server, body):
                         await checked(server._handle_touch, {'type':'contact','x':x,'y':y})
                         await asyncio.sleep(.032 if name=='app-switcher' else (.025 if name=='notifications' else .018))
                     if name=='app-switcher':
-                        # A continuous bottom-edge swipe, then a deliberate
-                        # pause at the center before lifting, like Face ID iOS.
-                        await asyncio.sleep(.45)
+                        # Repeat in-contact samples at the end of the swipe.
+                        # A silent pause may not register as a held digitizer
+                        # contact on all remote HID implementations.
+                        for _ in range(8):
+                            if getattr(server,'_display_rotation',None)!=rotation:
+                                raise RuntimeError('orientation changed')
+                            await checked(server._handle_touch, {'type':'contact','x':x,'y':y})
+                            await asyncio.sleep(.075)
                     if getattr(server,'_display_rotation',None)!=rotation:
                         raise RuntimeError('orientation changed')
                 finally:
                     if alive():
                         await release_touch()
+            elif op == 'app-switcher-home':
+                await release_touch()
+                await key([])
+                # Explicit alternate for devices with a Home button.
+                try:
+                    for index in range(2):
+                        await checked(server._handle_button, {'name':'home','state':'press'})
+                        if index == 0:
+                            await asyncio.sleep(.12)
+                except (Exception, asyncio.CancelledError):
+                    if alive():
+                        with contextlib.suppress(Exception):
+                            await checked(server._handle_button, {'name':'home','state':'up'})
+                    raise
+            elif op == 'restart-device':
+                await release_touch()
+                await key([])
+                try:
+                    await asyncio.wait_for(restart_connected_iphone(server, alive), timeout=8)
+                except Exception as exc:
+                    LOG.info('iPhone restart not confirmed (%s)',type(exc).__name__)
+                    if alive():
+                        return 422, b'restart not confirmed; check iPhone before retrying'
+                    raise
+                return 200, b'restart acknowledged'
             elif op == 'open-settings':
                 await release_touch()
                 await key([])
@@ -233,13 +282,15 @@ async def dispatch_job(server, body):
                     await asyncio.sleep(.05)
         try:
             result = await asyncio.wait_for(run(), timeout=12)
+            if data['op']=='restart-device' and result==(200,b'restart acknowledged'):
+                return result
             if not alive():
                 return 503, b'device session changed'
             return result if result is not None else (200, b'ok')
         except (Exception, asyncio.CancelledError) as exc:
             # No clipboard/key content in log. Never retry an ambiguous input.
             LOG.warning('Input %s failed (%s)', data['op'], type(exc).__name__)
-            if alive() and data['op'] in ('touch', 'key', 'release-all', 'system-panel', 'open-settings'):
+            if alive() and data['op'] in ('touch', 'key', 'release-all', 'system-panel', 'open-settings', 'app-switcher-home', 'restart-device'):
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(release_touch(), timeout=.5)
                 with contextlib.suppress(Exception):
@@ -672,7 +723,9 @@ def main():
         from pymobiledevice3.services.dvt.instruments.screenshot import Screenshot
         from pymobiledevice3.remote.core_device.app_service import AppServiceService
         from pymobiledevice3.services.dvt.instruments.sysmontap import Sysmontap
-        if not all(callable(x) for x in (pmd_main, list_devices, auto_mount, DvtProvider, Screenshot.get_screenshot, AppServiceService.launch_application,Sysmontap.create,Sysmontap.iter_processes)):
+        from pymobiledevice3.lockdown import create_using_usbmux
+        from pymobiledevice3.services.diagnostics import DiagnosticsService
+        if not all(callable(x) for x in (pmd_main, list_devices, auto_mount, DvtProvider, Screenshot.get_screenshot, AppServiceService.launch_application,Sysmontap.create,Sysmontap.iter_processes,create_using_usbmux,DiagnosticsService.restart)):
             raise SystemExit('Missing USB/CLI entrypoints')
         print('Native bridge source and CLI compatibility PASS'); return 0
     for k in tuple(os.environ):

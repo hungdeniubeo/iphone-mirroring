@@ -59,10 +59,10 @@ struct MirrorWindowLayout {
     static let minimumSize=CGSize(width:265,height:440)
     static let landscapeMinimumSize=CGSize(width:265,height:290)
     static let stageSidePadding:CGFloat=1
-    static let dockButtonSize:CGFloat=26
-    static let dockSpacing:CGFloat=3
-    static let dockContentWidth:CGFloat=8*dockButtonSize+2+9*dockSpacing
-    static let dockWidth:CGFloat=dockContentWidth+12
+    static let dockButtonSize:CGFloat=24
+    static let dockSpacing:CGFloat=2
+    static let dockContentWidth:CGFloat=9*dockButtonSize+1+9*dockSpacing
+    static let dockWidth:CGFloat=dockContentWidth+14
     static let quickButtonWidth:CGFloat=78
     static func preferredSize(visible:CGSize)->CGSize {
         let w=visible.width.isFinite && visible.width>0 ? visible.width-24:defaultSize.width

@@ -209,7 +209,7 @@ private final class MirrorPhoneStage:NSView {
     private var initialFitSize:CGSize?
     private var windowLandscape=false,portraitFrame:NSRect?
     private var portraitAutosaveName:String?
-    private var appSwitcherButton:NSButton!
+    private var appSwitcherButton:NSButton!,ramButton:NSButton!
     private var recording=false, recordingStopping=false, pendingRecordingQuit=false
     private var lastRecording:URL?
     private let shortcutNames=["Home","Lock","Rotate Right","Screenshot","Screen Recording","App Manager"]
@@ -439,10 +439,11 @@ private final class MirrorPhoneStage:NSView {
         capture.primary=true;captureButton=capture
         let audio=iconButton("Sound controls","speaker.wave.2.fill",#selector(showAudioMenu(_:)),"audio",size:MirrorWindowLayout.dockButtonSize,fallback:"speaker.wave.2")
         let more=iconButton("More controls and settings","ellipsis",#selector(showMoreMenu(_:)),"more",size:MirrorWindowLayout.dockButtonSize,fallback:"ellipsis.circle")
-        // Camera remains a one-click action; sound and Siri remain available in menus.
-        controlButtons += [rotateButton,clipboardButton,audio]
-        dockButtons=[home,lock,appSwitcherButton,rotateButton,capture,clipboardButton,audio,more]
-        let dock=NSStackView(views:[home,lock,appSwitcherButton,dockSeparator(),rotateButton,capture,clipboardButton,dockSeparator(),audio,more])
+        ramButton=iconButton("Refresh RAM · choose app switcher or restart","memorychip",#selector(refreshRAM(_:)),"refresh-ram",size:MirrorWindowLayout.dockButtonSize,fallback:"arrow.clockwise")
+        // Nine controls fit the existing dock without widening the phone window.
+        controlButtons += [rotateButton,clipboardButton,audio,ramButton]
+        dockButtons=[home,lock,appSwitcherButton,rotateButton,capture,clipboardButton,audio,ramButton,more]
+        let dock=NSStackView(views:[home,lock,appSwitcherButton,dockSeparator(),rotateButton,capture,clipboardButton,audio,ramButton!,more])
         chromeButtons=dockButtons+[retry,pinButton!,ipaButton!,managerButton!,updateButton!]
         dock.orientation = .horizontal;dock.alignment = .centerY;dock.spacing=MirrorWindowLayout.dockSpacing
         dock.translatesAutoresizingMaskIntoConstraints=false
@@ -470,7 +471,7 @@ private final class MirrorPhoneStage:NSView {
             network.leadingAnchor.constraint(equalTo:settings.trailingAnchor,constant:4),network.centerYAnchor.constraint(equalTo:quickRow.centerYAnchor),
             line.topAnchor.constraint(equalTo:quickRow.bottomAnchor,constant:1),line.heightAnchor.constraint(equalToConstant:1),
             line.leadingAnchor.constraint(equalTo:dockPanel.leadingAnchor,constant:6),line.trailingAnchor.constraint(equalTo:dockPanel.trailingAnchor,constant:-6),
-            dock.leadingAnchor.constraint(equalTo:dockPanel.leadingAnchor,constant:6),dock.trailingAnchor.constraint(equalTo:dockPanel.trailingAnchor,constant:-6),
+            dock.leadingAnchor.constraint(equalTo:dockPanel.leadingAnchor,constant:7),dock.trailingAnchor.constraint(equalTo:dockPanel.trailingAnchor,constant:-7),
             dock.topAnchor.constraint(equalTo:line.bottomAnchor,constant:2),dock.bottomAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:-2)
         ])
         clipLabel=label("⌘C / ⌘V · Text sync off",size:10);clipLabel.alignment = .center
@@ -512,6 +513,7 @@ private final class MirrorPhoneStage:NSView {
         if !on {captureEpoch+=1;captureTask?.cancel();captureTask=nil;captureBusy=false;stopNativeAudio();systemActionEpoch+=1;systemActionBusy=false}
         quickButtons.forEach{$0.isEnabled=on && !systemActionBusy}
         appSwitcherButton.isEnabled=on && !systemActionBusy
+        ramButton.isEnabled=on && !systemActionBusy
         deviceManager?.setPerformanceConnection(on ? api:nil)
         refreshCaptureButton(available:on)
     }
@@ -560,29 +562,58 @@ private final class MirrorPhoneStage:NSView {
         let wifi=actionItem("Wi-Fi — full on/off in Settings",#selector(openWiFiSettings(_:)))
         let cellular=actionItem("Cellular — LTE / 5G in Settings",#selector(openCellularSettings(_:)))
         let switcher=actionItem("App Switcher",#selector(openAppSwitcher(_:)))
-        let items=[notifications,settings,network,legacy,wifi,cellular,switcher]
-        for item in items {item.isEnabled=connected && !systemActionBusy && window?.attachedSheet==nil}
+        let homeSwitcher=actionItem("App Switcher — double Home",#selector(openHomeAppSwitcher(_:)))
+        let ram=actionItem("Refresh RAM…",#selector(refreshRAM(_:)))
+        let items=[notifications,settings,network,legacy,wifi,cellular,switcher,homeSwitcher,ram]
+        for item in items {item.isEnabled=validateMenuItem(item)}
         return items
     }
     private func requestSystemAction(_ name:String,successHint:String) {
         guard connected,!systemActionBusy,window.attachedSheet==nil,let pump=pump,pump.ready else{return}
         var payload:[String:Any]=["op":"open-settings"]
-        if name != "settings" {
+        if name == "app-switcher-home" {
+            payload=["op":"app-switcher-home"]
+        } else if name == "restart-device" {
+            guard !recording,!recordingStopping,deviceManager?.isDeviceOperationRunning != true else {
+                setClipStatus("Finish recording or device operations first");return
+            }
+            payload=["op":"restart-device","confirm":true]
+        } else if name != "settings" {
             guard let geometry=phone.geometry else{setClipStatus("Wait for iPhone screen orientation");return}
             payload=["op":"system-panel","name":name,"rotation":geometry.deviceRotation ?? geometry.rotation,"touchRotation":geometry.rotation]
         }
         window.makeFirstResponder(phone);phone.cancelInput()
         systemActionBusy=true;systemActionEpoch+=1;let epoch=systemActionEpoch
-        quickButtons.forEach{$0.isEnabled=false};appSwitcherButton.isEnabled=false
-        setClipStatus("Sending iPhone shortcut…")
+        quickButtons.forEach{$0.isEnabled=false};appSwitcherButton.isEnabled=false;ramButton.isEnabled=false
+        setClipStatus(name=="restart-device" ? "Requesting iPhone restart…":"Sending iPhone shortcut…")
         pump.enqueue(payload,kind:"system"){[weak self] ok in
             guard let self=self,self.systemActionEpoch==epoch else{return}
-            self.systemActionBusy=false;self.quickButtons.forEach{$0.isEnabled=self.connected};self.appSwitcherButton.isEnabled=self.connected
-            self.setClipStatus(ok ? successHint:"Shortcut unavailable · check iPhone or use the mirrored screen")
+            self.systemActionBusy=false;self.quickButtons.forEach{$0.isEnabled=self.connected};self.appSwitcherButton.isEnabled=self.connected;self.ramButton.isEnabled=self.connected
+            let failure=name=="restart-device" ? "Restart not confirmed · check iPhone before retrying":"Shortcut unavailable · check iPhone or use the mirrored screen"
+            self.setClipStatus(ok ? successHint:failure)
         }
     }
     @objc private func openNotifications(_ sender:Any?){requestSystemAction("notifications",successHint:"Notification gesture sent · check iPhone screen")}
-    @objc private func openAppSwitcher(_ sender:Any?){requestSystemAction("app-switcher",successHint:"App Switcher gesture sent · swipe cards up to close")}
+    @objc private func openAppSwitcher(_ sender:Any?){requestSystemAction("app-switcher",successHint:"App Switcher gesture sent · check iPhone screen")}
+    @objc private func openHomeAppSwitcher(_ sender:Any?){requestSystemAction("app-switcher-home",successHint:"Double Home sent · check iPhone screen")}
+    @objc private func refreshRAM(_ sender:Any?) {
+        guard connected,!systemActionBusy,window.attachedSheet==nil,
+              !recording,!recordingStopping,deviceManager?.isDeviceOperationRunning != true else {
+            setClipStatus("Finish recording or device operations first");return
+        }
+        let generation=bridgeGeneration,epoch=systemActionEpoch
+        let alert=NSAlert();alert.messageText="Refresh iPhone RAM"
+        alert.informativeText="iOS manages RAM automatically. Restarting clears volatile memory but disconnects mirroring and can lose unsaved work. Save your work first. Alternatively, open App Switcher to close only an unresponsive app; this does not clear all RAM."
+        alert.addButton(withTitle:"Restart iPhone")
+        alert.addButton(withTitle:"Open App Switcher")
+        alert.addButton(withTitle:"Cancel")
+        alert.buttons[0].hasDestructiveAction=true
+        alert.beginSheetModal(for:window){[weak self] response in
+            guard let self=self,self.bridgeGeneration==generation,self.systemActionEpoch==epoch,self.connected,!self.closing else{return}
+            if response == .alertFirstButtonReturn {self.requestSystemAction("restart-device",successHint:"Restart acknowledged · unlock iPhone after reboot")}
+            else if response == .alertSecondButtonReturn {self.openAppSwitcher(nil)}
+        }
+    }
     @objc private func openPhoneSettings(_ sender:Any?){requestSystemAction("settings",successHint:"Settings launch requested · check iPhone screen")}
     @objc private func openNetwork(_ sender:Any?){requestSystemAction("control-center",successHint:"Control Center gesture sent · tap Wi-Fi or Cellular Data; hold Wi-Fi to choose a network")}
     @objc private func openLegacyNetwork(_ sender:Any?){requestSystemAction("control-center-home-button",successHint:"Control Center gesture sent · tap Wi-Fi or Cellular Data")}
@@ -753,7 +784,8 @@ private final class MirrorPhoneStage:NSView {
         })==true {lastExpiryCheck=uptime}
     }
     func validateMenuItem(_ menuItem:NSMenuItem)->Bool {
-        if let action=menuItem.action,[#selector(openNotifications(_:)),#selector(openPhoneSettings(_:)),#selector(openNetwork(_:)),#selector(openLegacyNetwork(_:)),#selector(openWiFiSettings(_:)),#selector(openCellularSettings(_:)),#selector(openAppSwitcher(_:))].contains(action){return connected && !systemActionBusy && window?.attachedSheet==nil}
+        if menuItem.action == #selector(refreshRAM(_:)){return connected && !systemActionBusy && window?.attachedSheet==nil && !recording && !recordingStopping && deviceManager?.isDeviceOperationRunning != true}
+        if let action=menuItem.action,[#selector(openNotifications(_:)),#selector(openPhoneSettings(_:)),#selector(openNetwork(_:)),#selector(openLegacyNetwork(_:)),#selector(openWiFiSettings(_:)),#selector(openCellularSettings(_:)),#selector(openAppSwitcher(_:)),#selector(openHomeAppSwitcher(_:))].contains(action){return connected && !systemActionBusy && window?.attachedSheet==nil}
         if menuItem.action == #selector(toggleTouchRecording(_:)){menuItem.title=phone.recordingTouches ? "Stop Touch Recording":"Record Touch Gestures";return connected && window.attachedSheet==nil && !phone.playingTouches}
         if menuItem.action == #selector(playTouchMacro(_:)){return connected && window.attachedSheet==nil && phone.hasTouchMacro && !phone.playingTouches && !phone.recordingTouches}
         if menuItem.action == #selector(stopTouchMacro(_:)){return phone.playingTouches}
@@ -1252,7 +1284,9 @@ private final class MirrorPhoneStage:NSView {
         test("hardware-commands",Set(direct+menuHardware.compactMap{$0.representedObject as? String}) == Set(["home","lock","volume-up","volume-down","mute","siri"]))
         test("hardware-menu-actions",menuHardware.allSatisfy{$0.action == #selector(hardwareMenu(_:)) && $0.target === self})
         test("offline-hardware-menu-disabled",menuHardware.allSatisfy{!$0.isEnabled && !validateMenuItem($0)})
-        test("dock-order",dockButtons.compactMap{$0.identifier?.rawValue} == ["home","lock","app-switcher","rotate","capture","clipboard","audio","more"])
+        test("dock-order",dockButtons.compactMap{$0.identifier?.rawValue} == ["home","lock","app-switcher","rotate","capture","clipboard","audio","refresh-ram","more"])
+        test("ram-button-action",ramButton.action == #selector(refreshRAM(_:)) && ramButton.target === self && !ramButton.isEnabled)
+        test("legacy-switcher-menu",systemMenuItems().contains{$0.action == #selector(openHomeAppSwitcher(_:))})
         test("dock-all-icons",dockButtons.allSatisfy{$0.image != nil && !($0.toolTip ?? "").isEmpty})
         test("system-shortcut-order",quickButtons.compactMap{$0.identifier?.rawValue}==["notifications","settings","network"])
         test("system-shortcut-icons",quickButtons.allSatisfy{$0.image != nil && !($0.toolTip ?? "").isEmpty && !$0.isEnabled})
@@ -1260,7 +1294,7 @@ private final class MirrorPhoneStage:NSView {
         test("camera-neutral-emphasis",captureButton.primary && !captureButton.accent && captureButton.contentTintColor == .labelColor)
         test("accessible-device-controls",controlButtons.allSatisfy{!($0.toolTip ?? "").isEmpty})
         test("phone-accepts-keyboard",phone.acceptsFirstResponder)
-        test("all-chrome-controls-attached",chromeButtons.count == 16 && chromeButtons.allSatisfy{$0.window === window})
+        test("all-chrome-controls-attached",chromeButtons.count == 17 && chromeButtons.allSatisfy{$0.window === window})
         setStatus("Waiting for USB stream: offline",ready:false)
         test("waiting-state",statusLabel.stringValue == "Waiting for iPhone")
         setStatus("Connected · native HEVC",ready:true);setControls(true)
@@ -1268,11 +1302,12 @@ private final class MirrorPhoneStage:NSView {
         test("connected-placeholder-hidden",phoneStage.standby.isHidden && phone.showsVideo)
         test("connected-device-controls",controlButtons.allSatisfy{$0.isEnabled})
         test("connected-camera-enabled",captureButton.isEnabled)
+        test("connected-ram-enabled",ramButton.isEnabled)
         connected=true
         test("connected-hardware-menu-enabled",(audioMenuItems()+[siriMenuItem()]).allSatisfy{$0.isEnabled && validateMenuItem($0)})
         test("connected-system-menu-enabled",systemMenuItems().allSatisfy{$0.isEnabled && validateMenuItem($0)})
         systemActionBusy=true;setControls(true)
-        test("busy-system-shortcuts-disabled",quickButtons.allSatisfy{!$0.isEnabled} && !appSwitcherButton.isEnabled && systemMenuItems().allSatisfy{!$0.isEnabled})
+        test("busy-system-shortcuts-disabled",quickButtons.allSatisfy{!$0.isEnabled} && !appSwitcherButton.isEnabled && !ramButton.isEnabled && systemMenuItems().allSatisfy{!$0.isEnabled})
         systemActionBusy=false;setControls(true)
         connected=false
         captureBusy=true;setControls(true);test("busy-camera-disabled",!captureButton.isEnabled)
