@@ -455,12 +455,19 @@ private final class MirrorPhoneStage:NSView {
         let settings=quickButton("Settings","gearshape",#selector(openPhoneSettings(_:)),"settings","Open the iPhone Settings app (not Mac Settings)")
         let network=quickButton("Network","wifi",#selector(openNetwork(_:)),"network","Open Control Center to switch Wi-Fi networks or cellular data")
         quickButtons=[notifications,settings,network];controlButtons += quickButtons;chromeButtons += quickButtons
-        let quickRow=NSStackView(views:quickButtons);quickRow.orientation = .horizontal;quickRow.alignment = .centerY;quickRow.spacing=4
-        quickRow.translatesAutoresizingMaskIntoConstraints=false;dockPanel.addSubview(quickRow)
+        // Anchor the middle button directly to the row's center. NSStackView's
+        // fitted width can shift its arranged content after a window resize.
+        let quickRow=NSView();quickRow.translatesAutoresizingMaskIntoConstraints=false
+        dockPanel.addSubview(quickRow)
+        for button in quickButtons {quickRow.addSubview(button)}
         let line=NSBox();line.boxType = .separator;line.translatesAutoresizingMaskIntoConstraints=false;dockPanel.addSubview(line)
         NSLayoutConstraint.activate([
             dockPanel.widthAnchor.constraint(equalToConstant:MirrorWindowLayout.dockWidth),dockPanel.heightAnchor.constraint(equalToConstant:64),
-            quickRow.centerXAnchor.constraint(equalTo:dockPanel.centerXAnchor),quickRow.topAnchor.constraint(equalTo:dockPanel.topAnchor,constant:2),quickRow.heightAnchor.constraint(equalToConstant:26),
+            quickRow.leadingAnchor.constraint(equalTo:dockPanel.leadingAnchor),quickRow.trailingAnchor.constraint(equalTo:dockPanel.trailingAnchor),
+            quickRow.topAnchor.constraint(equalTo:dockPanel.topAnchor,constant:2),quickRow.heightAnchor.constraint(equalToConstant:26),
+            settings.centerXAnchor.constraint(equalTo:quickRow.centerXAnchor),settings.centerYAnchor.constraint(equalTo:quickRow.centerYAnchor),
+            notifications.trailingAnchor.constraint(equalTo:settings.leadingAnchor,constant:-4),notifications.centerYAnchor.constraint(equalTo:quickRow.centerYAnchor),
+            network.leadingAnchor.constraint(equalTo:settings.trailingAnchor,constant:4),network.centerYAnchor.constraint(equalTo:quickRow.centerYAnchor),
             line.topAnchor.constraint(equalTo:quickRow.bottomAnchor,constant:1),line.heightAnchor.constraint(equalToConstant:1),
             line.leadingAnchor.constraint(equalTo:dockPanel.leadingAnchor,constant:6),line.trailingAnchor.constraint(equalTo:dockPanel.trailingAnchor,constant:-6),
             dock.leadingAnchor.constraint(equalTo:dockPanel.leadingAnchor,constant:6),dock.trailingAnchor.constraint(equalTo:dockPanel.trailingAnchor,constant:-6),
@@ -1306,6 +1313,10 @@ private final class MirrorPhoneStage:NSView {
                 let quickOrdered=zip(quickRects,quickRects.dropFirst()).allSatisfy{$0.0.maxX<=$0.1.minX+0.5}
                 test("\(label)-quick-row-fit",quickOrdered && quickRects.allSatisfy{abs($0.width-MirrorWindowLayout.quickButtonWidth)<0.5 && abs($0.height-26)<0.5 && allowed.contains($0)})
                 test("\(label)-quick-row-separated",quickRects.allSatisfy{q in dockRects.allSatisfy{!q.intersects($0)}})
+                test("\(label)-quick-row-spacing",zip(quickRects,quickRects.dropFirst()).allSatisfy{abs($0.1.minX-$0.0.maxX-4)<1})
+                if abs(quickRects[1].midX-root.bounds.midX)>=1 {
+                    print("DETAIL ui/\(label) quick-row=\(quickRects.map{NSStringFromRect($0)}) root=\(NSStringFromRect(root.bounds))")
+                }
                 test("\(label)-quick-row-centered",abs(quickRects[1].midX-root.bounds.midX)<1)
             }
         }
