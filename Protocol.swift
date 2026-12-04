@@ -56,11 +56,12 @@ func normalizedRotation(_ degrees: Int) -> Int { let d = (degrees%360+360)%360; 
 // Fit a compact portrait window while reserving enough width for every control.
 struct MirrorWindowLayout {
     static let defaultSize=CGSize(width:294,height:760)
-    static let minimumSize=CGSize(width:264,height:440)
+    static let minimumSize=CGSize(width:265,height:440)
+    static let landscapeMinimumSize=CGSize(width:265,height:290)
     static let stageSidePadding:CGFloat=1
-    static let dockButtonSize:CGFloat=30
+    static let dockButtonSize:CGFloat=26
     static let dockSpacing:CGFloat=3
-    static let dockContentWidth:CGFloat=7*dockButtonSize+2+8*dockSpacing
+    static let dockContentWidth:CGFloat=8*dockButtonSize+2+9*dockSpacing
     static let dockWidth:CGFloat=dockContentWidth+12
     static let quickButtonWidth:CGFloat=78
     static func preferredSize(visible:CGSize)->CGSize {
@@ -70,6 +71,30 @@ struct MirrorWindowLayout {
         let portrait=PhoneStageLayout.defaultSize
         let preferredWidth=ceil(defaultSize.width-(defaultSize.height-height)*portrait.width/portrait.height)
         return CGSize(width:max(minimumSize.width,min(preferredWidth,w)),height:height)
+    }
+    // Rendered orientation, not the sensor rotation: some HEVC frames
+    // arrive already rotated and therefore need no additional transform.
+    static func displayedAspect(size:CGSize,rotation:Int)->CGFloat? {
+        guard size.width.isFinite,size.height.isFinite,size.width>0,size.height>0 else{return nil}
+        let r=normalizedRotation(rotation),side=r==90 || r==270
+        let ratio=side ? size.height/size.width:size.width/size.height
+        return ratio.isFinite && ratio>0 ? ratio:nil
+    }
+    static func landscapeContentSize(stage:CGSize,size:CGSize,rotation:Int,chromeHeight:CGFloat,visible:CGSize)->CGSize? {
+        guard let ratio=displayedAspect(size:size,rotation:rotation),ratio>1,
+              stage.width.isFinite,stage.height.isFinite,stage.width>0,stage.height>0,
+              chromeHeight.isFinite,chromeHeight>=0,
+              visible.width.isFinite,visible.height.isFinite,
+              visible.width>=landscapeMinimumSize.width,visible.height>=landscapeMinimumSize.height else{return nil}
+        let horizontal=2*(PhoneStageLayout.inset+stageSidePadding)
+        let vertical=2*PhoneStageLayout.inset
+        let cap=min(visible.width-horizontal,(visible.height-chromeHeight-vertical)*ratio)
+        guard cap.isFinite,cap>0 else{return nil}
+        let desired=max(stage.width-2*PhoneStageLayout.inset,stage.height-2*PhoneStageLayout.inset,
+                        landscapeMinimumSize.width-horizontal,(landscapeMinimumSize.height-chromeHeight-vertical)*ratio)
+        let image=min(cap,desired)
+        return CGSize(width:min(visible.width,max(landscapeMinimumSize.width,ceil(image+horizontal))),
+                      height:min(visible.height,max(landscapeMinimumSize.height,ceil(image/ratio+chromeHeight+vertical))))
     }
     // Use the actual available stage, not the already aspect-fitted video
     // height. Include the outer padding once; preserve the whole source frame.

@@ -207,6 +207,9 @@ private final class MirrorPhoneStage:NSView {
     private var miniMode=false, showLiveStats=false
     // Only a new saved-frame slot may auto-fit; do not override user resizing.
     private var initialFitSize:CGSize?
+    private var windowLandscape=false,portraitFrame:NSRect?
+    private var portraitAutosaveName:String?
+    private var appSwitcherButton:NSButton!
     private var recording=false, recordingStopping=false, pendingRecordingQuit=false
     private var lastRecording:URL?
     private let shortcutNames=["Home","Lock","Rotate Right","Screenshot","Screen Recording","App Manager"]
@@ -428,6 +431,8 @@ private final class MirrorPhoneStage:NSView {
 
         let home=control("Home","home","house.fill")
         let lock=control("Lock","lock","lock.fill")
+        appSwitcherButton=iconButton("App Switcher · swipe app cards up to close","rectangle.on.rectangle",#selector(openAppSwitcher(_:)),"app-switcher",size:MirrorWindowLayout.dockButtonSize,fallback:"square.stack")
+        controlButtons.append(appSwitcherButton)
         rotateButton=iconButton("Rotate right","iphone.landscape",#selector(rotateRight(_:)),"rotate",size:MirrorWindowLayout.dockButtonSize,fallback:"rotate.right")
         clipboardButton=iconButton("Clipboard and Unicode text","doc.on.clipboard",#selector(showClipboardMenu(_:)),"clipboard",size:MirrorWindowLayout.dockButtonSize,fallback:"clipboard")
         let capture=iconButton("Capture screenshot (⌘⇧S)","camera.fill",#selector(captureScreenshot(_:)),"capture",size:MirrorWindowLayout.dockButtonSize,fallback:"camera")
@@ -436,15 +441,15 @@ private final class MirrorPhoneStage:NSView {
         let more=iconButton("More controls and settings","ellipsis",#selector(showMoreMenu(_:)),"more",size:MirrorWindowLayout.dockButtonSize,fallback:"ellipsis.circle")
         // Camera remains a one-click action; sound and Siri remain available in menus.
         controlButtons += [rotateButton,clipboardButton,audio]
-        dockButtons=[home,lock,rotateButton,capture,clipboardButton,audio,more]
-        let dock=NSStackView(views:[home,lock,dockSeparator(),rotateButton,capture,clipboardButton,dockSeparator(),audio,more])
+        dockButtons=[home,lock,appSwitcherButton,rotateButton,capture,clipboardButton,audio,more]
+        let dock=NSStackView(views:[home,lock,appSwitcherButton,dockSeparator(),rotateButton,capture,clipboardButton,dockSeparator(),audio,more])
         chromeButtons=dockButtons+[retry,pinButton!,ipaButton!,managerButton!,updateButton!]
         dock.orientation = .horizontal;dock.alignment = .centerY;dock.spacing=MirrorWindowLayout.dockSpacing
         dock.translatesAutoresizingMaskIntoConstraints=false
         let dockPanel=MirrorSurface();dockPanel.radius=11;dockPanel.outlined=false
         dockPanel.fill=NSColor.controlBackgroundColor.withAlphaComponent(0.55)
         dockPanel.translatesAutoresizingMaskIntoConstraints=false;dockPanel.addSubview(dock)
-        // Keep every action and the centered camera in a narrower dock.
+        // Keep all existing actions plus App Switcher in a narrower dock.
         // The second row fits the same narrow window without overlap.
         let notifications=quickButton("Notifications","bell",#selector(openNotifications(_:)),"notifications","Open iPhone Notification Center")
         let settings=quickButton("Settings","gearshape",#selector(openPhoneSettings(_:)),"settings","Open the iPhone Settings app (not Mac Settings)")
@@ -486,6 +491,7 @@ private final class MirrorPhoneStage:NSView {
             // resizes saved under the new name are respected thereafter.
             let frameName="iPhoneMirrorUnified.main.v6"
             let restored=window.setFrameUsingName(frameName)
+            portraitAutosaveName=frameName
             window.setFrameAutosaveName(frameName)
             if !restored{initialFitSize=window.frame.size}
         }
@@ -498,6 +504,7 @@ private final class MirrorPhoneStage:NSView {
         controlButtons.forEach{$0.isEnabled=on}
         if !on {captureEpoch+=1;captureTask?.cancel();captureTask=nil;captureBusy=false;stopNativeAudio();systemActionEpoch+=1;systemActionBusy=false}
         quickButtons.forEach{$0.isEnabled=on && !systemActionBusy}
+        appSwitcherButton.isEnabled=on && !systemActionBusy
         deviceManager?.setPerformanceConnection(on ? api:nil)
         refreshCaptureButton(available:on)
     }
@@ -545,7 +552,8 @@ private final class MirrorPhoneStage:NSView {
         let legacy=actionItem("Control Center — Home-button iPhone",#selector(openLegacyNetwork(_:)))
         let wifi=actionItem("Wi-Fi — full on/off in Settings",#selector(openWiFiSettings(_:)))
         let cellular=actionItem("Cellular — LTE / 5G in Settings",#selector(openCellularSettings(_:)))
-        let items=[notifications,settings,network,legacy,wifi,cellular]
+        let switcher=actionItem("App Switcher",#selector(openAppSwitcher(_:)))
+        let items=[notifications,settings,network,legacy,wifi,cellular,switcher]
         for item in items {item.isEnabled=connected && !systemActionBusy && window?.attachedSheet==nil}
         return items
     }
@@ -553,20 +561,21 @@ private final class MirrorPhoneStage:NSView {
         guard connected,!systemActionBusy,window.attachedSheet==nil,let pump=pump,pump.ready else{return}
         var payload:[String:Any]=["op":"open-settings"]
         if name != "settings" {
-            guard let rotation=phone.geometry?.rotation,[0,90,180,270].contains(rotation) else{setClipStatus("Wait for iPhone screen orientation");return}
-            payload=["op":"system-panel","name":name,"rotation":rotation]
+            guard let geometry=phone.geometry else{setClipStatus("Wait for iPhone screen orientation");return}
+            payload=["op":"system-panel","name":name,"rotation":geometry.deviceRotation ?? geometry.rotation,"touchRotation":geometry.rotation]
         }
         window.makeFirstResponder(phone);phone.cancelInput()
         systemActionBusy=true;systemActionEpoch+=1;let epoch=systemActionEpoch
-        quickButtons.forEach{$0.isEnabled=false}
+        quickButtons.forEach{$0.isEnabled=false};appSwitcherButton.isEnabled=false
         setClipStatus("Sending iPhone shortcut…")
         pump.enqueue(payload,kind:"system"){[weak self] ok in
             guard let self=self,self.systemActionEpoch==epoch else{return}
-            self.systemActionBusy=false;self.quickButtons.forEach{$0.isEnabled=self.connected}
+            self.systemActionBusy=false;self.quickButtons.forEach{$0.isEnabled=self.connected};self.appSwitcherButton.isEnabled=self.connected
             self.setClipStatus(ok ? successHint:"Shortcut unavailable · check iPhone or use the mirrored screen")
         }
     }
     @objc private func openNotifications(_ sender:Any?){requestSystemAction("notifications",successHint:"Notification gesture sent · check iPhone screen")}
+    @objc private func openAppSwitcher(_ sender:Any?){requestSystemAction("app-switcher",successHint:"App Switcher gesture sent · swipe cards up to close")}
     @objc private func openPhoneSettings(_ sender:Any?){requestSystemAction("settings",successHint:"Settings launch requested · check iPhone screen")}
     @objc private func openNetwork(_ sender:Any?){requestSystemAction("control-center",successHint:"Control Center gesture sent · tap Wi-Fi or Cellular Data; hold Wi-Fi to choose a network")}
     @objc private func openLegacyNetwork(_ sender:Any?){requestSystemAction("control-center-home-button",successHint:"Control Center gesture sent · tap Wi-Fi or Cellular Data")}
@@ -737,7 +746,7 @@ private final class MirrorPhoneStage:NSView {
         })==true {lastExpiryCheck=uptime}
     }
     func validateMenuItem(_ menuItem:NSMenuItem)->Bool {
-        if let action=menuItem.action,[#selector(openNotifications(_:)),#selector(openPhoneSettings(_:)),#selector(openNetwork(_:)),#selector(openLegacyNetwork(_:)),#selector(openWiFiSettings(_:)),#selector(openCellularSettings(_:))].contains(action){return connected && !systemActionBusy && window?.attachedSheet==nil}
+        if let action=menuItem.action,[#selector(openNotifications(_:)),#selector(openPhoneSettings(_:)),#selector(openNetwork(_:)),#selector(openLegacyNetwork(_:)),#selector(openWiFiSettings(_:)),#selector(openCellularSettings(_:)),#selector(openAppSwitcher(_:))].contains(action){return connected && !systemActionBusy && window?.attachedSheet==nil}
         if menuItem.action == #selector(toggleTouchRecording(_:)){menuItem.title=phone.recordingTouches ? "Stop Touch Recording":"Record Touch Gestures";return connected && window.attachedSheet==nil && !phone.playingTouches}
         if menuItem.action == #selector(playTouchMacro(_:)){return connected && window.attachedSheet==nil && phone.hasTouchMacro && !phone.playingTouches && !phone.recordingTouches}
         if menuItem.action == #selector(stopTouchMacro(_:)){return phone.playingTouches}
@@ -807,12 +816,66 @@ private final class MirrorPhoneStage:NSView {
         sender.state=window.styleMask.contains(.resizable) ? .on:.off
         (window.contentView as? MirrorWindowFrame)?.refreshFrame()
         window.invalidateShadow();window.makeFirstResponder(phone)
+        if window.styleMask.contains(.resizable),let geometry=phone.geometry{adaptWindow(geometry)}
     }
     // Preserve the current outer window proportions during native edge/corner dragging.
     private func lockResizeAspectRatio() {
         let size=window.frame.size
         guard size.width>0,size.height>0 else{return}
         window.aspectRatio=size
+    }
+    // Keep the last portrait frame independent from the temporary landscape
+    // layout. Skip automatic changes while the user is dragging, using a
+    // sheet, in full screen, or has explicitly disabled resizing.
+    private func adaptWindow(_ geometry:VideoGeometry) {
+        guard let aspect=MirrorWindowLayout.displayedAspect(size:CGSize(width:geometry.contentW,height:geometry.contentH),rotation:geometry.rotation),
+              aspect != 1,!window.inLiveResize,!window.isMiniaturized,
+              window.attachedSheet==nil,!window.styleMask.contains(.fullScreen),
+              window.styleMask.contains(.resizable),let root=window.contentView else{return}
+        let landscape=aspect>1
+        if landscape==windowLandscape {
+            if !landscape{fitInitialPortrait(geometry)}
+            return
+        }
+        root.layoutSubtreeIfNeeded();phoneStage.layoutSubtreeIfNeeded()
+        let available=(window.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x:0,y:0,width:900,height:900)
+        let previous=window.frame
+        if landscape {
+            let content=window.contentRect(forFrameRect:previous).size
+            let decoration=max(0,previous.height-content.height)
+            let visible=CGSize(width:max(0,available.width-20),height:max(0,available.height-20-decoration))
+            guard let target=MirrorWindowLayout.landscapeContentSize(stage:phoneStage.bounds.size,size:CGSize(width:geometry.contentW,height:geometry.contentH),rotation:geometry.rotation,chromeHeight:max(0,content.height-phoneStage.bounds.height),visible:visible) else{return}
+            initialFitSize=nil;portraitFrame=previous;windowLandscape=true
+            if let name=portraitAutosaveName {
+                window.saveFrame(usingName:name);window.setFrameAutosaveName("")
+            }
+            window.aspectRatio = .zero
+            window.contentMinSize=MirrorWindowLayout.landscapeMinimumSize
+            window.setContentSize(target)
+            var frame=window.frame;frame.origin=NSPoint(x:previous.midX-frame.width/2,y:previous.midY-frame.height/2)
+            frame.origin.x=max(available.minX,min(frame.origin.x,available.maxX-frame.width))
+            frame.origin.y=max(available.minY,min(frame.origin.y,available.maxY-frame.height))
+            window.setFrameOrigin(frame.origin)
+        }else{
+            windowLandscape=false;window.aspectRatio = .zero
+            window.contentMinSize=MirrorWindowLayout.minimumSize
+            if var frame=portraitFrame {
+                let content=window.contentRect(forFrameRect:frame).size
+                let maxW=max(MirrorWindowLayout.minimumSize.width,available.width-20)
+                let maxH=max(MirrorWindowLayout.minimumSize.height,available.height-20-max(0,frame.height-content.height))
+                if content.width>maxW || content.height>maxH {
+                    let scale=min(maxW/content.width,maxH/content.height)
+                    let resized=NSSize(width:max(MirrorWindowLayout.minimumSize.width,content.width*scale),height:max(MirrorWindowLayout.minimumSize.height,content.height*scale))
+                    frame.size=window.frameRect(forContentRect:NSRect(origin:.zero,size:resized)).size
+                }
+                frame.origin.x=max(available.minX,min(frame.origin.x,available.maxX-frame.width))
+                frame.origin.y=max(available.minY,min(frame.origin.y,available.maxY-frame.height))
+                window.setFrame(frame,display:true,animate:false)
+            }
+            portraitFrame=nil
+            if let name=portraitAutosaveName{window.setFrameAutosaveName(name);window.saveFrame(usingName:name)}
+        }
+        lockResizeAspectRatio()
     }
     private func fitInitialPortrait(_ geometry:VideoGeometry) {
         guard let initial=initialFitSize else{return}
@@ -1049,7 +1112,7 @@ private final class MirrorPhoneStage:NSView {
         stream=NativeStream(api:api,layer:phone.displayLayer);stream.setLowLatency(lowLatencyMode)
         stream.onGeometry={[weak self] geom in
             guard let self=self,self.bridgeGeneration==g else{return}
-            self.phoneStage.updateGeometry(geom);self.fitInitialPortrait(geom)
+            self.phoneStage.updateGeometry(geom);self.adaptWindow(geom)
         }
         stream.onRecovery={[weak self] reason in
             guard let self=self,self.bridgeGeneration==g,!self.closing,!self.restartRequested else{return}
@@ -1182,7 +1245,7 @@ private final class MirrorPhoneStage:NSView {
         test("hardware-commands",Set(direct+menuHardware.compactMap{$0.representedObject as? String}) == Set(["home","lock","volume-up","volume-down","mute","siri"]))
         test("hardware-menu-actions",menuHardware.allSatisfy{$0.action == #selector(hardwareMenu(_:)) && $0.target === self})
         test("offline-hardware-menu-disabled",menuHardware.allSatisfy{!$0.isEnabled && !validateMenuItem($0)})
-        test("dock-order",dockButtons.compactMap{$0.identifier?.rawValue} == ["home","lock","rotate","capture","clipboard","audio","more"])
+        test("dock-order",dockButtons.compactMap{$0.identifier?.rawValue} == ["home","lock","app-switcher","rotate","capture","clipboard","audio","more"])
         test("dock-all-icons",dockButtons.allSatisfy{$0.image != nil && !($0.toolTip ?? "").isEmpty})
         test("system-shortcut-order",quickButtons.compactMap{$0.identifier?.rawValue}==["notifications","settings","network"])
         test("system-shortcut-icons",quickButtons.allSatisfy{$0.image != nil && !($0.toolTip ?? "").isEmpty && !$0.isEnabled})
@@ -1190,7 +1253,7 @@ private final class MirrorPhoneStage:NSView {
         test("camera-neutral-emphasis",captureButton.primary && !captureButton.accent && captureButton.contentTintColor == .labelColor)
         test("accessible-device-controls",controlButtons.allSatisfy{!($0.toolTip ?? "").isEmpty})
         test("phone-accepts-keyboard",phone.acceptsFirstResponder)
-        test("all-chrome-controls-attached",chromeButtons.count == 15 && chromeButtons.allSatisfy{$0.window === window})
+        test("all-chrome-controls-attached",chromeButtons.count == 16 && chromeButtons.allSatisfy{$0.window === window})
         setStatus("Waiting for USB stream: offline",ready:false)
         test("waiting-state",statusLabel.stringValue == "Waiting for iPhone")
         setStatus("Connected · native HEVC",ready:true);setControls(true)
@@ -1202,7 +1265,7 @@ private final class MirrorPhoneStage:NSView {
         test("connected-hardware-menu-enabled",(audioMenuItems()+[siriMenuItem()]).allSatisfy{$0.isEnabled && validateMenuItem($0)})
         test("connected-system-menu-enabled",systemMenuItems().allSatisfy{$0.isEnabled && validateMenuItem($0)})
         systemActionBusy=true;setControls(true)
-        test("busy-system-shortcuts-disabled",quickButtons.allSatisfy{!$0.isEnabled} && systemMenuItems().allSatisfy{!$0.isEnabled})
+        test("busy-system-shortcuts-disabled",quickButtons.allSatisfy{!$0.isEnabled} && !appSwitcherButton.isEnabled && systemMenuItems().allSatisfy{!$0.isEnabled})
         systemActionBusy=false;setControls(true)
         connected=false
         captureBusy=true;setControls(true);test("busy-camera-disabled",!captureButton.isEnabled)
@@ -1237,7 +1300,7 @@ private final class MirrorPhoneStage:NSView {
                 let dockRects=dockButtons.map{$0.convert($0.bounds,to:root)}
                 let ordered=zip(dockRects,dockRects.dropFirst()).allSatisfy{$0.0.maxX <= $0.1.minX+0.5}
                 test("\(label)-dock-spacing",ordered && dockRects.allSatisfy{abs($0.width-MirrorWindowLayout.dockButtonSize)<0.5 && abs($0.height-MirrorWindowLayout.dockButtonSize)<0.5})
-                test("\(label)-camera-centered",abs(captureButton.convert(captureButton.bounds,to:root).midX-root.bounds.midX)<1)
+                test("\(label)-camera-near-center",abs(captureButton.convert(captureButton.bounds,to:root).midX-root.bounds.midX)<MirrorWindowLayout.dockButtonSize)
                 test("\(label)-compact-dock",abs(dockRects.last!.maxX-dockRects.first!.minX-MirrorWindowLayout.dockContentWidth)<0.5)
                 let quickRects=quickButtons.map{$0.convert($0.bounds,to:root)}
                 let quickOrdered=zip(quickRects,quickRects.dropFirst()).allSatisfy{$0.0.maxX<=$0.1.minX+0.5}
@@ -1274,6 +1337,20 @@ private final class MirrorPhoneStage:NSView {
         test("fit-window-preserves-height",abs(fitted.height-740)<1)
         test("fit-window-no-control-overlap",chromeButtons.allSatisfy{!$0.convert($0.bounds,to:root).intersects(phoneStage.convert(phoneStage.screenRect,to:root))})
         test("fit-window-full-rectangular-preview",phoneStage.screenRect==phone.contentRect && abs(phone.contentRect.width/phone.contentRect.height-1248.0/2704.0)<0.0001)
+        // Exercise the actual orientation transition after the layout tests.
+        if !window.styleMask.contains(.resizable){toggleWindowResizing(resizeItem)}
+        let portrait=window.frame
+        let landscapeGeometry=VideoGeometry(fullW:2704,fullH:1248,contentW:2704,contentH:1248,rotation:0,deviceRotation:90)
+        phoneStage.updateGeometry(landscapeGeometry);adaptWindow(landscapeGeometry)
+        root.layoutSubtreeIfNeeded();phoneStage.layoutSubtreeIfNeeded();phone.layoutSubtreeIfNeeded()
+        test("auto-landscape-window",windowLandscape && window.frame.width>window.frame.height && phoneStage.screenRect.width>phoneStage.screenRect.height)
+        let landscapeFrame=window.frame
+        adaptWindow(landscapeGeometry)
+        test("auto-landscape-no-repeat",window.frame==landscapeFrame)
+        let portraitGeometry=VideoGeometry(fullW:1248,fullH:2704,contentW:1248,contentH:2704,rotation:0,deviceRotation:0)
+        phoneStage.updateGeometry(portraitGeometry);adaptWindow(portraitGeometry)
+        test("auto-portrait-restores-size",!windowLandscape && abs(window.frame.width-portrait.width)<1 && abs(window.frame.height-portrait.height)<1)
+        test("auto-portrait-restores-resize-lock",abs(window.aspectRatio.width/window.aspectRatio.height-window.frame.width/window.frame.height)<0.0001)
         let manager=DeviceManager()
         for (name,ok) in manager.smokeChecks(){test(name,ok)}
         for (name,ok) in recordingAudioSmokeChecks(){test(name,ok)}
@@ -1282,7 +1359,17 @@ private final class MirrorPhoneStage:NSView {
     }
     #endif
     func windowDidEnterFullScreen(_ notification:Notification){(window.contentView as? MirrorWindowFrame)?.refreshFrame(fullScreen:true)}
-    func windowDidExitFullScreen(_ notification:Notification){(window.contentView as? MirrorWindowFrame)?.refreshFrame(fullScreen:false);window.invalidateShadow()}
+    func windowDidExitFullScreen(_ notification:Notification){
+        (window.contentView as? MirrorWindowFrame)?.refreshFrame(fullScreen:false);window.invalidateShadow()
+        if let geometry=phone.geometry{adaptWindow(geometry)}
+    }
+    func windowDidEndLiveResize(_ notification:Notification){if let geometry=phone.geometry{adaptWindow(geometry)}}
+    func windowDidDeminiaturize(_ notification:Notification){if let geometry=phone.geometry{adaptWindow(geometry)}}
+    func windowDidEndSheet(_ notification:Notification){
+        DispatchQueue.main.async{[weak self] in
+            guard let self=self,let geometry=self.phone.geometry else{return};self.adaptWindow(geometry)
+        }
+    }
     func windowDidBecomeKey(_ notification:Notification){(window.contentView as? MirrorWindowFrame)?.refreshFrame()}
     func windowDidResignKey(_ notification:Notification){phone.cancelInput();(window.contentView as? MirrorWindowFrame)?.refreshFrame()}
     func windowWillClose(_ notification:Notification){NSApp.terminate(nil)}

@@ -231,9 +231,9 @@ test("phone-stage/tiny-bounds") {
 for (name,visible,expected) in [
     ("large",CGSize(width:1920,height:1080),CGSize(width:294,height:760)),
     ("standard",CGSize(width:900,height:900),CGSize(width:294,height:760)),
-    ("short",CGSize(width:1280,height:700),CGSize(width:264,height:626)),
+    ("short",CGSize(width:1280,height:700),CGSize(width:265,height:626)),
     ("narrow",CGSize(width:300,height:900),CGSize(width:276,height:760)),
-    ("minimum",CGSize(width:250,height:400),CGSize(width:264,height:440)),
+    ("minimum",CGSize(width:250,height:400),CGSize(width:265,height:440)),
     ("invalid",CGSize(width:CGFloat.nan,height:CGFloat.infinity),CGSize(width:294,height:760))
 ] {
     test("window-layout/\(name)") {
@@ -277,11 +277,31 @@ test("window-layout/fit-actual-stage") {
     try expect(abs(screen.width/screen.height-size.width/size.height)<0.000001,"wrong aspect")
 }
 test("window-layout/fit-limits") {
-    try expect(MirrorWindowLayout.fittedWidth(stageHeight:400,visibleWidth:1440)==264,"minimum protects controls")
+    try expect(MirrorWindowLayout.fittedWidth(stageHeight:400,visibleWidth:1440)==265,"minimum protects controls")
     try expect(MirrorWindowLayout.fittedWidth(stageHeight:620,rotation:90,visibleWidth:800)==780,"landscape screen bound")
     try expect(MirrorWindowLayout.fittedWidth(stageHeight:0,visibleWidth:1440)==nil,"invalid height")
     try expect(MirrorWindowLayout.fittedWidth(stageHeight:600,size:.zero,visibleWidth:1440)==nil,"invalid source")
     try expect(MirrorWindowLayout.fittedWidth(stageHeight:600,visibleWidth:.infinity)==nil,"invalid display")
+}
+test("window-layout/landscape-actual-rendered-aspect") {
+    let portrait=CGSize(width:1248,height:2704),landscape=CGSize(width:2704,height:1248)
+    try expect(MirrorWindowLayout.displayedAspect(size:portrait,rotation:0)!<1,"portrait")
+    try expect(MirrorWindowLayout.displayedAspect(size:portrait,rotation:90)!>1,"transformed landscape")
+    try expect(MirrorWindowLayout.displayedAspect(size:landscape,rotation:0)!>1,"pre-rotated landscape")
+    try expect(MirrorWindowLayout.displayedAspect(size:.zero,rotation:0)==nil,"invalid geometry")
+}
+test("window-layout/landscape-fits-preview-and-display") {
+    let device=CGSize(width:2704,height:1248),stage=CGSize(width:292,height:620),visible=CGSize(width:1000,height:760),chrome:CGFloat=116
+    guard let result=MirrorWindowLayout.landscapeContentSize(stage:stage,size:device,rotation:0,chromeHeight:chrome,visible:visible) else{throw TestFailure(description:"landscape unavailable")}
+    try expect(result.width>result.height && result.width>=620,"landscape not enlarged")
+    let videoStage=CGRect(x:0,y:0,width:result.width-2*MirrorWindowLayout.stageSidePadding,height:result.height-chrome)
+    let image=PhoneStageLayout.screen(in:videoStage,size:device)
+    try expect(abs(image.width/image.height-device.width/device.height)<0.000001,"distorted aspect")
+    try expect(videoStage.width-image.width<=5 && videoStage.height-image.height<=5,"unnecessary padding")
+    let limited=MirrorWindowLayout.landscapeContentSize(stage:stage,size:device,rotation:0,chromeHeight:chrome,visible:CGSize(width:500,height:360))
+    try expect(limited != nil && limited!.width<=500 && limited!.height<=360,"small display overflow")
+    try expect(MirrorWindowLayout.landscapeContentSize(stage:stage,size:device,rotation:0,chromeHeight:chrome,visible:CGSize(width:200,height:200))==nil,"unsafe minimum")
+    try expect(MirrorWindowLayout.landscapeContentSize(stage:stage,size:CGSize(width:1248,height:2704),rotation:0,chromeHeight:chrome,visible:visible)==nil,"portrait not landscape")
 }
 test("manager-expiry/countdown") {
     let now=Date(timeIntervalSince1970:2000000000)

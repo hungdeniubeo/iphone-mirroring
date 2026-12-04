@@ -42,7 +42,8 @@ def encode(obj):
 
 
 SYSTEM_PANELS = {
-    'notifications': (0.36, 0.0, 0.60),
+    'notifications': (0.16, 0.0, 0.74),
+    'app-switcher': (0.50, 1.0, 0.50),
     'control-center': (0.94, 0.0, 0.60),
     'control-center-home-button': (0.50, 1.0, 0.40),
 }
@@ -87,6 +88,7 @@ def parse_job(body):
             raise ValueError('invalid button')
     elif op == 'system-panel':
         panel_points(data.get('name'), data.get('rotation'))
+        panel_points(data.get('name'), data.get('touchRotation',data.get('rotation')))
     elif op == 'open-settings':
         if set(data) != {'op'}:
             raise ValueError('invalid Settings request')
@@ -183,12 +185,23 @@ async def dispatch_job(server, body):
                 await release_touch()
                 await key([])
                 try:
-                    for x,y in panel_points(data['name'],rotation):
+                    name=data['name']
+                    # A pre-rotated frame has a different visible touch
+                    # transform from the wire orientation. Keep the latter
+                    # as the stale-input fence, not as the gesture transform.
+                    touch_rotation=data.get('touchRotation',rotation)
+                    for x,y in panel_points(name,touch_rotation):
                         if getattr(server, '_display_rotation', None)!=rotation:
                             raise RuntimeError('orientation changed')
                         server._native_touch=(x,y)
                         await checked(server._handle_touch, {'type':'contact','x':x,'y':y})
-                        await asyncio.sleep(.018)
+                        await asyncio.sleep(.032 if name=='app-switcher' else (.025 if name=='notifications' else .018))
+                    if name=='app-switcher':
+                        # A continuous bottom-edge swipe, then a deliberate
+                        # pause at the center before lifting, like Face ID iOS.
+                        await asyncio.sleep(.45)
+                    if getattr(server,'_display_rotation',None)!=rotation:
+                        raise RuntimeError('orientation changed')
                 finally:
                     if alive():
                         await release_touch()

@@ -1,6 +1,6 @@
 # 2.1.10
 
-- Hairline mirroring frame: 1-point phone bezel, 2-point screen inset, 1-point outer side padding; remove redundant colored outer outline and decorative phone shadow. Narrower header/dock retain all existing actions; portrait default 294 × 760 points, minimum width 264. Fit Window to iPhone uses actual stage height, with one automatic portrait fit for a new untouched saved-frame slot. Preserve rectangular video, touch mapping, proportional resize and saved user sizes. Signing and device operations are unchanged.
+- Hairline mirroring frame: 1-point phone bezel, 2-point screen inset, 1-point outer side padding; remove redundant colored outer outline and decorative phone shadow. Narrower header/dock retain all existing actions; portrait default 294 × 760 points, minimum width 265. Fit Window to iPhone uses actual stage height, with one automatic portrait fit for a new untouched saved-frame slot. Preserve rectangular video, touch mapping, proportional resize and saved user sizes. Automatically widen and shorten the entire window for landscape video, then restore the portrait frame without overwriting its autosave. Add App Switcher (Face ID bottom-edge swipe, pause and release) to the dock; fix Notification Center gesture origin and separate device orientation fencing from render/touch rotation for pre-rotated frames. Signing and renewal operations are unchanged.
 
 # 2.1.9
 
@@ -235,3 +235,4 @@ This is a UI-focused update. macOS CI must build and verify the distributable be
 - macOS CI builds, verifies an extracted portable ZIP and publishes new version numbers after successful tests.
 
 The release is ad-hoc signed unless a separate Developer ID is configured. Real-device latency and compatibility require testing on a connected iPhone. Audio playback is not included.
+
