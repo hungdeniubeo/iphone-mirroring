@@ -143,10 +143,50 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(old[0][1],65535);self.assertLess(old[-1][1],old[0][1])
         self.assertGreater(c[-1][1],c[0][1])
 
+    async def test_pre_rotated_video_uses_separate_orientation_fence(self):
+        s=FakeServer();s._display_rotation=90
+        data={'op':'system-panel','name':'notifications','rotation':90,'touchRotation':0}
+        with patch.object(bridge.asyncio,'sleep',new=AsyncMock()):
+            code,_=await bridge.dispatch_job(s,bridge.encode(data))
+        self.assertEqual(code,200)
+        touches=[v for k,v in s.calls if k=='touch']
+        self.assertEqual((touches[0]['x'],touches[0]['y']),bridge.panel_points('notifications',0)[0])
+        self.assertEqual(touches[-1]['type'],'release')
+        self.assertIsNone(s._native_touch)
+
+    async def test_app_switcher_swipes_then_pauses_before_release(self):
+        for rotation in (0,90,180,270):
+            s=FakeServer();s._display_rotation=rotation
+            with patch.object(bridge.asyncio,'sleep',new=AsyncMock()) as delay:
+                code,_=await bridge.dispatch_job(s,bridge.encode({'op':'system-panel','name':'app-switcher','rotation':rotation}))
+            self.assertEqual(code,200)
+            touches=[v for k,v in s.calls if k=='touch']
+            self.assertEqual(len(touches),14)
+            self.assertEqual((touches[0]['x'],touches[0]['y']),bridge.panel_points('app-switcher',rotation)[0])
+            self.assertEqual(touches[-1],dict(touches[-2],type='release'))
+            self.assertEqual(delay.await_args_list[-1].args,(.45,))
+            self.assertIsNone(s._native_touch)
+        points=bridge.panel_points('app-switcher',0)
+        self.assertEqual(points[0],(32768,65535))
+        self.assertEqual(points[-1],(32768,32768))
+
+    async def test_app_switcher_orientation_change_during_hold_releases(self):
+        s=FakeServer();s._display_rotation=0
+        async def delay(seconds):
+            if seconds==.45:s._display_rotation=90
+        with patch.object(bridge.asyncio,'sleep',side_effect=delay):
+            code,_=await bridge.dispatch_job(s,bridge.encode({'op':'system-panel','name':'app-switcher','rotation':0}))
+        self.assertEqual(code,503)
+        self.assertEqual(s.calls[-1],('key',[]))
+        self.assertIsNone(s._native_touch)
+        self.assertEqual([v for k,v in s.calls if k=='touch'][-1]['type'],'release')
+
     async def test_system_action_bad_requests_and_stale_orientation(self):
         s=FakeServer();s._display_rotation=90
         for data in ({'op':'system-panel','name':'other','rotation':0},
                      {'op':'system-panel','name':'notifications','rotation':True},
+                     {'op':'system-panel','name':'notifications','rotation':0,'touchRotation':45},
+                     {'op':'system-panel','name':'notifications','rotation':0,'touchRotation':True},
                      {'op':'open-settings','bundle':'other'}):
             self.assertEqual((await bridge.dispatch_job(s,bridge.encode(data)))[0],400)
         self.assertEqual((await bridge.dispatch_job(s,bridge.encode({'op':'system-panel','name':'notifications','rotation':0})))[0],422)

@@ -49,6 +49,9 @@ final class NativeAPI {
 }
 struct VideoGeometry: Equatable {
     let fullW: Double, fullH: Double, contentW: Double, contentH: Double, rotation: Int
+    // Separate the wire orientation used for stale-gesture fencing from the
+    // render transform used by the visible touchscreen coordinate mapping.
+    var deviceRotation:Int? = nil
 }
 struct StreamStats {
     let rx: Double, enqueued: Double, mbps: Double, skipped: Int, wait: Int, width: Int, height: Int
@@ -579,7 +582,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
             // Crop only metadata-known padding; never guess the live gray crop.
             cw=min(w,dw*s);ch=min(h,dh*s)
         }
-        let geometry=VideoGeometry(fullW:w,fullH:h,contentW:cw,contentH:ch,rotation:r)
+        let geometry=VideoGeometry(fullW:w,fullH:h,contentW:cw,contentH:ch,rotation:r,deviceRotation:normalizedRotation(rotation))
         guard lastGeometry != geometry else{return};lastGeometry=geometry
         DispatchQueue.main.async { [weak self] in self?.onGeometry?(geometry) }
     }
