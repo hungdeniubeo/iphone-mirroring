@@ -1,3 +1,9 @@
+# 2.1.17
+
+- Fix stale DDI regression tests after the v2.1.15 setup state-machine change. Test all four setup outcomes with deterministic USB mocks, and verify the coordinator reports actionable Developer Mode failures immediately and blocks after three persistent failures. Preserve automatic reconnect and the v2.1.16 media transport improvements.
+- Make the default portrait window 304 × 750 logical points (10 wider, 10 shorter). Use a fresh saved-frame slot once; keep the chosen size on first portrait geometry, proportional resizing, landscape restoration and manual Fit Window to iPhone. Preserve aspect-fit video and all dock controls.
+- Full portable regression suite must pass before native compilation and release. Real macOS layout, USB and performance still require validation.
+
 # 2.1.16
 
 - Reduce unnecessary copying of complete HEVC records by parsing fresh chunks directly and buffering only incomplete tails. Preserve fragmented-record validation, payload ownership, and the original wire format.

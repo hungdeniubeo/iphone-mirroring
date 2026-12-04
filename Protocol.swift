@@ -79,7 +79,7 @@ struct HEVCConfig {
 func normalizedRotation(_ degrees: Int) -> Int { let d = (degrees%360+360)%360; return [0,90,180,270].contains(d) ? d : 0 }
 // Fit a compact portrait window while reserving enough width for every control.
 struct MirrorWindowLayout {
-    static let defaultSize=CGSize(width:294,height:760)
+    static let defaultSize=CGSize(width:304,height:750)
     static let minimumSize=CGSize(width:265,height:440)
     static let landscapeMinimumSize=CGSize(width:265,height:290)
     static let stageSidePadding:CGFloat=1

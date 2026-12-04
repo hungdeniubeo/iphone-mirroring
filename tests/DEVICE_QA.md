@@ -219,3 +219,8 @@ A release is not considered hardware-validated until these results are recorded.
 
 - Compare identical 10-minute motion and scrolling sessions with v2.1.15 using the same phone, cable, display and settings. Record RX, enqueue, skipped AUs, queue size, CPU and HID ACK; use high-speed video for end-to-end latency.
 - Exercise idle heartbeat, USB reconnect, rotation, recording with audio, and simultaneous opt-in clipboard sync and manual touch. Verify clean HEVC frames, preserved controls, no replayed input, and no new recovery loops.
+
+## v2.1.17 build regression and window size
+
+- Update from v6 saved frame: verify the new 304 × 750 point default, display clamping, unchanged window width on first portrait geometry, centered controls, complete aspect-fit image and correct touch mapping. Resize, quit and reopen to verify the v7 frame is retained; rotate landscape and back; confirm manual Fit Window to iPhone still works.
+- Confirm previous USB recovery and local media optimizations on a real phone; regression tests cover DDI status classification and blocked status, not physical link speed.

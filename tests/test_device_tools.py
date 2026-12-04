@@ -417,16 +417,32 @@ class Setup(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(file.stat().st_mode & 0o777,0o600)
             self.assertFalse(file.with_suffix('.tmp').exists())
     async def test_mount_success_and_error(self):
-        for code,output in [(0,b'Already mounted'),(1,b'Developer Mode is disabled'),(1,b'Other error')]:
-            with self.subTest(code=code,output=output), tempfile.TemporaryDirectory() as d:
+        # prepare_ddi classifies the outcome; prepare_usb owns retry/block UI.
+        # Mock host enumeration too, so this test never depends on real USB.
+        cases=[(0,b'Already mounted',{'A'},'ready'),
+               (1,b'Developer Mode is disabled',{'A'},'developer-mode'),
+               (1,b'Other error',{'A'},'retry'),
+               (1,b'Connection lost',set(),'detached')]
+        for code,output,serials,expected in cases:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as d:
                 file=pathlib.Path(d)/'status.json'
                 proc=types.SimpleNamespace(returncode=code,communicate=AsyncMock(return_value=(output,None)))
-                with patch.object(bridge.asyncio,'create_subprocess_exec',AsyncMock(return_value=proc)) as run,contextlib.redirect_stdout(io.StringIO()):
+                with patch.object(bridge.asyncio,'create_subprocess_exec',AsyncMock(return_value=proc)) as run,patch.object(bridge,'scan_usb_serials',new=AsyncMock(return_value=serials)),contextlib.redirect_stdout(io.StringIO()):
                     result=await bridge.prepare_ddi('A',argparse.Namespace(status_file=str(file),kernel=False,parent=0))
-                    self.assertEqual(result,code==0);self.assertEqual(run.await_args.kwargs['cwd'],str(pathlib.Path.home()))
+                    self.assertEqual(result,expected);self.assertEqual(run.await_args.kwargs['cwd'],str(pathlib.Path.home()))
+                self.assertEqual(json.loads(file.read_text())['state'],'mounting')
+
+    async def test_mount_coordinator_reports_blocked_status(self):
+        for output,attempts,expected in [(b'Developer Mode is disabled',1,'Developer Mode required'),(b'Other error',3,'Developer Disk Image setup failed')]:
+            with self.subTest(output=output), tempfile.TemporaryDirectory() as d:
+                file=pathlib.Path(d)/'status.json'
+                def process():
+                    return types.SimpleNamespace(returncode=1,communicate=AsyncMock(return_value=(output,None)))
+                with patch.object(bridge.asyncio,'create_subprocess_exec',new=AsyncMock(side_effect=[process() for _ in range(attempts)])) as run,patch.object(bridge,'scan_usb_serials',new=AsyncMock(return_value={'A'})),patch.object(bridge,'select_usb',new=AsyncMock(return_value='A')),patch.object(bridge.asyncio,'sleep',new=AsyncMock()),contextlib.redirect_stdout(io.StringIO()):
+                    result=await bridge.prepare_usb(argparse.Namespace(status_file=str(file),kernel=False,parent=0))
+                    self.assertIsNone(result);self.assertEqual(run.await_count,attempts)
                 message=json.loads(file.read_text())
-                self.assertEqual(message['state'],'mounting' if code==0 else 'blocked')
-                if b'Developer Mode' in output:self.assertIn('Developer Mode required',message['message'])
+                self.assertEqual(message['state'],'blocked');self.assertIn(expected,message['message'])
     async def test_parent_exit_cleans_child(self):
         class Process:
             returncode=None

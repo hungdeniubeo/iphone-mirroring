@@ -286,8 +286,6 @@ private final class MirrorPhoneStage:NSView {
     private var expiryTimer:Timer?, lastExpiryCheck=0.0
     private var expiryAlerts:Bool {UserDefaults.standard.bool(forKey:"iPhoneMirror.expiryAlerts.v1")}
     private var miniMode=false, showLiveStats=false
-    // Only a new saved-frame slot may auto-fit; do not override user resizing.
-    private var initialFitSize:CGSize?
     private var windowLandscape=false,portraitFrame:NSRect?
     private var portraitAutosaveName:String?
     private var appSwitcherButton:NSButton!,ramButton:MirrorToolButton!
@@ -584,13 +582,12 @@ private final class MirrorPhoneStage:NSView {
         ])
         setControls(false);setStatus("Starting USB bridge…");window.center()
         if present {
-            // Migrate away from the wide v2.1.9 frame once. Deliberate
-            // resizes saved under the new name are respected thereafter.
-            let frameName="iPhoneMirrorUnified.main.v6"
-            let restored=window.setFrameUsingName(frameName)
+            // Use the new wider, shorter portrait default once on upgrade.
+            // Subsequent launches restore deliberate resizes under this key.
+            let frameName="iPhoneMirrorUnified.main.v7"
+            _ = window.setFrameUsingName(frameName)
             portraitAutosaveName=frameName
             window.setFrameAutosaveName(frameName)
-            if !restored{initialFitSize=window.frame.size}
         }
         lockResizeAspectRatio()
         if present {
@@ -963,10 +960,9 @@ private final class MirrorPhoneStage:NSView {
               window.attachedSheet==nil,!window.styleMask.contains(.fullScreen),
               window.styleMask.contains(.resizable),let root=window.contentView else{return}
         let landscape=aspect>1
-        if landscape==windowLandscape {
-            if !landscape{fitInitialPortrait(geometry)}
-            return
-        }
+        // A first portrait frame must not undo the chosen window width.
+        // Fit Window to iPhone remains an explicit menu action.
+        if landscape==windowLandscape {return}
         root.layoutSubtreeIfNeeded();phoneStage.layoutSubtreeIfNeeded()
         let available=(window.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x:0,y:0,width:900,height:900)
         let previous=window.frame
@@ -975,7 +971,7 @@ private final class MirrorPhoneStage:NSView {
             let decoration=max(0,previous.height-content.height)
             let visible=CGSize(width:max(0,available.width-20),height:max(0,available.height-20-decoration))
             guard let target=MirrorWindowLayout.landscapeContentSize(stage:phoneStage.bounds.size,size:CGSize(width:geometry.contentW,height:geometry.contentH),rotation:geometry.rotation,chromeHeight:max(0,content.height-phoneStage.bounds.height),visible:visible) else{return}
-            initialFitSize=nil;portraitFrame=previous;windowLandscape=true
+            portraitFrame=previous;windowLandscape=true
             if let name=portraitAutosaveName {
                 window.saveFrame(usingName:name);window.setFrameAutosaveName("")
             }
@@ -1007,18 +1003,7 @@ private final class MirrorPhoneStage:NSView {
         }
         lockResizeAspectRatio()
     }
-    private func fitInitialPortrait(_ geometry:VideoGeometry) {
-        guard let initial=initialFitSize else{return}
-        initialFitSize=nil
-        let r=normalizedRotation(geometry.rotation)
-        guard r==0 || r==180,geometry.contentW<geometry.contentH,
-              !miniMode,!window.inLiveResize,window.attachedSheet==nil,
-              !window.styleMask.contains(.fullScreen),window.styleMask.contains(.resizable),
-              abs(window.frame.width-initial.width)<0.5,abs(window.frame.height-initial.height)<0.5 else{return}
-        fitWindow(nil)
-    }
     @objc private func fitWindow(_ sender:Any?) {
-        initialFitSize=nil
         guard !window.styleMask.contains(.fullScreen),window.attachedSheet==nil,let root=window.contentView else{return}
         root.layoutSubtreeIfNeeded()
         phoneStage.layoutSubtreeIfNeeded()
@@ -1333,6 +1318,9 @@ private final class MirrorPhoneStage:NSView {
         let initialSize=MirrorWindowLayout.preferredSize(visible:NSScreen.main?.visibleFrame.size ?? NSSize(width:900,height:900))
         let actualSize=window.contentRect(forFrameRect:window.frame).size
         test("compact-default-size",abs(actualSize.width-initialSize.width)<1 && abs(actualSize.height-initialSize.height)<1)
+        let initialFrame=window.frame
+        adaptWindow(VideoGeometry(fullW:1248,fullH:2704,contentW:1248,contentH:2704,rotation:0))
+        test("first-portrait-keeps-default-size",window.frame==initialFrame)
         test("outer-frame-only",(root as? MirrorWindowFrame) != nil && root.layer?.cornerRadius == MirrorWindowFrame.radius && root.layer?.masksToBounds == false && root.layer?.borderWidth == 0)
         test("transparent-window-edge",!window.isOpaque && window.backgroundColor == .clear && window.hasShadow)
         test("native-window-controls",window.styleMask.contains(.titled) && window.styleMask.contains(.closable) && window.styleMask.contains(.miniaturizable) && window.standardWindowButton(.closeButton) != nil && window.standardWindowButton(.miniaturizeButton) != nil)
