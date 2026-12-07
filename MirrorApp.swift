@@ -1309,7 +1309,7 @@ private final class MirrorPhoneStage:NSView {
         }}
         do {try p.run()}catch{clearSetup();setStatus("Cannot start USB bridge: \(error.localizedDescription)");try? logHandle?.close();logHandle=nil;return}
         bridge=p;setStatus("Starting USB bridge…")
-        let timer=Timer(timeInterval:0.20,repeats:true){[weak self] _ in self?.pollSetup(g)}
+        let timer=Timer(timeInterval:0.20,repeats:true){[weak self] _ in DispatchQueue.main.async {self?.pollSetup(g)}}
         setupTimer=timer;RunLoop.main.add(timer,forMode:.common);pollSetup(g)
     }
     private func connectBridgeClient(port:Int,generation g:Int) {
