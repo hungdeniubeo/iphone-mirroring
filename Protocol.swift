@@ -278,8 +278,18 @@ struct PCMRecordParser {
 // Adapt only to observed congestion, never to low FPS or idle content.
 enum VideoQueueMode:String {
     case balanced="Balanced", adaptive="Adaptive", manual="Manual low latency"
-    var maximumPending:Int {switch self {case .balanced:return 5;case .adaptive:return 4;case .manual:return 2}}
-    var maximumAge:TimeInterval {switch self {case .balanced:return 0.12;case .adaptive:return 0.09;case .manual:return 0.05}}
+    // Headroom absorbs a burst without adding an intentional playback delay.
+    var maximumPending:Int {switch self {case .balanced:return 8;case .adaptive:return 6;case .manual:return 3}}
+    var maximumAge:TimeInterval {switch self {case .balanced:return 0.14;case .adaptive:return 0.10;case .manual:return 0.06}}
+    // When compressed data must be skipped, retain only a recent independent
+    // key and its complete following suffix. Never retain orphan deltas.
+    func recoveryStart(types:[UInt8],times:[TimeInterval],now:TimeInterval)->Int? {
+        guard types.count==times.count,
+              let key=types.lastIndex(where:{$0==0 || $0==2}),
+              types.count-key<=maximumPending,
+              now-times[key]<=maximumAge else{return nil}
+        return key
+    }
 }
 struct SmartPerformancePolicy {
     private(set) var constrained=false
@@ -377,12 +387,12 @@ struct USBRecoveryBudget {
         failures=min(failures+1,16)
     }
     func shouldRestartBridge(at now:TimeInterval)->Bool {
-        failures>=4 && firstFailure.map{now-$0>=45}==true
+        failures>=3 && firstFailure.map{now-$0>=18}==true
     }
-    var streamDelay:TimeInterval {min(8,0.6*pow(1.6,Double(max(0,failures-1))))}
-    var bridgeDelay:TimeInterval {min(12,0.8*pow(1.8,Double(max(0,failures-1))))}
+    var streamDelay:TimeInterval {min(3,0.25*pow(1.6,Double(max(0,failures-1))))}
+    var bridgeDelay:TimeInterval {min(6,0.4*pow(1.8,Double(max(0,failures-1))))}
     static func transportExpired(lastRecord:TimeInterval?,now:TimeInterval)->Bool {
-        lastRecord.map{now-$0>=20} ?? false
+        lastRecord.map{now-$0>=12} ?? false
     }
     static func devicePauseExpired(since:TimeInterval?,now:TimeInterval)->Bool {
         since.map{now-$0>=45} ?? false

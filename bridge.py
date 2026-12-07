@@ -557,7 +557,7 @@ class USBPresence:
         return self.misses >= 2
 
 
-async def watch_usb_presence(server, serial, status_file, scan=None, interval=1.0):
+async def watch_usb_presence(server, serial, status_file, scan=None, interval=0.5):
     # Host-only USB enumeration, not a device RPC or a video/FPS test.
     scan = scan or scan_usb_serials
     presence = USBPresence(serial) if serial else None
@@ -656,10 +656,65 @@ def publish_http_listener(server, listener, status_file):
     LOG.info('Private HTTP listener ready on port %d', server._http_port)
 
 
+class QuietQualityRecovery:
+    """One refresh after real motion settles, never a periodic IDR storm."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.moving = False
+        self.quiet_since = None
+
+    def observe(self, now, byte_count, last_refresh):
+        if byte_count >= 200_000:
+            self.moving = True
+            self.quiet_since = None
+            return False
+        if not self.moving:
+            return False
+        if self.quiet_since is None:
+            self.quiet_since = now
+        if now - self.quiet_since < 1.8:
+            return False
+        # If loss recovery already delivered a refresh during the pause,
+        # that is enough. Do not stack another quality request on top.
+        if last_refresh >= self.quiet_since:
+            self.reset()
+            return False
+        if now - last_refresh < 5:
+            return False
+        self.reset()
+        return True
+
+
+async def quiet_quality_loop(server):
+    loop = asyncio.get_running_loop()
+    policy = QuietQualityRecovery()
+    previous_session = None
+    while True:
+        await asyncio.sleep(0.25)
+        session = getattr(server, '_active_session_id', None)
+        if session != previous_session:
+            policy.reset()
+            previous_session = session
+        if (server._device_disconnected.is_set() or server._active_service is None
+                or server._rtcp_dest is None or server._device_silent or not server._subscribers
+                or any(state.needs_key for state in server._subscribers.values())):
+            policy.reset()
+            continue
+        now = loop.time()
+        # Prune on read as well as on frame arrival; static screens may
+        # produce no AUs and otherwise appear busy forever.
+        volume = sum(size for ts, size in server._au_byte_window if now - ts <= 1)
+        if policy.observe(now, volume, server._last_refresh_t):
+            server._request_recovery_idr(reason='native-quality-settle')
+
+
 def install_patch(module, token, port, parent=0, status_file=None):
     cls = module.ScreenStreamServer
     orig_init, orig_serve, orig_refuse = cls.__init__, cls.serve, cls._refuse_request
     orig_fresh = getattr(cls, "_ensure_fresh_stream", None)
+    orig_quality = getattr(cls, "_decoder_refresh_loop", None)
     original_clip_set=getattr(cls,'_clipboard_set',None)
     if hasattr(module,'PasteboardService') and original_clip_set is not None:
         async def native_clip_set(self,*,text=None,image=None):
@@ -733,7 +788,10 @@ def install_patch(module, token, port, parent=0, status_file=None):
     source = source[:start] + source[end:]
     # Retain upstream queue loss/keyframe recovery. Bound only the native
     # subscriber's unsent queue; never discard a delta and then decode its dependents.
-    source = replace_once(source, 'queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)\n    queue.put_nowait(self._init_sequence)', 'queue = _native_media_queue()\n    queue.put_nowait(self._init_sequence)')
+    # Native clients must not display or enable input on a cached, possibly
+    # stale key from before subscription. Upstream requests a fresh reset key
+    # and holds dependent frames until it arrives.
+    source = replace_once(source, 'queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)\n    queue.put_nowait(self._init_sequence)', 'queue = _native_media_queue()')
     old = '''        while True:
             msg = await queue.get()
             writer.write(f"{len(msg):x}\\r\\n".encode() + msg + b"\\r\\n")
@@ -836,6 +894,14 @@ def install_patch(module, token, port, parent=0, status_file=None):
                         await worker
     cls.__init__, cls._refuse_request, cls.serve = init, refuse, serve
     cls._serve_connection = namespace['_serve_connection']
+    if orig_quality is not None:
+        # The packaged bridge runs with --no-motion-idr; leave explicitly
+        # enabled upstream motion-IDR behavior alone.
+        async def quality(self):
+            if self._motion_idr:
+                return await orig_quality(self)
+            return await quiet_quality_loop(self)
+        cls._decoder_refresh_loop = quality
     if orig_fresh is not None:
         async def fresh(self, force=False):
             # New session can carry new parameter sets even on the same display.
@@ -944,7 +1010,7 @@ async def classify_mount_result(udid, output):
     return 'retry'
 
 
-async def select_usb(status_file=None, expected=None, scan=None, interval=0.6):
+async def select_usb(status_file=None, expected=None, scan=None, interval=0.3):
     scan = scan or scan_usb_serials
     last = None
     candidate = None
@@ -994,7 +1060,7 @@ async def prepare_usb(args):
                 setup_status(args.status_file, 'blocked', mount_failure(''))
                 return None
             setup_status(args.status_file, 'waiting', 'Waiting for iPhone. Developer setup interrupted; retrying automatically.')
-        await asyncio.sleep(min(4, 0.6 * 2 ** failures))
+        await asyncio.sleep(min(3, 0.3 * 2 ** failures))
 
 
 def main():

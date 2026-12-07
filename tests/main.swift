@@ -151,8 +151,16 @@ test("performance/manual-recording-and-disconnect") {
     try expect(!policy.constrained,"stale adaptation after unavailable session")
 }
 test("performance/queue-bounds") {
-    try expect(VideoQueueMode.balanced.maximumPending==5 && VideoQueueMode.adaptive.maximumPending==4 && VideoQueueMode.manual.maximumPending==2,"queue limits")
-    try expect(VideoQueueMode.balanced.maximumAge==0.12 && VideoQueueMode.adaptive.maximumAge==0.09 && VideoQueueMode.manual.maximumAge==0.05,"queue ages")
+    try expect(VideoQueueMode.balanced.maximumPending==8 && VideoQueueMode.adaptive.maximumPending==6 && VideoQueueMode.manual.maximumPending==3,"queue limits")
+    try expect(VideoQueueMode.balanced.maximumAge==0.14 && VideoQueueMode.adaptive.maximumAge==0.10 && VideoQueueMode.manual.maximumAge==0.06,"queue ages")
+}
+test("performance/recover-only-complete-recent-gop") {
+    let mode=VideoQueueMode.balanced
+    try expect(mode.recoveryStart(types:[1,1,0,1,1],times:[0,0.1,0.2,0.21,0.22],now:0.25)==2,"keep fresh key and dependent suffix")
+    try expect(mode.recoveryStart(types:[0,1,2,1],times:[0,0.02,0.2,0.21],now:0.25)==2,"prefer latest reset key")
+    try expect(mode.recoveryStart(types:[1,1],times:[0.2,0.21],now:0.25)==nil,"never enqueue orphan deltas")
+    try expect(mode.recoveryStart(types:[0,1],times:[0,0.2],now:0.25)==nil,"discard stale key")
+    try expect(VideoQueueMode.manual.recoveryStart(types:[0,1,1,1],times:[0.2,0.21,0.22,0.23],now:0.25)==nil,"respect bounded suffix")
 }
 test("wire/complete-large-record-bypasses-staging-buffer") {
     var parser=RecordParser()
@@ -629,16 +637,16 @@ test("ipa-rename/preserves-bytes-and-library") {
 }
 test("usb-recovery/idle-heartbeats") {
     try expect(!USBRecoveryBudget.transportExpired(lastRecord:nil,now:1000),"no active subscription")
-    try expect(!USBRecoveryBudget.transportExpired(lastRecord:100,now:119.99),"allow idle heartbeats")
-    try expect(USBRecoveryBudget.transportExpired(lastRecord:100,now:120),"missing heartbeat")
+    try expect(!USBRecoveryBudget.transportExpired(lastRecord:100,now:111.99),"allow idle heartbeats")
+    try expect(USBRecoveryBudget.transportExpired(lastRecord:100,now:112),"missing heartbeat")
     try expect(!USBRecoveryBudget.devicePauseExpired(since:100,now:144.99),"allow transient iPhone pause")
     try expect(USBRecoveryBudget.devicePauseExpired(since:100,now:145),"bounded pause")
 }
 test("usb-recovery/startup-grace-and-backoff") {
     var r=USBRecoveryBudget()
     for i in 0..<10 {r.failed(at:Double(i));try expect(!r.shouldRestartBridge(at:Double(i)),"allow eager device startup")}
-    try expect(r.shouldRestartBridge(at:45),"persistent outage escalates")
-    try expect(r.streamDelay==8 && r.bridgeDelay==12,"bounded delay")
+    try expect(r.shouldRestartBridge(at:18),"persistent outage escalates")
+    try expect(r.streamDelay==3 && r.bridgeDelay==6,"bounded delay")
 }
 test("usb-recovery/short-lived-reconnect") {
     var r=USBRecoveryBudget()
@@ -648,15 +656,15 @@ test("usb-recovery/short-lived-reconnect") {
     try expect(r.failures==4 && r.shouldRestartBridge(at:45),"rapid HID failures must not reset recovery budget")
     r.ready(at:50);r.ready(at:80);r.failed(at:110)
     try expect(r.failures==1 && !r.shouldRestartBridge(at:110),"reset after one minute of continuous health")
-    try expect(r.streamDelay==0.6 && r.bridgeDelay==0.8,"fresh recovery")
+    try expect(r.streamDelay==0.25 && r.bridgeDelay==0.4,"fresh recovery")
 }
 test("usb-recovery/bridge-retry-is-quick-and-bounded") {
     var r=USBRecoveryBudget()
     r.failed(at:0)
-    try expect(r.bridgeDelay==0.8,"first restart delay")
-    for i in 1...20 {r.failed(at:Double(i));try expect(r.bridgeDelay<=12,"excessive restart delay")}
+    try expect(r.bridgeDelay==0.4,"first restart delay")
+    for i in 1...20 {r.failed(at:Double(i));try expect(r.bridgeDelay<=6,"excessive restart delay")}
     r.ready(at:30);r.failed(at:90)
-    try expect(r.bridgeDelay==0.8,"healthy session did not reset backoff")
+    try expect(r.bridgeDelay==0.4,"healthy session did not reset backoff")
 }
 print("Swift protocol: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }

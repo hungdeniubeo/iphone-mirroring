@@ -289,9 +289,9 @@ private final class MirrorStandbyView:NSView {
     }
     required init?(coder:NSCoder){fatalError("init(coder:) not supported")}
     func update(title:String,subtitle:String,detail:String){
-        headline.stringValue=title;hint.stringValue=subtitle
-        toolTip=detail;headline.toolTip=detail;hint.toolTip=detail
-        needsLayout=true
+        let changed=headline.stringValue != title || hint.stringValue != subtitle
+        if changed {headline.stringValue=title;hint.stringValue=subtitle;needsLayout=true}
+        if toolTip != detail {toolTip=detail;headline.toolTip=detail;hint.toolTip=detail}
     }
     override func layout(){
         super.layout()
@@ -1249,7 +1249,7 @@ private final class MirrorPhoneStage:NSView {
         cancelInputHandshake();setLiveActivity(false)
         phone.stopInputLocally();pump?.reset();clipboard?.setConnected(false);connected=false;setControls(false);setStatus("Reconnecting…")
         guard let process=bridge else{launchBridge();return}
-        restartRequested=true;restartImmediate=manual
+        restartRequested=true;restartImmediate=manual || confirmedLoss
         setupTimer?.invalidate();setupTimer=nil;stream?.stop()
         finishBridgeRestartRequest(process,generation:bridgeGeneration,confirmedLoss:confirmedLoss)
     }
@@ -1309,7 +1309,7 @@ private final class MirrorPhoneStage:NSView {
         }}
         do {try p.run()}catch{clearSetup();setStatus("Cannot start USB bridge: \(error.localizedDescription)");try? logHandle?.close();logHandle=nil;return}
         bridge=p;setStatus("Starting USB bridge…")
-        let timer=Timer(timeInterval:0.25,repeats:true){[weak self] _ in DispatchQueue.main.async {self?.pollSetup(g)}}
+        let timer=Timer(timeInterval:0.20,repeats:true){[weak self] _ in self?.pollSetup(g)}
         setupTimer=timer;RunLoop.main.add(timer,forMode:.common);pollSetup(g)
     }
     private func connectBridgeClient(port:Int,generation g:Int) {
