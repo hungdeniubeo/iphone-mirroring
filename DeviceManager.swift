@@ -367,10 +367,9 @@ private struct ManagerEvent: Decodable {
         valueField.stringValue=metric.value;badgeField.stringValue=metric.status
         setAccessibilityLabel(metricTitle+": "+metric.value+" · "+metric.status)
         toolTip=metricTitle+": "+metric.value+" · "+metric.status
-        if index==0 {toolTip? += "\nApps with a known development profile, including expired profiles."}
-        else if index==1 {toolTip? += "\nExpired profiles and profiles expiring within 24 hours."}
-        else {toolTip? += "\nApps eligible for renewal."}
-        refreshPalette();needsDisplay=true
+        let explanation=["Apps with a known development profile, including expired profiles.","Expired profiles and profiles expiring within 24 hours.","Apps eligible for renewal."][index]
+        toolTip=metricTitle+": "+metric.value+" · "+metric.status+"\n"+explanation
+        refreshPalette();layoutContents();needsDisplay=true
     }
     private func refreshPalette(){
         let dark=managerDark(self),base=managerGray(dark ? 0.17:0.995)

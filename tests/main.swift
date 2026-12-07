@@ -88,7 +88,7 @@ test("manager-error/explicit-recovery-guidance") {
 test("manager-metrics/live-profile-states") {
     let now=Date(timeIntervalSince1970:1_800_000_000)
     let active=ManagerApp(bundleID:"test.a",name:"A",version:"1",profileExpiry:now.timeIntervalSince1970+86401,librarySaved:true,renewable:true)
-    let due=ManagerApp(bundleID:"test.b",name:"B",version:"1",profileExpiry:now.timeIntervalSince1970+86400,profileRenewable:true,renewable:true)
+    let due=ManagerApp(bundleID:"test.b",name:"B",version:"1",profileExpiry:now.timeIntervalSince1970+86400,renewable:true,profileRenewable:true)
     let expired=ManagerApp(bundleID:"test.c",name:"C",version:"1",profileExpiry:now.timeIntervalSince1970-1)
     let unknown=ManagerApp(bundleID:"test.d",name:"D",version:"1")
     let all=ManagerMetricSummary.make(apps:[active,due,expired,unknown],connected:true,now:now)
