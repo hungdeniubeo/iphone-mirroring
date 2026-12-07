@@ -336,7 +336,11 @@ test("phone-stage/slim-frame") {
     for i in 1..<offsets.count {
         try expect(offsets[i]-halfWidths[i]>=offsets[i-1]+halfWidths[i-1]+2,"dock buttons do not overlap")
     }
-    try expect(68+5*MirrorWindowLayout.headerButtonSize+70+7*MirrorWindowLayout.headerSpacing<=MirrorWindowLayout.minimumSize.width-8,"header fits with screenshot")
+    try expect(MirrorWindowLayout.headerMinimumWidth<=MirrorWindowLayout.minimumSize.width,"header fits with screenshot and compact status")
+    try expect(MirrorWindowLayout.headerMinimumWidth<=MirrorWindowLayout.landscapeMinimumSize.width,"header fits in landscape")
+    try expect(MirrorWindowLayout.headerSpacing==6 && MirrorWindowLayout.headerGlyphSize<MirrorWindowLayout.headerButtonSize,"comfortable header gap and icon padding")
+    try expect(MirrorWindowLayout.headerActionsWidth+MirrorWindowLayout.headerStatusPreferred+MirrorWindowLayout.headerStatusGap+2*MirrorWindowLayout.headerSidePadding<=MirrorWindowLayout.defaultSize.width,"full status fits default portrait")
+    try expect(MirrorWindowLayout.headerStatusMinimum<MirrorWindowLayout.headerStatusTextThreshold && MirrorWindowLayout.headerStatusTextThreshold<=MirrorWindowLayout.headerStatusPreferred,"compact status threshold")
 }
 test("window-layout/fit-actual-stage") {
     let size=CGSize(width:1248,height:2704),height:CGFloat=620

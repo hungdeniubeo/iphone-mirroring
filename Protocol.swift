@@ -94,7 +94,16 @@ struct MirrorWindowLayout {
     static let dockContentWidth:CGFloat=2*dockOuterOffset+dockButtonSize
     static let dockWidth:CGFloat=dockContentWidth+7
     static let headerButtonSize:CGFloat=22
-    static let headerSpacing:CGFloat=1
+    static let headerGlyphSize:CGFloat=16
+    static let headerSpacing:CGFloat=6
+    static let headerSidePadding:CGFloat=6
+    static let headerStatusGap:CGFloat=8
+    static let headerStatusMinimum:CGFloat=26
+    static let headerStatusPreferred:CGFloat=86
+    static let headerStatusTextThreshold:CGFloat=58
+    static let headerUpdateWidth:CGFloat=70
+    static let headerActionsWidth:CGFloat=5*headerButtonSize+headerUpdateWidth+5*headerSpacing
+    static let headerMinimumWidth:CGFloat=2*headerSidePadding+headerStatusMinimum+headerStatusGap+headerActionsWidth
     static let quickButtonWidth:CGFloat=78
     static func preferredSize(visible:CGSize)->CGSize {
         let w=visible.width.isFinite && visible.width>0 ? visible.width-24:defaultSize.width

@@ -1,3 +1,9 @@
+# 2.1.24
+
+- Give the top toolbar a fixed 6-point gap instead of 1 point, smaller 16-point outline glyphs inside the existing 22-point controls, and clean neutral icons with hover/press backgrounds. Keep accent color for Update and the pinned state; all actions and keyboard shortcuts remain unchanged.
+- Reserve the entire action group before laying out connection status. Use a full status chip at normal widths and a centered status dot with tooltip at narrow widths. Preserve the existing 265-point minimum and 350 × 700 default window, lower controls, video geometry, and IPA/clipboard features.
+- Add portable sizing assertions and AppKit smoke tests for spacing including Update, status adaptation, and no overlap in light/dark mode and all tested window sizes. Native UI appearance still requires macOS verification.
+
 # 2.1.23
 
 - App Manager: click a Bundle ID to copy its complete installed identifier, even if the row is truncated. Right-click a row for View Bundle ID and Copy Bundle ID. Full IDs are selectable and wrap in a separate dialog; row actions bind to the exact device, bundle and version, not selection. No new columns or changes to app data.
