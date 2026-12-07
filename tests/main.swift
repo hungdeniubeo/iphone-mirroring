@@ -475,6 +475,21 @@ test("manager-renew/identity-not-selection") {
     let updated=ManagerApp(bundleID:"test.b",name:"Same name",version:"2",profileExpiry:expiry,librarySaved:true,renewable:true)
     try expect(target.resolve(in:[updated],deviceID:"phone-a",busy:false)==nil,"changed version")
 }
+test("manager-bundle/full-identifier-target") {
+    let longID="com.iphonemirror.personal."+String(repeating:"a",count:210)
+    let a=ManagerApp(bundleID:"test.a",name:"Same name",version:"1")
+    let b=ManagerApp(bundleID:longID,name:"Same name",version:"1")
+    let target=ManagerRenewalTarget(deviceID:"phone-a",bundleID:longID,version:"1")
+    try expect(target.resolveInstalled(in:[a,b],deviceID:"phone-a",busy:false)?.bundleID==longID,"copy the complete installed ID, including nonrenewable apps")
+    try expect(target.resolveInstalled(in:[b,a],deviceID:"phone-a",busy:false)?.bundleID==longID,"reordered duplicate names")
+    try expect(target.resolveInstalled(in:[a],deviceID:"phone-a",busy:false)==nil,"removed app")
+    try expect(target.resolveInstalled(in:[a,b],deviceID:"phone-b",busy:false)==nil,"wrong device")
+    try expect(target.resolveInstalled(in:[a,b],deviceID:"phone-a",busy:true)==nil,"busy lock")
+    try expect(target.resolveInstalled(in:[a,b],deviceID:nil,busy:false)==nil,"offline")
+    let changed=ManagerApp(bundleID:longID,name:"Same name",version:"2")
+    try expect(target.resolveInstalled(in:[changed],deviceID:"phone-a",busy:false)==nil,"stale version")
+    try expect(target.resolve(in:[b],deviceID:"phone-a",busy:false)==nil,"copying does not enable renewal")
+}
 test("manager-renew/eligibility") {
     let now=Date().timeIntervalSince1970
     let expired=ManagerApp(bundleID:"test.a",name:"Test",version:"1",profileExpiry:now-3600,librarySaved:true,renewable:true)
