@@ -289,13 +289,31 @@ private struct ManagerEvent: Decodable {
     }
 }
 
+@MainActor private final class ManagerEditingWindow:NSWindow {
+    override func sendEvent(_ event:NSEvent) {
+        if event.type == .keyDown, let editor=firstResponder as? NSTextView, editor.isFieldEditor,
+           event.modifierFlags.intersection([.command,.option,.control,.shift]) == .command {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "a": editor.selectAll(nil);return
+            case "c": editor.copy(nil);return
+            case "v": editor.paste(nil);return
+            case "x": editor.cut(nil);return
+            default:break
+            }
+        }
+        super.sendEvent(event)
+    }
+}
+@MainActor private final class ManagerRenameButton:ManagerActionButton {
+    var renameTarget:ManagerRenewalTarget?
+}
 @MainActor private final class ManagerRenewButton:ManagerActionButton {
     var renewalTarget:ManagerRenewalTarget?
 }
 
 @MainActor final class DeviceManager:NSObject,NSTableViewDataSource,NSTableViewDelegate,NSSearchFieldDelegate {
     private let panel=NSWindow(contentRect:NSRect(x:0,y:0,width:960,height:650),styleMask:[.titled],backing:.buffered,defer:false)
-    private let installerPanel=NSWindow(contentRect:NSRect(x:0,y:0,width:600,height:594),styleMask:[.titled],backing:.buffered,defer:false)
+    private let installerPanel=ManagerEditingWindow(contentRect:NSRect(x:0,y:0,width:600,height:594),styleMask:[.titled],backing:.buffered,defer:false)
     private var installerMode=false
     private var activeSheet:NSWindow {installerMode ? installerPanel:panel}
     private weak var parent:NSWindow?
@@ -341,10 +359,10 @@ private struct ManagerEvent: Decodable {
     private let selectedName=NSTextField(labelWithString:"Select an app"),selectedBundle=NSTextField(labelWithString:"Bundle ID —"),selectedVersion=NSTextField(labelWithString:"Version —"),selectedArchive=NSTextField(labelWithString:"Renewal —")
     private let installerDevice=NSTextField(labelWithString:"No iPhone connected"),installerTeam=NSTextField(labelWithString:"Set up Xcode signing")
     private let displayNameField=NSTextField(string:""),bundleField=NSTextField(string:""),versionField=NSTextField(string:""),buildField=NSTextField(string:"")
-    private var accountButton:NSButton!
+    private var accountButton:NSButton!, resetBundleButton:NSButton!
     private var installerEdits:InstallerEdits {
         let values=[displayNameField,bundleField,versionField,buildField].map{$0.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)}
-        return InstallerEdits(name:values[0],bundle:values[1],version:values[2],build:values[3])
+        return InstallerEdits(name:values[0],bundle:copyOption?.state == .on ? "":values[1],version:values[2],build:values[3])
     }
     private var renameIPAButton:NSButton!,installerRefresh:NSButton!,installerDone:NSButton!,copyBundleButton:NSButton!,deviceToolsButton:NSButton!
     private var copyOption:NSButton!,rememberOption:NSButton!,autoOption:NSButton!,reducedOption:NSButton!
@@ -516,7 +534,11 @@ private struct ManagerEvent: Decodable {
         _ = caption("Display name",NSRect(x:14,y:156,width:260,height:14),in:options)
         _ = caption("Bundle ID (optional)",NSRect(x:288,y:156,width:260,height:14),in:options)
         displayNameField.frame=NSRect(x:14,y:128,width:260,height:25);displayNameField.placeholderString="Keep original app name"
-        bundleField.frame=NSRect(x:288,y:128,width:260,height:25);bundleField.placeholderString="Automatic · stable per team"
+        bundleField.frame=NSRect(x:288,y:128,width:230,height:25);bundleField.placeholderString="Automatic · stable per team"
+        resetBundleButton=button("",NSRect(x:522,y:128,width:26,height:25),#selector(resetBundle(_:)),icon:"arrow.counterclockwise")
+        resetBundleButton.imagePosition = .imageOnly
+        resetBundleButton.setAccessibilityLabel("Reset to original Bundle ID");resetBundleButton.toolTip="Reset to original Bundle ID"
+        options.addSubview(resetBundleButton)
         bundleField.toolTip="Leave blank for automatic Bundle ID. An explicit ID may update an existing matching app. Do not combine with separate copy."
         _ = caption("Version",NSRect(x:14,y:107,width:260,height:14),in:options)
         _ = caption("Build number",NSRect(x:288,y:107,width:260,height:14),in:options)
@@ -526,7 +548,7 @@ private struct ManagerEvent: Decodable {
             field.font = .systemFont(ofSize:12);field.setAccessibilityLabel(name);options.addSubview(field)
         }
         copyOption=NSButton(checkboxWithTitle:"Install as separate copy",target:self,action:#selector(installerOptionsChanged(_:)));copyOption.frame=NSRect(x:14,y:49,width:268,height:23)
-        copyOption.toolTip="Generate a new Bundle ID. Leave the custom Bundle ID field blank."
+        copyOption.toolTip="Generate a new Bundle ID instead of using the entered ID. Uncheck to restore your custom ID."
         reducedOption=NSButton(checkboxWithTitle:"Allow reduced capabilities",target:self,action:#selector(installerOptionsChanged(_:)));reducedOption.frame=NSRect(x:288,y:49,width:260,height:23)
         reducedOption.toolTip="Leave off unless you accept losing unsupported app capabilities"
         rememberOption=NSButton(checkboxWithTitle:"Save original for renewal",target:self,action:#selector(installerOptionsChanged(_:)));rememberOption.frame=NSRect(x:14,y:25,width:268,height:23);rememberOption.state = .on
@@ -551,6 +573,11 @@ private struct ManagerEvent: Decodable {
         }else if let url=URL(string:"https://developer.apple.com/xcode/"){NSWorkspace.shared.open(url)}
     }
     @objc private func installerOptionsChanged(_ sender:Any?){syncControls()}
+    @objc private func resetBundle(_ sender:Any?){
+        guard !busy,let original=ipa?.bundleID else{return}
+        guard installerPanel.makeFirstResponder(nil) else{return}
+        bundleField.stringValue=original
+    }
     @objc private func copySelectedBundle(_ sender:Any?){
         guard !busy,let app=selectedApp else{return}
         let paste=NSPasteboard.general;paste.clearContents()
@@ -583,7 +610,10 @@ private struct ManagerEvent: Decodable {
         renameIPAButton.isEnabled = !busy && ipa != nil && ipaURL != nil && !protected
         renameIPAButton.toolTip=protected ? "Managed renewal archive · rename a separate copy":"Rename the selected local IPA file"
         let customize = !busy && ipa != nil && !preparedForManualInstall
-        for field in [displayNameField,bundleField,versionField,buildField]{field.isEnabled=customize}
+        for field in [displayNameField,versionField,buildField] where field.isEnabled != customize {field.isEnabled=customize}
+        let editBundle=customize && copyOption.state != .on
+        if bundleField.isEnabled != editBundle {bundleField.isEnabled=editBundle}
+        resetBundleButton.isEnabled=editBundle
         copyOption.isEnabled=customize;rememberOption.isEnabled=customize;reducedOption.isEnabled=customize
         if rememberOption.state != .on {autoOption.state = .off}
         autoOption.isEnabled=customize && rememberOption.state == .on
@@ -629,6 +659,10 @@ private struct ManagerEvent: Decodable {
         button.managerStyle = .primary
         button.toolTip=active ? "Renewal in progress":(busy ? "Another device operation is in progress":app.renewalHint)
     }
+    private func configureRowRename(_ button:ManagerRenameButton,app:ManagerApp){
+        button.isEnabled = !busy && device != nil && app.librarySaved==true && app.knownExpiry != nil
+        button.toolTip=button.isEnabled ? "Rename app on iPhone":"Requires a matching saved IPA and verified development profile"
+    }
     private func syncRowRenewButtons(){
         let column=table.column(withIdentifier:NSUserInterfaceItemIdentifier("expiry"))
         guard column>=0 else{return}
@@ -638,6 +672,9 @@ private struct ManagerEvent: Decodable {
             guard let cell=table.view(atColumn:column,row:row,makeIfNecessary:false) else{continue}
             for case let button as ManagerRenewButton in cell.subviews {
                 configureRowRenew(button,app:visibleApps[row])
+            }
+            if let appCell=table.view(atColumn:0,row:row,makeIfNecessary:false) {
+                for case let rename as ManagerRenameButton in appCell.subviews {configureRowRename(rename,app:visibleApps[row])}
             }
         }
     }
@@ -675,7 +712,7 @@ private struct ManagerEvent: Decodable {
         let cell=NSTableCellView(frame:NSRect(x:0,y:0,width:width,height:table.rowHeight))
         if column.identifier.rawValue=="expiry" {
             let expiry=NSTextField(labelWithString:app.expiryLabel())
-            let textWidth=max(0,width-(app.showsRenew ? 104:8))
+            let textWidth=max(0,width-104)
             label(expiry,NSRect(x:3,y:24,width:textWidth,height:17),12,weight:.medium,secondary:true)
             expiry.autoresizingMask = [.width]
             let detail=NSTextField(labelWithString:"")
@@ -719,11 +756,18 @@ private struct ManagerEvent: Decodable {
         if let encoded=app.iconPNG,let data=Data(base64Encoded:encoded),data.count<=131072,let image=NSImage(data:data){icon.image=image;icon.contentTintColor=nil;icon.layer?.backgroundColor=NSColor.clear.cgColor}
         let autoEnabled=device.map{Self.autoConsent.contains(AutoRenewPolicy.key(device:$0.id,bundle:app.bundleID))} ?? false
         let name=NSTextField(labelWithString:app.name),bundle=NSTextField(labelWithString:(autoEnabled ? "Auto Renew · ":"")+app.bundleID)
-        label(name,NSRect(x:44,y:24,width:max(0,width-50),height:17),12,weight:.semibold)
-        label(bundle,NSRect(x:44,y:7,width:max(0,width-50),height:14),10,secondary:true)
+        label(name,NSRect(x:44,y:24,width:max(0,width-82),height:17),12,weight:.semibold)
+        label(bundle,NSRect(x:44,y:7,width:max(0,width-82),height:14),10,secondary:true)
         name.autoresizingMask = [.width];bundle.autoresizingMask = [.width]
         name.toolTip=app.name;bundle.toolTip=app.bundleID
         cell.addSubview(icon);cell.addSubview(name);cell.addSubview(bundle);cell.textField=name;cell.imageView=icon
+        let rename=ManagerRenameButton(frame:NSRect(x:width-32,y:8,width:28,height:28))
+        rename.title="";rename.image=NSImage(systemSymbolName:"pencil",accessibilityDescription:nil);rename.imagePosition = .imageOnly
+        rename.autoresizingMask=[.minXMargin];rename.managerStyle = .plain
+        rename.target=self;rename.action=#selector(renameRow(_:))
+        rename.renameTarget=device.map{ManagerRenewalTarget(deviceID:$0.id,bundleID:app.bundleID,version:app.version)}
+        rename.setAccessibilityLabel("Rename \(app.name) on iPhone")
+        configureRowRename(rename,app:app);cell.addSubview(rename)
         return cell
     }
     func tableViewSelectionDidChange(_ notification:Notification){if notification.object as? NSTableView === table {syncControls()}}
@@ -734,6 +778,24 @@ private struct ManagerEvent: Decodable {
             try FileManager.default.createDirectory(at:url,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
             NSWorkspace.shared.open(url)
         }catch{recordFailure("library",error.localizedDescription)}
+    }
+    @objc private func renameRow(_ sender:ManagerRenameButton){
+        guard !busy,let target=device,let key=sender.renameTarget,key.deviceID==target.id,
+              let app=apps.first(where:{$0.bundleID==key.bundleID && $0.version==key.version && $0.librarySaved==true && $0.knownExpiry != nil}) else{return}
+        let alert=NSAlert();alert.messageText="Rename App"
+        alert.informativeText="Change the name shown on your iPhone. This re-signs and reinstalls the matching saved IPA without uninstalling the current app. The Bundle ID stays the same. Back up important data first."
+        let field=NSTextField(string:app.name);field.frame=NSRect(x:0,y:0,width:360,height:25)
+        field.setAccessibilityLabel("Display name");alert.accessoryView=field
+        alert.addButton(withTitle:"Rename & Install");alert.addButton(withTitle:"Cancel")
+        alert.window.initialFirstResponder=field
+        guard alert.runModal() == .alertFirstButtonReturn else{return}
+        let name=field.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !name.isEmpty,name != app.name else{return}
+        if let error=InstallerEdits(name:name,bundle:"",version:"",build:"").error {recordFailure("rename-app",error);return}
+        guard device?.id==target.id,!busy else{return}
+        run("rename-app",arguments:["--device",target.id,"--bundle",app.bundleID,"--app-version",app.version,"--display-name="+name,"--approve-provisioning"]){[weak self] ok in
+            if ok {self?.refresh(note:"App renamed on iPhone")}
+        }
     }
     @objc private func renewRow(_ sender:ManagerRenewButton){
         guard let target=device,let app=sender.renewalTarget?.resolve(in:visibleApps,deviceID:target.id,busy:busy) else{return}
@@ -1119,7 +1181,8 @@ private struct ManagerEvent: Decodable {
                 self.displayNameField.placeholderString=metadata.name
                 self.versionField.placeholderString=metadata.version
                 self.buildField.placeholderString=metadata.buildVersion ?? "Keep original build"
-                self.bundleField.toolTip="Original: "+metadata.bundleID+"\nLeave blank for automatic signing ID; enter the exact destination ID to customize."
+                self.bundleField.stringValue=quick ? "":metadata.bundleID
+                self.bundleField.toolTip="Original: "+metadata.bundleID+"\nClear to use an automatic signing ID, or enter an exact destination ID."
                 self.status.stringValue="IPA selected · signature not verified"
                 self.status.toolTip="Quick Install signs a temporary copy. Use Advanced to install an already-signed IPA or choose a profile manually."
                 if quick {
@@ -1193,6 +1256,7 @@ private struct ManagerEvent: Decodable {
     }
     @objc private func quickAction(_ sender:Any?){
         if preparedForManualInstall {install(nil);return}
+        guard installerPanel.makeFirstResponder(nil) else{return}
         guard canChangeIPA,let target=device,let package=ipa,let url=ipaURL else{return}
         withSigningTeam{[weak self] team in
             guard let self=self,self.canChangeIPA,self.device?.id==target.id,self.ipaURL==url else{return}
@@ -1383,6 +1447,7 @@ private struct ManagerEvent: Decodable {
         case "install":return "IPA installation failed"
         case "inspect":return "Could not read IPA"
         case "rename-ipa":return "Could not rename IPA"
+        case "rename-app":return "Could not rename app on iPhone"
         case "uninstall":return "Could not remove app"
         default:return "Could not refresh iPhone"
         }
@@ -1528,7 +1593,7 @@ private struct ManagerEvent: Decodable {
             checks.append(("installer-\(appearance.rawValue)-centered-actions",installerActions.allSatisfy{$0.alignment == .center && $0.imageHugsTitle}))
             guard let installRoot=installerPanel.contentView else{return checks+[("installer-layout",false)]}
             installRoot.appearance=NSAppearance(named:appearance);installRoot.layoutSubtreeIfNeeded()
-            let installerViews:[NSView]=[drop,chooseButton!,quickButton!,setupButton!,advancedButton!,renameIPAButton!,installerRefresh!,installerDone!,accountButton!,displayNameField,bundleField,versionField,buildField,copyOption!,rememberOption!,reducedOption!,autoOption!,installerStatus,installerProgress,installerErrorButton!]
+            let installerViews:[NSView]=[resetBundleButton!,drop,chooseButton!,quickButton!,setupButton!,advancedButton!,renameIPAButton!,installerRefresh!,installerDone!,accountButton!,displayNameField,bundleField,versionField,buildField,copyOption!,rememberOption!,reducedOption!,autoOption!,installerStatus,installerProgress,installerErrorButton!]
             checks.append(("installer-\(appearance.rawValue)-controls-fit",installerViews.allSatisfy{installRoot.bounds.contains($0.convert($0.bounds,to:installRoot))}))
             let buttons=[chooseButton!,renameIPAButton!]
             checks.append(("manager-\(appearance.rawValue)-quick-buttons-fit",buttons.allSatisfy{drop.bounds.contains($0.convert($0.bounds,to:drop))}))
@@ -1537,6 +1602,10 @@ private struct ManagerEvent: Decodable {
         device=ManagerDevice(id:"fixture",name:"Test iPhone",model:"iPhone13,4",ios:"27.2.1",developerMode:true,battery:100,total:256000000000,free:198000000000)
         apps=[ManagerApp(bundleID:"test.a",name:"Authenticator",version:"1",profileExpiry:Date().addingTimeInterval(5*86400+3600).timeIntervalSince1970,librarySaved:true,renewable:true),ManagerApp(bundleID:"test.b",name:"Authenticator",version:"2",profileExpiry:Date().addingTimeInterval(-3600).timeIntervalSince1970,renewable:true,profileRenewable:true,renewalMethod:"profile",renewalReason:"Refresh profile without IPA"),ManagerApp(bundleID:"test.c",name:"Bách Hóa",version:"3")]
         updateFilteredApps(preserveSelection:false)
+        let renameCells=(0..<3).compactMap{tableView(table,viewFor:table.tableColumns[0],row:$0) as? NSTableCellView}
+        let renameButtons=renameCells.compactMap{$0.subviews.compactMap{$0 as? ManagerRenameButton}.first}
+        checks.append(("manager-rename-row-aligned",renameButtons.count==3 && renameButtons.allSatisfy{$0.frame==renameButtons.first?.frame}))
+        checks.append(("manager-rename-only-matching-archive",renameButtons.count==3 && renameButtons[0].isEnabled && !renameButtons[1].isEnabled && !renameButtons[2].isEnabled))
         let expiryColumn=table.tableColumns[2]
         let expiryCell=tableView(table,viewFor:expiryColumn,row:0) as? NSTableCellView
         let expiredCell=tableView(table,viewFor:expiryColumn,row:1) as? NSTableCellView
@@ -1592,6 +1661,13 @@ private struct ManagerEvent: Decodable {
         checks.append(("manager-quick-ready-with-ipa",quickButton.isEnabled && canChangeIPA))
         checks.append(("installer-rename-ready",renameIPAButton.isEnabled && renameIPAButton.title=="Rename IPA…"))
         checks.append(("installer-metadata-ready",bundleField.isEnabled && versionField.isEnabled && buildField.isEnabled && accountButton.isEnabled && quickButton.title=="Sign & Install"))
+        bundleField.stringValue="hungden";syncControls()
+        bundleField.stringValue="com.example.app";syncControls()
+        checks.append(("installer-custom-bundle-preserved",installerEdits.bundle=="com.example.app" && installerEdits.error==nil))
+        bundleField.stringValue="";syncControls()
+        checks.append(("installer-clear-bundle",installerEdits.bundle.isEmpty && installerEdits.error==nil))
+        resetBundle(nil)
+        checks.append(("installer-reset-original-bundle",bundleField.stringValue=="test.demo"))
         let fixtureDevice=device;device=nil;syncControls()
         checks.append(("installer-offline-rename-and-edit",renameIPAButton.isEnabled && bundleField.isEnabled && versionField.isEnabled && !quickButton.isEnabled))
         device=fixtureDevice;syncControls()

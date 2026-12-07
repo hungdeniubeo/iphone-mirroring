@@ -1,3 +1,9 @@
+# 2.1.19
+
+- Fix Bundle ID editing, local text shortcuts, clearing and original-ID reset. Manual IPA selection suggests the original identifier; empty keeps automatic signing and separate copy remains available.
+- Add aligned per-row Rename App controls for installed apps with a matching saved IPA and development profile. Re-sign and reinstall with the exact existing Bundle ID, matching signing identity and build; retain the new name for future renewal. No uninstall or data migration is performed.
+- Preserve fixed row geometry and reserve expiry/action space. Real iPhone rename and data retention require device validation.
+
 # 2.1.18
 
 - Replace the fixed native HTTP port with an OS-assigned loopback listener. Publish the actual port only after bind, use per-session token/host validation and defer client setup until the listener is ready. Confirmed outer tunnel closure triggers immediate session recovery; cancel stale API requests and use a bounded faster shutdown for a confirmed lost transport. Keep single-process restart fencing and never kill another viewer or unrelated port owner.

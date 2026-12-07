@@ -935,6 +935,12 @@ async def quick_install(args, serial, list_devices, connect, progress):
                 from pymobiledevice3.services.installation_proxy import InstallationProxyService
                 async with InstallationProxyService(lockdown=lockdown) as proxy:
                     installed=await proxy.get_apps(application_type='User')
+                if getattr(args,'require_existing',False):
+                    existing=installed.get(target_bundle)
+                    if not isinstance(existing,dict) or text_value(existing.get('CFBundleShortVersionString'),'Unknown')!=args.expected_version or text_value(existing.get('CFBundleVersion'),'Unknown')!=args.expected_build:
+                        raise DeviceError('Installed app or build changed. Nothing was installed.')
+                    if candidate.get('signingIdentifier')!=args.expected_identifier or candidate.get('signingIdentity')!=args.preferred_identity:
+                        raise DeviceError('Signing identity changed. Nothing was installed.')
                 if target_bundle in installed:
                     if getattr(args,'clone',None) is not None:
                         raise DeviceError('Clone ID is already installed. Nothing was overwritten.')
@@ -1739,6 +1745,36 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
     emit('progress',text=f'Renewed {completed} app(s). Refresh to read device profiles; launch the app to confirm.')
 
 
+async def rename_installed_app(args, serial, list_devices, connect, proxy_type, progress):
+    name=validated_display_name(args.display_name)
+    if not args.approve_provisioning or not name or not args.app_version:
+        raise DeviceError('Confirm the new display name and target app.')
+    bundle=validate_bundle_id(args.bundle)
+    saved=library_entry(serial,bundle)
+    if not saved:
+        raise DeviceError('A matching saved original IPA is required to rename an installed app.')
+    record,archive=saved
+    row,metadata,profiles=await read_renewal_target(serial,bundle,list_devices,connect,proxy_type)
+    if row['version']!=args.app_version or row['version']!=record['version'] or file_digest(archive)!=record['sha256']:
+        raise DeviceError('Installed version or saved IPA changed. Nothing was installed.')
+    current=latest_matching_profile(matching_device_profiles(bundle,metadata,profiles),bundle,serial,metadata)
+    if current is None:
+        raise DeviceError('Current signing profile could not be verified.')
+    ensure_custom_replacement(bundle,metadata,profiles,serial,record['team'],
+                              dict(signingIdentity=record['identity'],signingIdentifier=record['identifier']))
+    source=inspect_ipa(archive)
+    build=record.get('buildOverride') or source.get('buildVersion')
+    if text_value(metadata.get('CFBundleVersion'),'Unknown')!=build or build=='Unknown':
+        raise DeviceError('Installed build does not match the saved IPA. Nothing was installed.')
+    rename=argparse.Namespace(path=str(archive),bundle=record['original'],team=record['team'],
+        preferred_identity=record['identity'],allow_reduced=record['allowReduced'],
+        approve_provisioning=True,remember=True,display_name=name,new_bundle=bundle,
+        version_override=record.get('versionOverride'),build_override=record.get('buildOverride'),
+        require_existing=True,expected_version=row['version'],expected_build=build,
+        expected_identifier=record['identifier'])
+    await install_and_remember(rename,serial,list_devices,connect,progress)
+
+
 async def duplicate_app(args, serial, list_devices, connect, proxy_type, progress):
     if not args.approve_provisioning:
         raise DeviceError('Confirm the separate app installation and Apple provisioning.')
@@ -2172,7 +2208,7 @@ async def run_action(args):
     from pymobiledevice3.lockdown import create_using_usbmux
     from pymobiledevice3.services.installation_proxy import InstallationProxyService
     from pymobiledevice3.services.streaming_zip_conduit import StreamingZipConduitService
-    if args.action in ('install', 'uninstall', 'sign', 'quick-install', 'renew', 'renew-all', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export') and not args.device:
+    if args.action in ('install', 'uninstall', 'sign', 'quick-install', 'renew', 'renew-all', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'rename-app', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export') and not args.device:
         raise DeviceError('Refresh device information before changing installed apps.')
     serial = choose_usb(await asyncio.wait_for(list_devices(), 5), args.device)
     candidate = inspect_ipa(args.path) if args.action in ('install', 'quick-install') else None
@@ -2181,6 +2217,9 @@ async def run_action(args):
     if args.action == 'uninstall':
         validate_bundle_id(args.bundle)
     emit('progress', text='Connecting to the selected iPhone…')
+    if args.action=='rename-app':
+        await rename_installed_app(args,serial,list_devices,create_using_usbmux,InstallationProxyService,lambda percent: None)
+        return
     if args.action=='duplicate':
         def duplicate_progress(percent):
             if isinstance(percent,(int,float)) and 0<=percent<=100:
@@ -2268,7 +2307,7 @@ async def run_action(args):
 
 async def with_parent(args):
     task = asyncio.create_task(run_action(args))
-    limit = 2400 * min(32, max(1, len(getattr(args, 'renew_bundle', []) or []))) if args.action == 'renew-all' else (2400 if args.action in ('quick-install', 'renew','duplicate') else (1800 if args.action in ('install', 'sign','file-download','file-upload','backup','restore','crash-list','crash-export') else 120))
+    limit = 2400 * min(32, max(1, len(getattr(args, 'renew_bundle', []) or []))) if args.action == 'renew-all' else (2400 if args.action in ('quick-install', 'renew','duplicate','rename-app') else (1800 if args.action in ('install', 'sign','file-download','file-upload','backup','restore','crash-list','crash-export') else 120))
     deadline = asyncio.get_running_loop().time() + limit
     try:
         while not task.done():
@@ -2336,7 +2375,7 @@ def describe_error(exc, action):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'quick-install', 'authorize-signing', 'renew', 'renew-all', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export'])
+    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'quick-install', 'authorize-signing', 'renew', 'renew-all', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'rename-app', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export'])
     parser.add_argument('--path')
     parser.add_argument('--device')
     parser.add_argument('--bundle')
@@ -2387,12 +2426,12 @@ def main(argv=None):
         else:
             if args.action in ('inspect', 'install', 'sign', 'quick-install') and not args.path:
                 raise DeviceError('Choose an IPA file.')
-            if args.action in ('install', 'uninstall', 'sign', 'quick-install', 'renew','duplicate','backup','restore') and not args.bundle:
+            if args.action in ('install', 'uninstall', 'sign', 'quick-install', 'renew','duplicate','rename-app','backup','restore') and not args.bundle:
                 raise DeviceError('Missing application identifier.')
             if args.action == 'sign' and not (args.profile and args.output and args.new_bundle):
                 raise DeviceError('Choose a profile, new IPA output and matching bundle identifier.')
             if args.display_name is not None:
-                if args.action not in ('quick-install','sign'):raise DeviceError('Display name applies only when signing an IPA.')
+                if args.action not in ('quick-install','sign','rename-app'):raise DeviceError('Display name applies only when signing an IPA.')
                 args.display_name=validated_display_name(args.display_name)
             if args.version_override is not None or args.build_override is not None:
                 if args.action not in ('quick-install','sign'):raise DeviceError('Version overrides apply only when signing an IPA.')
@@ -2400,6 +2439,8 @@ def main(argv=None):
             if args.new_copy and args.action!='quick-install':raise DeviceError('Separate copy requires Quick Install.')
             if args.repair_profile_folder and (args.action not in ('renew','renew-all') or args.auto_renew or not args.approve_provisioning):
                 raise DeviceError('Moving misplaced IPA files requires an explicitly approved manual renewal.')
+            if args.action == 'rename-app' and (not args.display_name or not args.app_version or not args.approve_provisioning):
+                raise DeviceError('Confirm the new display name and target app.')
             if args.action == 'quick-install':
                 quick_requested_bundle(args)
                 if not args.device or not args.approve_provisioning:
