@@ -206,6 +206,8 @@ class RenameProfileFastPath(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name)
         self.base=dev_profile(days=3)
+        # CMS plist dates have whole-second precision, unlike datetime.now().
+        self.base['ExpirationDate']=self.base['ExpirationDate'].replace(microsecond=0)
         self.args=argparse.Namespace(team=TEAM,preferred_identity=IDENTITY,expected_identifier=TEAM+'.'+TARGET,
                                      rename_base=self.base,rename_profile_data=b'original Apple CMS')
         self.fallback=self.root/'fallback.mobileprovision';self.fallback.write_bytes(b'fallback CMS')
@@ -338,6 +340,35 @@ class QuickFlow(unittest.IsolatedAsyncioTestCase):
             meta['CFBundleVersion']='2'
             meta['SignerIdentity']=hashlib.sha1(b'extra certificate').hexdigest()
             with self.assertRaisesRegex(dt.DeviceError,'different signing certificate'):await self.run_quick()
+            self.verify.assert_not_awaited()
+
+    async def test_rename_profile_rechecked_against_fresh_device_before_install(self):
+        self.args.new_bundle=TARGET;self.args.require_existing=True
+        self.args.expected_version='1';self.args.expected_build='2'
+        self.args.expected_identifier=TEAM+'.'+TARGET;self.args.preferred_identity=IDENTITY
+        self.args.display_name='Renamed'
+        self.args.rename_base=dev_profile(days=3)
+        self.args.rename_profile_data=b'CMS'
+        meta={'ApplicationIdentifier':TEAM+'.'+TARGET,'CFBundleShortVersionString':'1','CFBundleVersion':'2'}
+        current=self.args.rename_base
+        async def fake_sign(args,serial,**kwargs):
+            self.assertEqual(args.rename_base,self.args.rename_base)
+            result=await self.fake_sign(args,serial,**kwargs)
+            return dict(result,version='1',buildVersion='2',name='Renamed',signingIdentity=IDENTITY,
+                        signingIdentifier=TEAM+'.'+TARGET,renameProfile=self.args.rename_base)
+        self.sign.side_effect=fake_sign
+        class Proxy:
+            def __init__(self,**kwargs):pass
+            async def __aenter__(self):return self
+            async def __aexit__(self,*args):pass
+            async def get_apps(self,**kwargs):return {TARGET:meta}
+        modules={'pymobiledevice3.services.installation_proxy':types.SimpleNamespace(InstallationProxyService=Proxy)}
+        with patch.dict(sys.modules,modules),patch.object(dt,'read_device_profiles',AsyncMock(side_effect=[[current],[dev_profile(days=5)]])),patch.object(dt,'signing_teams',AsyncMock(return_value=[TEAM_ROW])),patch.object(dt,'prepare_rename_profile',AsyncMock(return_value=self.root/'profile.mobileprovision')):
+            await self.run_quick()
+            self.verify.assert_awaited_once()
+            self.verify.reset_mock()
+            with self.assertRaisesRegex(dt.DeviceError,'profile changed during preparation'):
+                await self.run_quick()
             self.verify.assert_not_awaited()
 
     async def test_mismatched_version_never_installs(self):
