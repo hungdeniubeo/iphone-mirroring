@@ -1,3 +1,9 @@
+# 2.1.22
+
+- Speed up managed Rename & Install: reuse the original Apple-issued unexpired provisioning profile read from the connected iPhone before scanning the Xcode cache or requesting provisioning. Validate the CMS, exact app/team/key, grants and non-decreasing expiry before signing and recheck against the installed profile before USB installation. Fail early if the original Keychain identity is unavailable.
+- Keep the original library IPA and its manifest identity. Take one private SHA-256-verified temporary snapshot instead of hashing and saving a second permanent archive. Prepare and atomically replace only the display-name manifest after successful installation; preserve original IPA and record on pre-install failure. Retain full code signature and USB readback validation; no uninstall or jailbreak.
+- Keep all v2.1.21 fixes, clipboard and layout unchanged. Actual rename still requires a signed update, and elapsed time/data retention must be measured on a real iPhone.
+
 # 2.1.21
 
 - Fix Rename & Install for managed apps whose Apple development profile authorizes multiple certificates. Reuse the saved installation's certificate when authorized by all matching profiles; honor exact device signer fingerprints and reject contradictory evidence. Do not weaken generic custom Bundle ID replacement checks.

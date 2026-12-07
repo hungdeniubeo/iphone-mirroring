@@ -83,6 +83,45 @@ class LibraryTests(unittest.IsolatedAsyncioTestCase):
         await self.run_install()
         self.assertIsNone(dt.library_entry(SERIAL,TARGET));self.assertFalse(old.exists())
 
+    async def test_rename_keeps_original_and_updates_only_manifest(self):
+        await self.run_install()
+        record,archive=dt.library_entry(SERIAL,TARGET);before=archive.read_bytes()
+        self.args.new_bundle=TARGET;self.args.display_name='Renamed'
+        self.install.reset_mock()
+        with patch.object(dt,'copy_library_source',wraps=dt.copy_library_source) as snapshot:
+            await dt.rename_saved_install(self.args,record,archive,SERIAL,None,None,None)
+        snapshot.assert_awaited_once()
+        updated,path=dt.library_entry(SERIAL,TARGET)
+        self.assertEqual(path,archive);self.assertEqual(path.read_bytes(),before)
+        self.assertEqual(updated['displayName'],'Renamed')
+        self.assertEqual(updated['sha256'],record['sha256'])
+        self.assertEqual(updated['file'],record['file'])
+        self.assertEqual(len(list(archive.parent.glob('*.ipa'))),1)
+        self.assertFalse(pathlib.Path(self.install.await_args.args[0].path).exists())
+        self.assertEqual(list(archive.parent.glob('*.tmp')),[])
+
+    async def test_rename_failure_preserves_manifest_and_archive(self):
+        await self.run_install()
+        record,archive=dt.library_entry(SERIAL,TARGET);before=archive.read_bytes()
+        self.args.new_bundle=TARGET;self.args.display_name='Renamed'
+        self.install.side_effect=dt.DeviceError('iOS rejected')
+        with self.assertRaisesRegex(dt.DeviceError,'iOS rejected'):
+            await dt.rename_saved_install(self.args,record,archive,SERIAL,None,None,None)
+        self.assertEqual(dt.library_entry(SERIAL,TARGET),(record,archive))
+        self.assertEqual(archive.read_bytes(),before)
+        self.assertEqual(list(archive.parent.glob('*.tmp')),[])
+
+    async def test_rename_corrupt_archive_never_installs(self):
+        await self.run_install()
+        record,archive=dt.library_entry(SERIAL,TARGET)
+        archive.write_bytes(b'changed bytes')
+        self.args.new_bundle=TARGET;self.args.display_name='Renamed'
+        self.install.reset_mock()
+        with self.assertRaisesRegex(dt.DeviceError,'Saved IPA changed'):
+            await dt.rename_saved_install(self.args,record,archive,SERIAL,None,None,None)
+        self.install.assert_not_awaited()
+        self.assertEqual(dt.library_entry(SERIAL,TARGET),(record,archive))
+
     async def test_opt_out_does_not_save(self):
         self.args.remember=False
         await self.run_install()

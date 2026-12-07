@@ -202,6 +202,56 @@ class QuickProfiles(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(dt.DeviceError,'did not produce'):await dt.get_quick_profile(self.root,TARGET,TEAM,SERIAL)
 
 
+class RenameProfileFastPath(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name)
+        self.base=dev_profile(days=3)
+        self.args=argparse.Namespace(team=TEAM,preferred_identity=IDENTITY,expected_identifier=TEAM+'.'+TARGET,
+                                     rename_base=self.base,rename_profile_data=b'original Apple CMS')
+        self.fallback=self.root/'fallback.mobileprovision';self.fallback.write_bytes(b'fallback CMS')
+
+    async def test_live_device_profile_skips_xcode_and_cache(self):
+        with patch.object(dt,'apple_tool',AsyncMock(return_value=plistlib.dumps(self.base))),patch.object(dt,'get_quick_profile',AsyncMock()) as fallback,patch.object(dt,'emit'):
+            result=await dt.prepare_rename_profile(self.root,self.args,TARGET,SERIAL)
+        self.assertEqual(result.read_bytes(),self.args.rename_profile_data)
+        fallback.assert_not_awaited()
+
+    async def test_expired_device_profile_uses_compatible_fallback(self):
+        self.args.rename_base=dev_profile(days=-1)
+        with patch.object(dt,'apple_tool',AsyncMock(return_value=plistlib.dumps(self.base))),patch.object(dt,'get_quick_profile',AsyncMock(return_value=self.fallback)) as fallback:
+            self.assertEqual(await dt.prepare_rename_profile(self.root,self.args,TARGET,SERIAL),self.fallback)
+        self.assertTrue(fallback.await_args.kwargs['compatible'](self.base))
+
+    async def test_invalid_device_cms_falls_back(self):
+        with patch.object(dt,'apple_tool',AsyncMock(side_effect=[dt.DeviceError('invalid CMS'),plistlib.dumps(self.base)])),patch.object(dt,'get_quick_profile',AsyncMock(return_value=self.fallback)) as fallback:
+            self.assertEqual(await dt.prepare_rename_profile(self.root,self.args,TARGET,SERIAL),self.fallback)
+        fallback.assert_awaited_once()
+
+    async def test_fallback_cannot_shorten_expiry_or_change_grants(self):
+        shorter=dev_profile(days=1)
+        altered=dev_profile(days=5);altered['Entitlements']['aps-environment']='development'
+        wrong=dev_profile(days=5,DeveloperCertificates=[b'wrong'])
+        self.args.rename_profile_data=None
+        for bad in (shorter,altered,wrong):
+            with patch.object(dt,'apple_tool',AsyncMock(return_value=plistlib.dumps(bad))),patch.object(dt,'get_quick_profile',AsyncMock(return_value=self.fallback)):
+                with self.assertRaisesRegex(dt.DeviceError,'without shortening expiry'):
+                    await dt.prepare_rename_profile(self.root,self.args,TARGET,SERIAL)
+
+    async def test_raw_device_profile_bytes_are_preserved(self):
+        class Service:
+            def __init__(self,lockdown):pass
+            async def __aenter__(self):return self
+            async def __aexit__(self,*args):pass
+            async def copy_all(self):
+                return [types.SimpleNamespace(plist=dict(self_base,UUID='valid'),buf=b'CMS'),
+                        types.SimpleNamespace(plist=dict(self_base,UUID='duplicate'),buf=b'one'),
+                        types.SimpleNamespace(plist=dict(self_base,UUID='duplicate'),buf=b'two')]
+        self_base=self.base;blobs={}
+        with patch.dict(sys.modules,{'pymobiledevice3.services.misagent':types.SimpleNamespace(MisagentService=Service)}):
+            self.assertEqual(len(await dt.read_device_profiles(None,blobs)),3)
+        self.assertEqual(blobs,{'valid':b'CMS'})
+
+
 class QuickFlow(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name)

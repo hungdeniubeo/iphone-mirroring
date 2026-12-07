@@ -893,6 +893,42 @@ async def get_quick_profile(work, bundle, team, serial, preferred=None, newer_th
     raise DeviceError('Xcode did not produce a device provisioning profile. Check account and device settings.')
 
 
+def rename_profile_compatible(profile,base,bundle,serial,team,identity,identifier):
+    """Do not reduce the current profile's authorization or expiry on rename."""
+    try:
+        actual,actual_team,grants,certs=signing_profile(profile,bundle,serial)
+        return (actual==identifier and actual_team==team and identity in certs
+                and profile_preserves_authorization(base,profile,bundle,serial)
+                and profile_date(profile)>=profile_date(base))
+    except (DeviceError,ValueError,TypeError,KeyError,OverflowError):
+        return False
+
+
+async def prepare_rename_profile(work,args,bundle,serial):
+    """Use the Apple-issued profile already installed on this phone first."""
+    compatible=lambda profile:rename_profile_compatible(
+        profile,args.rename_base,bundle,serial,args.team,args.preferred_identity,args.expected_identifier)
+    async def check(path):
+        try:
+            if path.is_symlink() or not path.is_file() or not 0<path.stat().st_size<=MAX_PROFILE:
+                return False
+            return compatible(plistlib.loads(await apple_tool(SECURITY,'cms','-D','-i',path)))
+        except (DeviceError,OSError,ValueError,TypeError,KeyError,TimeoutError,plistlib.InvalidFileException):
+            return False
+    data=getattr(args,'rename_profile_data',None)
+    if isinstance(data,bytes) and 0<len(data)<=MAX_PROFILE and compatible(args.rename_base):
+        path=Path(work)/'device-rename.mobileprovision'
+        path.write_bytes(data)
+        if await check(path):
+            emit('progress',text='Reusing the iPhone’s valid signing profile · no Xcode provisioning needed.')
+            return path
+        path.unlink(missing_ok=True)
+    path=Path(await get_quick_profile(work,bundle,args.team,serial,preferred=args.preferred_identity,compatible=compatible))
+    if not await check(path):
+        raise DeviceError('Rename requires an unexpired profile with the original certificate, application identifier and authorization, without shortening expiry. Nothing was installed.')
+    return path
+
+
 async def quick_install(args, serial, list_devices, connect, progress):
     if sys.platform != 'darwin':
         raise DeviceError('Quick Install requires macOS and Apple Development signing.')
@@ -918,7 +954,16 @@ async def quick_install(args, serial, list_devices, connect, progress):
                                      renew_identifier=getattr(args, 'renew_identifier', None),
                                      display_name=getattr(args,'display_name',None),
                                      version_override=version,build_override=build)
+        rename_base=getattr(args,'rename_base',None)
+        rename_profile=None
+        if rename_base is not None:
+            choose_usb(await asyncio.wait_for(list_devices(),5),serial)
+            rename_profile=await prepare_rename_profile(root,args,target_bundle,serial)
+            signing.rename_base=rename_base
+            signing.rename_identifier=args.expected_identifier
         async def provide_profile(work):
+            if rename_profile is not None:
+                return rename_profile
             choose_usb(await asyncio.wait_for(list_devices(), 5), serial)
             return await get_quick_profile(work, target_bundle, args.team, serial, preferred=preferred, newer_than=signing.renew_after,
                                            cached_only=getattr(args,'cached_only',False))
@@ -948,7 +993,9 @@ async def quick_install(args, serial, list_devices, connect, progress):
                         raise DeviceError('Clone ID is already installed. Nothing was overwritten.')
                     profiles=await read_device_profiles(lockdown)
                     if getattr(args,'require_existing',False):
-                        ensure_managed_rename_identity(target_bundle,installed[target_bundle],profiles,serial,args.team,candidate)
+                        current=ensure_managed_rename_identity(target_bundle,installed[target_bundle],profiles,serial,args.team,candidate)
+                        if rename_base is not None and not rename_profile_compatible(candidate.get('renameProfile'),current,target_bundle,serial,args.team,preferred,args.expected_identifier):
+                            raise DeviceError('Rename: installed profile changed during preparation. Nothing was installed. Refresh and try again.')
                     else:
                         ensure_custom_replacement(target_bundle,installed[target_bundle],profiles,serial,args.team,candidate)
             emit('progress', text='Signed copy ready · installing over verified USB…')
@@ -1083,6 +1130,9 @@ async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, r
                 raise DeviceError('Xcode did not return a newer profile. Nothing was installed. Try again closer to expiration.')
             if identity != preferred_identity or identifier != getattr(args, 'renew_identifier', None):
                 raise DeviceError('Renewal requires the original signing identity and application identifier. Nothing was installed.')
+        rename_base=getattr(args,'rename_base',None)
+        if rename_base is not None and (identity!=preferred_identity or not rename_profile_compatible(profile,rename_base,new_bundle,serial,required_team,preferred_identity,args.rename_identifier)):
+            raise DeviceError('Rename: signing profile or certificate changed. Nothing was installed.')
         entitlements, omitted = make_entitlements(original, identifier, team, grants, args.allow_reduced)
         if preferred_identity is not None and identity != preferred_identity:
             # Xcode may choose another valid certificate. Do not silently use an
@@ -1124,6 +1174,8 @@ async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, r
             emit('ipa', ipa=metadata)
         else:
             metadata.update(signingIdentity=identity, signingIdentifier=identifier)
+            if rename_base is not None:
+                metadata['renameProfile']=profile
         emit('progress', text=('Signed copy saved locally.' if report else 'Signed temporary copy verified.') + (' Some unsupported capabilities were removed with your approval.' if omitted else ''))
         return metadata
 
@@ -1317,11 +1369,23 @@ async def local_renewal_identities():
         return ''
 
 
-async def read_device_profiles(lockdown):
+async def read_device_profiles(lockdown,blobs=None):
     from pymobiledevice3.services.misagent import MisagentService
     async def read():
         async with MisagentService(lockdown) as service:
-            return [profile.plist for profile in await service.copy_all()]
+            profiles=await service.copy_all()
+            if blobs is not None:
+                # Pinned pymobiledevice3 ProvisioningProfile.buf is the original
+                # CMS document, not a reserialized plist. Keep it in memory only.
+                ambiguous=set()
+                for item in profiles:
+                    uid=item.plist.get('UUID') if isinstance(item.plist,dict) else None
+                    data=getattr(item,'buf',None)
+                    if isinstance(uid,str) and isinstance(data,bytes) and 0<len(data)<=MAX_PROFILE:
+                        if uid in blobs and blobs[uid]!=data:ambiguous.add(uid)
+                        blobs[uid]=data
+                for uid in ambiguous:blobs.pop(uid,None)
+            return [profile.plist for profile in profiles]
     return await asyncio.wait_for(read(),10)
 
 
@@ -1666,7 +1730,7 @@ async def prepare_profile_refresh(old,team,identity,bundle,serial,repair=False,m
         return data,new
 
 
-async def read_renewal_target(serial,bundle,list_devices,connect,proxy_type):
+async def read_renewal_target(serial,bundle,list_devices,connect,proxy_type,*,profile_blobs=None):
     choose_usb(await asyncio.wait_for(list_devices(),5),serial)
     async with await asyncio.wait_for(connect(serial=serial,connection_type='USB',pair_timeout=20),30) as lockdown:
         if lockdown.udid!=serial:raise DeviceError('Device identity changed. Refresh App Manager.')
@@ -1674,7 +1738,7 @@ async def read_renewal_target(serial,bundle,list_devices,connect,proxy_type):
             raise DeviceError('Enable Developer Mode before renewing.')
         async with proxy_type(lockdown=lockdown) as proxy:
             raw=await proxy.get_apps(application_type='User')
-        profiles=await read_device_profiles(lockdown)
+        profiles=await read_device_profiles(lockdown) if profile_blobs is None else await read_device_profiles(lockdown,profile_blobs)
         rows=annotate_profile_expiry(normalize_apps(raw),raw,profiles,serial)
     row=next((r for r in rows if r['bundleID']==bundle),None)
     if row is None or 'profileExpiry' not in row:
@@ -1789,6 +1853,43 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
     emit('progress',text=f'Renewed {completed} app(s). Refresh to read device profiles; launch the app to confirm.')
 
 
+async def rename_saved_install(args,record,archive,serial,list_devices,connect,progress):
+    """One verified private snapshot; keep the immutable library archive."""
+    target=quick_requested_bundle(args)
+    folder=library_folder(serial,target)
+    manifest=folder/'entry.json'
+    staged=folder/(uuid.uuid4().hex+'.json.tmp')
+    if library_entry(serial,target)!=(record,archive):
+        raise DeviceError('Saved installation changed. Refresh App Manager.')
+    try:
+        # Prepare the small manifest before modifying the phone. Do not remove
+        # the old manifest or archive, even if signing or installation fails.
+        updated=dict(record,displayName=args.display_name,installedAt=datetime.now(timezone.utc).isoformat())
+        with staged.open('x',encoding='utf-8') as stream:
+            os.chmod(staged,0o600)
+            json.dump(updated,stream,ensure_ascii=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        with tempfile.TemporaryDirectory(prefix='iphonemirror-rename-') as temp:
+            snapshot=Path(temp)/'original.ipa'
+            emit('progress',text='Verifying saved IPA for rename…')
+            digest=await copy_library_source(archive,snapshot)
+            if digest!=record['sha256']:
+                raise DeviceError('Saved IPA changed. Nothing was installed.')
+            local=argparse.Namespace(**vars(args))
+            local.path=str(snapshot)
+            signed=await quick_install(local,serial,list_devices,connect,progress)
+        try:
+            if library_entry(serial,target)!=(record,archive):
+                raise OSError('Saved installation changed during rename')
+            os.replace(staged,manifest)
+        except OSError as exc:
+            raise DeviceError('The app was installed, but its new display name could not be saved for renewal. Refresh before retrying. '+str(exc)) from exc
+        return signed
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 async def rename_installed_app(args, serial, list_devices, connect, proxy_type, progress):
     name=validated_display_name(args.display_name)
     if not args.approve_provisioning or not name or not args.app_version:
@@ -1798,11 +1899,14 @@ async def rename_installed_app(args, serial, list_devices, connect, proxy_type, 
     if not saved:
         raise DeviceError('A matching saved original IPA is required to rename an installed app.')
     record,archive=saved
-    row,metadata,profiles=await read_renewal_target(serial,bundle,list_devices,connect,proxy_type)
-    if row['version']!=args.app_version or row['version']!=record['version'] or file_digest(archive)!=record['sha256']:
+    blobs={}
+    row,metadata,profiles=await read_renewal_target(serial,bundle,list_devices,connect,proxy_type,profile_blobs=blobs)
+    if row['version']!=args.app_version or row['version']!=record['version']:
         raise DeviceError('Installed version or saved IPA changed. Nothing was installed.')
-    ensure_managed_rename_identity(bundle,metadata,profiles,serial,record['team'],
-                                   dict(signingIdentity=record['identity'],signingIdentifier=record['identifier']))
+    current=ensure_managed_rename_identity(bundle,metadata,profiles,serial,record['team'],
+                                           dict(signingIdentity=record['identity'],signingIdentifier=record['identifier']))
+    if not any(r['id']==record['team'] and r['identity']==record['identity'] for r in await signing_teams(record['identity'])):
+        raise DeviceError('Rename: the original Apple Development private key is unavailable in Keychain. Nothing was installed.')
     source=inspect_ipa(archive)
     build=record.get('buildOverride') or source.get('buildVersion')
     if text_value(metadata.get('CFBundleVersion'),'Unknown')!=build or build=='Unknown':
@@ -1812,8 +1916,9 @@ async def rename_installed_app(args, serial, list_devices, connect, proxy_type, 
         approve_provisioning=True,remember=True,display_name=name,new_bundle=bundle,
         version_override=record.get('versionOverride'),build_override=record.get('buildOverride'),
         require_existing=True,expected_version=row['version'],expected_build=build,
-        expected_identifier=record['identifier'],expected_digest=record['sha256'])
-    await install_and_remember(rename,serial,list_devices,connect,progress)
+        expected_identifier=record['identifier'],expected_digest=record['sha256'],
+        rename_base=current,rename_profile_data=blobs.get(current.get('UUID')))
+    await rename_saved_install(rename,record,archive,serial,list_devices,connect,progress)
 
 
 async def duplicate_app(args, serial, list_devices, connect, proxy_type, progress):
