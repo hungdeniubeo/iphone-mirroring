@@ -69,6 +69,55 @@ struct ManagerApp: Decodable {
         }
     }
 }
+// The dashboard shows totals for the whole connected device, not the filtered
+// table. Keep the original definitions: signed = known profile, due = expired
+// or expiring within 24h, ready = eligible for renewal.
+struct ManagerMetricSummary {
+    enum Tone:Equatable {case green,orange,blue,neutral}
+    struct Metric:Equatable {
+        let value:String, status:String
+        let tone:Tone, valueTone:Tone?
+    }
+    static func make(apps:[ManagerApp],connected:Bool,now:Date=Date())->[Metric] {
+        guard connected else {
+            return Array(repeating:Metric(value:"—",status:"Offline",tone:.neutral,valueTone:.neutral),count:3)
+        }
+        let time=now.timeIntervalSince1970
+        let expiries=apps.compactMap(\.knownExpiry)
+        let expired=expiries.filter{$0<=time}.count
+        let due=expiries.filter{$0<=time+86400}.count
+        let ready=apps.filter(\.canRenew).count
+        let signedStatus=expiries.isEmpty ? "No apps":(expired==0 ? "Active":(expired==expiries.count ? "Expired":"Needs renew"))
+        return [
+            Metric(value:String(expiries.count),status:signedStatus,tone:expiries.isEmpty ? .neutral:(expired==0 ? .green:.orange),valueTone:nil),
+            Metric(value:String(due),status:due==0 ? "All clear":(expired>0 ? "Overdue":"Due soon"),tone:due==0 ? .neutral:.orange,valueTone:due==0 ? .neutral:.orange),
+            Metric(value:String(ready),status:ready==0 ? "Not ready":"Ready",tone:ready==0 ? .neutral:.blue,valueTone:ready==0 ? .neutral:.green)
+        ]
+    }
+}
+
+// Fit the three reference-style cards into the existing 644-point list area.
+struct ManagerMetricLayout {
+    static let cardWidth:CGFloat=208,cardHeight:CGFloat=112,gap:CGFloat=10
+    static let firstX:CGFloat=278,rowY:CGFloat=446
+    static let searchFrame=CGRect(x:278,y:378,width:644,height:28)
+    static let filterFrame=CGRect(x:473,y:413,width:124,height:26)
+    static let listTitleFrame=CGRect(x:278,y:412,width:180,height:23)
+    static let listCountFrame=CGRect(x:778,y:416,width:144,height:19)
+    static let tableFrame=CGRect(x:278,y:160,width:644,height:210)
+    static let emptyFrame=CGRect(x:290,y:252,width:620,height:26)
+    static func cardFrame(_ index:Int)->CGRect {
+        CGRect(x:firstX+CGFloat(index)*(cardWidth+gap),y:rowY,width:cardWidth,height:cardHeight)
+    }
+    static func contentFrames(in bounds:CGRect)->(icon:CGRect,badge:CGRect,title:CGRect,value:CGRect) {
+        let left=bounds.minX+16,right=bounds.maxX-16,top=bounds.maxY
+        return (CGRect(x:left,y:top-44,width:32,height:32),
+                CGRect(x:right-96,y:top-38,width:96,height:20),
+                CGRect(x:left,y:top-67,width:max(0,right-left),height:17),
+                CGRect(x:left,y:top-104,width:max(0,right-left),height:36))
+    }
+}
+
 // Bind row actions to the device and exact app identity, never the table's
 // selected row or a mutable row index. Re-resolve after filtering/refresh.
 struct ManagerRenewalTarget:Equatable {
@@ -275,6 +324,105 @@ private struct ManagerEvent: Decodable {
     override func setFrameSize(_ newSize:NSSize){super.setFrameSize(newSize);needsDisplay=true}
 }
 
+// Local stat-card styling. Draw only when the metric or appearance changes;
+// the card is deliberately not a button or a new signing/renewal action.
+@MainActor private final class ManagerMetricCard:ManagerCard {
+    private let index:Int, metricTitle:String
+    private let iconTile=NSView(), badgeTile=NSView(), badgeDot=NSView()
+    private let icon=NSImageView(), titleField=NSTextField(labelWithString:"")
+    private let valueField=NSTextField(labelWithString:"—"), badgeField=NSTextField(labelWithString:"Offline")
+    private var current=ManagerMetricSummary.Metric(value:"—",status:"Offline",tone:.neutral,valueTone:.neutral)
+    var displayedValue:String {valueField.stringValue}
+    var displayedStatus:String {badgeField.stringValue}
+
+    init(index:Int,title:String,symbol:String){
+        self.index=index;metricTitle=title
+        super.init(frame:ManagerMetricLayout.cardFrame(index))
+        titleField.stringValue=title
+        titleField.font = .systemFont(ofSize:12,weight:.medium)
+        valueField.font = .monospacedDigitSystemFont(ofSize:31,weight:.semibold)
+        badgeField.font = .systemFont(ofSize:10,weight:.semibold)
+        for field in [titleField,valueField,badgeField] {
+            field.maximumNumberOfLines=1;field.lineBreakMode = .byTruncatingTail
+        }
+        for view in [iconTile,badgeTile,badgeDot] {view.wantsLayer=true}
+        icon.image=NSImage(systemSymbolName:symbol,accessibilityDescription:nil)?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:16,weight:.medium))
+        icon.imageScaling = .scaleProportionallyDown
+        iconTile.addSubview(icon);badgeTile.addSubview(badgeDot);badgeTile.addSubview(badgeField)
+        for view in [iconTile,badgeTile,titleField,valueField] as [NSView] {addSubview(view)}
+        display(current)
+        layoutContents()
+    }
+    required init?(coder:NSCoder){fatalError("init(coder:) not supported")}
+    private func ink(_ tone:ManagerMetricSummary.Tone,dark:Bool)->NSColor {
+        switch tone {
+        case .green:return dark ? NSColor(srgbRed:0.40,green:0.83,blue:0.57,alpha:1):NSColor(srgbRed:0.06,green:0.49,blue:0.27,alpha:1)
+        case .orange:return dark ? NSColor(srgbRed:1,green:0.69,blue:0.35,alpha:1):NSColor(srgbRed:0.70,green:0.33,blue:0.02,alpha:1)
+        case .blue:return dark ? NSColor(srgbRed:0.46,green:0.68,blue:1,alpha:1):NSColor(srgbRed:0.12,green:0.34,blue:0.84,alpha:1)
+        case .neutral:return managerGray(dark ? 0.76:0.36)
+        }
+    }
+    func display(_ metric:ManagerMetricSummary.Metric){
+        current=metric
+        valueField.stringValue=metric.value;badgeField.stringValue=metric.status
+        setAccessibilityLabel(metricTitle+": "+metric.value+" · "+metric.status)
+        toolTip=metricTitle+": "+metric.value+" · "+metric.status
+        if index==0 {toolTip? += "\nApps with a known development profile, including expired profiles."}
+        else if index==1 {toolTip? += "\nExpired profiles and profiles expiring within 24 hours."}
+        else {toolTip? += "\nApps eligible for renewal."}
+        refreshPalette();needsDisplay=true
+    }
+    private func refreshPalette(){
+        let dark=managerDark(self),base=managerGray(dark ? 0.17:0.995)
+        let iconTone:[ManagerMetricSummary.Tone]=[.green,.orange,.blue]
+        let symbolInk=ink(iconTone[index],dark:dark),statusInk=ink(current.tone,dark:dark)
+        icon.contentTintColor=symbolInk
+        iconTile.layer?.backgroundColor=(base.blended(withFraction:dark ? 0.20:0.12,of:symbolInk) ?? base).cgColor
+        iconTile.layer?.cornerRadius=10
+        badgeTile.layer?.backgroundColor=(base.blended(withFraction:dark ? 0.18:0.10,of:statusInk) ?? base).cgColor
+        badgeTile.layer?.cornerRadius=10
+        badgeDot.layer?.backgroundColor=statusInk.cgColor;badgeDot.layer?.cornerRadius=2.5
+        badgeField.textColor=statusInk
+        titleField.textColor = .secondaryLabelColor
+        valueField.textColor=current.valueTone.map{ink($0,dark:dark)} ?? .labelColor
+    }
+    override func updateLayer(){
+        super.updateLayer()
+        // White/charcoal card surfaces with a subtle blue border for ready
+        // renewals, rather than a colored full-card fill.
+        if index==2,current.tone == .blue {
+            layer?.borderColor=ink(.blue,dark:managerDark(self)).withAlphaComponent(0.38).cgColor
+        }
+        refreshPalette()
+    }
+    private func layoutContents(){
+        let frames=ManagerMetricLayout.contentFrames(in:bounds)
+        iconTile.frame=frames.icon
+        icon.frame=NSRect(x:7,y:7,width:18,height:18)
+        titleField.frame=frames.title;valueField.frame=frames.value
+        // Keep the pill's right edge aligned; size it to its actual label.
+        let labelWidth=ceil(badgeField.intrinsicContentSize.width)
+        let width=min(frames.badge.width,max(46,labelWidth+25))
+        badgeTile.frame=NSRect(x:frames.badge.maxX-width,y:frames.badge.minY,width:width,height:frames.badge.height)
+        badgeDot.frame=NSRect(x:8,y:7.5,width:5,height:5)
+        badgeField.frame=NSRect(x:18,y:3,width:max(0,width-24),height:14)
+    }
+    override func layout(){super.layout();layoutContents()}
+    override func setFrameSize(_ size:NSSize){super.setFrameSize(size);needsLayout=true}
+    override func viewDidChangeEffectiveAppearance(){super.viewDidChangeEffectiveAppearance();refreshPalette()}
+    #if MIRROR_UI_TESTS
+    var contentFits:Bool {
+        layoutContents()
+        let pieces:[NSView]=[iconTile,badgeTile,titleField,valueField]
+        return pieces.allSatisfy{bounds.contains($0.frame)} &&
+            pieces.enumerated().allSatisfy{n,view in pieces.dropFirst(n+1).allSatisfy{!view.frame.intersects($0.frame)}} &&
+            badgeTile.bounds.contains(badgeField.frame) && badgeTile.bounds.contains(badgeDot.frame) &&
+            !badgeField.frame.intersects(badgeDot.frame) && iconTile.bounds.contains(icon.frame) &&
+            badgeField.intrinsicContentSize.width<=badgeField.frame.width+1
+    }
+    #endif
+}
+
 @MainActor private class ManagerActionButton:NSButton {
     enum Style {case neutral,primary,accent,danger,plain}
     var managerStyle:Style = .neutral {didSet{restyle()}}
@@ -410,9 +558,9 @@ private struct ManagerEvent: Decodable {
     private var activeSheet:NSWindow {installerMode ? installerPanel:panel}
     private weak var parent:NSWindow?
     private let table=ManagerAppsTable()
-    private let search=NSSearchField(frame:NSRect(x:278,y:432,width:644,height:28))
+    private let search=NSSearchField(frame:ManagerMetricLayout.searchFrame)
     private let countLabel=NSTextField(labelWithString:"0 apps")
-    private let filter=NSPopUpButton(frame:NSRect(x:473,y:466,width:124,height:26),pullsDown:false)
+    private let filter=NSPopUpButton(frame:ManagerMetricLayout.filterFrame,pullsDown:false)
     private var renewButton:NSButton!, renewAllButton:NSButton!, libraryButton:NSButton!
     private var backgroundRefresh=false
     private static let autoKey="iPhoneMirror.autoRenew.allowed.v1",attemptKey="iPhoneMirror.autoRenew.attempts.v1",resultKey="iPhoneMirror.autoRenew.result.v1"
@@ -420,7 +568,8 @@ private struct ManagerEvent: Decodable {
     var autoAllowed:()->Bool = {false}
     var performanceAPI:NativeAPI?
     private var autoButton:NSButton!,duplicateButton:NSButton!,backupButton:NSButton!,crashButton:NSButton!,performanceButton:NSButton!
-    private let signedCount=NSTextField(labelWithString:"—"),dueCount=NSTextField(labelWithString:"—"),readyCount=NSTextField(labelWithString:"—"),autoStatus=NSTextField(labelWithString:"Auto Renew is off by default")
+    private var metricCards=[ManagerMetricCard]()
+    private let autoStatus=NSTextField(labelWithString:"Auto Renew is off by default")
     private var crashPreview="", performanceTask:URLSessionDataTask?
     private var appWorkspaceViews=[NSView]()
     private var performancePane:ManagerCard?,performanceTable:NSTableView?,performanceTimer:Timer?
@@ -539,25 +688,18 @@ private struct ManagerEvent: Decodable {
         performanceButton=button("Performance Monitor…",NSRect(x:12,y:12,width:200,height:30),#selector(openPerformance(_:)),icon:"waveform.path.ecg")
         for v in [backupButton!,crashButton!,performanceButton!] {tools.addSubview(v)}
         let listCard=ManagerCard(frame:NSRect(x:260,y:64,width:680,height:510));root.addSubview(listCard);appWorkspaceViews.append(listCard)
-        for (index,item) in [("Signed apps",signedCount),("Due in 24h",dueCount),("Renew ready",readyCount)].enumerated() {
-            let x=278+index*216
-            let metric=ManagerCard(frame:NSRect(x:x,y:506,width:212,height:52));root.addSubview(metric);appWorkspaceViews.append(metric)
-            let tint:[NSColor]=[.systemGreen,.systemOrange,.systemBlue]
-            metric.accent=tint[index]
-            let glyph=symbol(["checkmark.circle.fill","clock","arrow.triangle.2.circlepath"][index],NSRect(x:12,y:12,width:28,height:28),size:20)
-            glyph.contentTintColor=tint[index];metric.addSubview(glyph)
-            _ = caption(item.0,NSRect(x:49,y:31,width:151,height:15),in:metric)
-            label(item.1,NSRect(x:49,y:5,width:151,height:24),22,weight:.semibold)
-            metric.addSubview(item.1)
+        for (index,item) in [("Signed apps","checkmark.circle"),("Due in 24h","clock"),("Renew ready","arrow.triangle.2.circlepath")].enumerated() {
+            let metric=ManagerMetricCard(index:index,title:item.0,symbol:item.1)
+            root.addSubview(metric);appWorkspaceViews.append(metric);metricCards.append(metric)
         }
         let listTitle=NSTextField(labelWithString:"Installed apps")
-        label(listTitle,NSRect(x:278,y:465,width:180,height:23),17,weight:.semibold);root.addSubview(listTitle);appWorkspaceViews.append(listTitle)
+        label(listTitle,ManagerMetricLayout.listTitleFrame,17,weight:.semibold);root.addSubview(listTitle);appWorkspaceViews.append(listTitle)
         filter.addItems(withTitles:["All apps","Signed","Expiring","Expired","IPA library","Expiry order"]);filter.target=self;filter.action=#selector(searchChanged(_:));filter.toolTip="Filter apps or sort by expiry (earliest first)"
-        label(countLabel,NSRect(x:778,y:469,width:144,height:19),11,weight:.medium,secondary:true);countLabel.alignment = .right
+        label(countLabel,ManagerMetricLayout.listCountFrame,11,weight:.medium,secondary:true);countLabel.alignment = .right
         search.placeholderString="Search apps, bundle IDs or versions";search.sendsSearchStringImmediately=true
         search.delegate=self;search.target=self;search.action=#selector(searchChanged(_:))
         search.setAccessibilityLabel("Search installed apps")
-        let scroll=NSScrollView(frame:NSRect(x:278,y:160,width:644,height:264))
+        let scroll=NSScrollView(frame:ManagerMetricLayout.tableFrame)
         renewButton=button("Renew",NSRect(x:278,y:122,width:100,height:30),#selector(renewSelected(_:)),icon:"arrow.clockwise")
         renewAllButton=button("Renew All",NSRect(x:382,y:122,width:112,height:30),#selector(renewAll(_:)),icon:"arrow.clockwise")
         (renewButton as? ManagerActionButton)?.managerStyle = .primary
@@ -575,7 +717,7 @@ private struct ManagerEvent: Decodable {
             let c=NSTableColumn(identifier:NSUserInterfaceItemIdentifier(id));c.title=title;c.width=CGFloat(width);c.minWidth=id=="expiry" ? 184:CGFloat(width)/2;table.addTableColumn(c)
         }
         scroll.documentView=table
-        label(emptyList,NSRect(x:290,y:282,width:620,height:26),12,secondary:true);emptyList.alignment = .center
+        label(emptyList,ManagerMetricLayout.emptyFrame,12,secondary:true);emptyList.alignment = .center
         let footerDivider=NSBox(frame:NSRect(x:20,y:52,width:920,height:1));footerDivider.boxType = .separator;root.addSubview(footerDivider)
         label(status,NSRect(x:20,y:26,width:430,height:19),11,secondary:true)
         managerErrorButton=button("Error Details…",NSRect(x:460,y:12,width:130,height:30),#selector(showError(_:)),icon:"exclamationmark.circle")
@@ -842,11 +984,7 @@ private struct ManagerEvent: Decodable {
         if let previous=previous,let row=visibleApps.firstIndex(where:{$0.bundleID==previous}) {
             table.selectRowIndexes(IndexSet(integer:row),byExtendingSelection:false)
         }
-        signedCount.stringValue=device==nil ? "—":String(apps.filter{$0.knownExpiry != nil}.count)
-        dueCount.stringValue=device==nil ? "—":String(apps.filter{app in app.knownExpiry.map{$0<=Date().timeIntervalSince1970+86400} ?? false}.count)
-        readyCount.stringValue=device==nil ? "—":String(renewableApps.count)
-        signedCount.textColor = .labelColor;dueCount.textColor=dueCount.stringValue=="0" || device==nil ? .labelColor:.systemOrange
-        readyCount.textColor=renewableApps.isEmpty ? .labelColor:.systemGreen
+        for (card,metric) in zip(metricCards,ManagerMetricSummary.make(apps:apps,connected:device != nil)){card.display(metric)}
         countLabel.stringValue=visibleApps.count==apps.count ? "\(apps.count) apps":"\(visibleApps.count) of \(apps.count) apps"
         emptyList.isHidden = performancePane != nil || !visibleApps.isEmpty
         emptyList.stringValue=device==nil ? "Connect an iPhone to see its apps.":(apps.isEmpty ? "No installed user apps":"No apps match your search")
@@ -1752,11 +1890,15 @@ private struct ManagerEvent: Decodable {
         guard let root=panel.contentView else{return checks+[("manager-layout",false)]}
         root.layoutSubtreeIfNeeded()
         checks.append(("manager-dashboard-size",root.bounds.width>=960 && root.bounds.height>=650))
+        checks.append(("manager-metrics-offline",metricCards.count==3 && metricCards.allSatisfy{$0.displayedValue=="—" && $0.displayedStatus=="Offline"}))
         for appearance in [NSAppearance.Name.aqua,.darkAqua] {
             root.appearance=NSAppearance(named:appearance);root.layoutSubtreeIfNeeded()
             let views:[NSView]=[search,countLabel,filter,appInfoCard,refreshButton!,copyBundleButton!,deviceToolsButton!,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,backupButton!,crashButton!,performanceButton!,removeButton!,doneButton!,status,progress,errorButton]
             checks.append(("manager-\(appearance.rawValue)-controls-fit",views.allSatisfy{root.bounds.contains($0.convert($0.bounds,to:root))}))
             checks.append(("manager-\(appearance.rawValue)-separate-columns",appInfoCard.frame.maxX < search.frame.minX))
+            let cards=metricCards.map(\.frame)
+            checks.append(("manager-\(appearance.rawValue)-metrics-aligned",cards.count==3 && cards.allSatisfy{root.bounds.contains($0) && $0.size==cards[0].size && $0.minY==cards[0].minY} && zip(cards,cards.dropFirst()).allSatisfy{$0.1.minX-$0.0.maxX==ManagerMetricLayout.gap} && cards.last?.maxX==search.frame.maxX))
+            checks.append(("manager-\(appearance.rawValue)-metric-content-fit",metricCards.allSatisfy{$0.contentFits && !$0.frame.intersects(search.frame) && !$0.frame.intersects(filter.frame)}))
             let managerActions=[refreshButton!,copyBundleButton!,deviceToolsButton!,backupButton!,crashButton!,performanceButton!,renewButton!,renewAllButton!,duplicateButton!,libraryButton!,removeButton!,doneButton!]
             checks.append(("manager-\(appearance.rawValue)-centered-actions",managerActions.allSatisfy{$0.alignment == .center && $0.imageHugsTitle}))
             let installerActions=[installerRefresh!,accountButton!,setupButton!,advancedButton!,quickButton!,installerDone!,chooseButton!,renameIPAButton!]
@@ -1772,6 +1914,8 @@ private struct ManagerEvent: Decodable {
         device=ManagerDevice(id:"fixture",name:"Test iPhone",model:"iPhone13,4",ios:"27.2.1",developerMode:true,battery:100,total:256000000000,free:198000000000)
         apps=[ManagerApp(bundleID:"test.a",name:"Authenticator",version:"1",profileExpiry:Date().addingTimeInterval(5*86400+3600).timeIntervalSince1970,librarySaved:true,renewable:true),ManagerApp(bundleID:"test.b",name:"Authenticator",version:"2",profileExpiry:Date().addingTimeInterval(-3600).timeIntervalSince1970,renewable:true,profileRenewable:true,renewalMethod:"profile",renewalReason:"Refresh profile without IPA"),ManagerApp(bundleID:"test.c",name:"Bách Hóa",version:"3")]
         updateFilteredApps(preserveSelection:false)
+        checks.append(("manager-metrics-live-counts",metricCards.map(\.displayedValue)==["2","1","2"] && metricCards.map(\.displayedStatus)==["Needs renew","Overdue","Ready"]))
+        checks.append(("manager-metrics-live-content-fit",metricCards.allSatisfy{$0.contentFits}))
         let renameCells=(0..<3).compactMap{tableView(table,viewFor:table.tableColumns[0],row:$0) as? NSTableCellView}
         let renameButtons=renameCells.compactMap{$0.subviews.compactMap{$0 as? ManagerRenameButton}.first}
         checks.append(("manager-rename-row-aligned",renameButtons.count==3 && renameButtons.allSatisfy{$0.frame==renameButtons.first?.frame}))

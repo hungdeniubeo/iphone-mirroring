@@ -85,6 +85,40 @@ test("manager-error/explicit-recovery-guidance") {
     }
     try expect(ManagerFailureHelp.resolve(action:"install",message:"Unknown native error 22",code:nil)==nil,"do not guess unknown errors")
 }
+test("manager-metrics/live-profile-states") {
+    let now=Date(timeIntervalSince1970:1_800_000_000)
+    let active=ManagerApp(bundleID:"test.a",name:"A",version:"1",profileExpiry:now.timeIntervalSince1970+86401,librarySaved:true,renewable:true)
+    let due=ManagerApp(bundleID:"test.b",name:"B",version:"1",profileExpiry:now.timeIntervalSince1970+86400,profileRenewable:true,renewable:true)
+    let expired=ManagerApp(bundleID:"test.c",name:"C",version:"1",profileExpiry:now.timeIntervalSince1970-1)
+    let unknown=ManagerApp(bundleID:"test.d",name:"D",version:"1")
+    let all=ManagerMetricSummary.make(apps:[active,due,expired,unknown],connected:true,now:now)
+    try expect(all.map(\.value)==["3","2","2"] && all.map(\.status)==["Needs renew","Overdue","Ready"],"metric definitions changed")
+    let clean=ManagerMetricSummary.make(apps:[active],connected:true,now:now)
+    try expect(clean.map(\.value)==["1","0","1"] && clean.map(\.status)==["Active","All clear","Ready"],"healthy state")
+    let soon=ManagerMetricSummary.make(apps:[due],connected:true,now:now)
+    try expect(soon[1].value=="1" && soon[1].status=="Due soon","24h boundary")
+    let old=ManagerMetricSummary.make(apps:[expired],connected:true,now:now)
+    try expect(old.map(\.status)==["Expired","Overdue","Not ready"],"expired state")
+    let empty=ManagerMetricSummary.make(apps:[],connected:true,now:now)
+    try expect(empty.map(\.value)==["0","0","0"] && empty.map(\.status)==["No apps","All clear","Not ready"],"empty connected state")
+    let offline=ManagerMetricSummary.make(apps:[active],connected:false,now:now)
+    try expect(offline.allSatisfy{$0.value=="—" && $0.status=="Offline"},"offline must not show stale counts")
+}
+test("manager-metrics/fixed-grid") {
+    let list=CGRect(x:260,y:64,width:680,height:510)
+    let cards=(0..<3).map(ManagerMetricLayout.cardFrame)
+    try expect(cards.allSatisfy{list.contains($0) && $0.width==208 && $0.height==112 && $0.minY==446},"card fit")
+    try expect(cards.first?.minX==ManagerMetricLayout.searchFrame.minX && cards.last?.maxX==ManagerMetricLayout.searchFrame.maxX,"same list margins")
+    try expect(zip(cards,cards.dropFirst()).allSatisfy{$0.1.minX-$0.0.maxX==10},"even card spacing")
+    let rows=[ManagerMetricLayout.listTitleFrame,ManagerMetricLayout.filterFrame,ManagerMetricLayout.listCountFrame,ManagerMetricLayout.searchFrame,ManagerMetricLayout.tableFrame]
+    try expect(rows.allSatisfy{list.contains($0)} && cards.allSatisfy{card in rows.allSatisfy{!card.intersects($0)}},"cards overlap list controls")
+    try expect(ManagerMetricLayout.tableFrame.contains(ManagerMetricLayout.emptyFrame),"empty message outside table")
+    try expect(ManagerMetricLayout.tableFrame.maxY<ManagerMetricLayout.searchFrame.minY,"search overlaps table")
+    let bounds=CGRect(x:0,y:0,width:208,height:112),f=ManagerMetricLayout.contentFrames(in:bounds)
+    let pieces=[f.icon,f.badge,f.title,f.value]
+    try expect(pieces.allSatisfy{bounds.contains($0)} && pieces.enumerated().allSatisfy{n,rect in pieces.dropFirst(n+1).allSatisfy{!rect.intersects($0)}},"metric internal alignment")
+    try expect(f.icon.midY==f.badge.midY && f.icon.minX==f.title.minX && f.title.minX==f.value.minX,"shared visual baselines")
+}
 test("manager-filter/empty-source") {
     try expect(ManagerApp.filtered([],query:"notes").isEmpty,"empty source unexpectedly matched")
 }
