@@ -230,9 +230,22 @@ final class PhoneView:NSView {
         super.init(frame:frameRect);wantsLayer=true;layer=CALayer();layer?.backgroundColor=NSColor.clear.cgColor
         clipLayer.masksToBounds=true;clipLayer.backgroundColor=NSColor.black.cgColor;clipLayer.isHidden=true
         displayLayer.videoGravity = .resize
+        // Preserve source pixels and use compositor interpolation on Retina.
+        // No CPU upscaler, extra pixel-buffer copy, or changed touch geometry.
+        displayLayer.magnificationFilter = .linear
+        displayLayer.minificationFilter = .trilinear
         clipLayer.addSublayer(displayLayer);layer?.addSublayer(clipLayer)
+        updateBackingScale()
     }
     required init?(coder:NSCoder){fatalError("init(coder:) not supported")}
+    private func updateBackingScale(){
+        let scale=window?.backingScaleFactor ?? 1
+        CATransaction.begin();CATransaction.setDisableActions(true)
+        clipLayer.contentsScale=scale;displayLayer.contentsScale=scale
+        CATransaction.commit()
+    }
+    override func viewDidMoveToWindow(){super.viewDidMoveToWindow();updateBackingScale()}
+    override func viewDidChangeBackingProperties(){super.viewDidChangeBackingProperties();updateBackingScale()}
     override func layout() {
         super.layout()
         guard let g=geometry else{contentRect = .zero;updateVideoVisibility();return}

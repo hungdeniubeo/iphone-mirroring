@@ -1,3 +1,10 @@
+# 2.1.27
+
+- Reduce redundant App Manager table reloads, stat-card redraws and button restyling without changing the layout or device operations.
+- Absorb short HEVC bursts while draining immediately; preserve the newest complete recent keyframe suffix when overloaded, never decode orphan deltas, and flush once for a recovery key. Bootstrap only from a fresh key rather than a cached picture. Separate codec/PLI calls from clipboard and diagnostics. Keep source resolution and use Retina-aware compositor scaling, not per-frame CPU/AI upscaling. Add a single quiet-after-motion source refresh, with no periodic idle or mid-motion IDR requests and no speculative bitrate setting.
+- Shorten missing-heartbeat detection to 12 seconds, keyframe recovery to 9 seconds, bounded retry backoffs and confirmed USB-detach discovery. Restart immediately after confirmed lost bridge exits; preserve the process fence, protected device operations, the 45-second legitimate device-pause grace and signing safeguards.
+- Add offline regression tests for keyframe suffix selection, quiet quality refresh and reconnect thresholds. Actual latency, visual quality and USB reconnection still require macOS/iPhone measurements.
+
 # 2.1.26
 
 - Redesign the three App Manager statistics to match the reference: equal 208 × 112-point neutral cards, soft green/orange/blue icon tiles, compact status pills, subtle shadows, large tabular counts and consistent label/value baselines. Use a subtle blue outline for renewal-ready apps and adapt the palette for Dark Mode.

@@ -363,6 +363,7 @@ private struct ManagerEvent: Decodable {
         }
     }
     func display(_ metric:ManagerMetricSummary.Metric){
+        guard current != metric || toolTip==nil else{return}
         current=metric
         valueField.stringValue=metric.value;badgeField.stringValue=metric.status
         setAccessibilityLabel(metricTitle+": "+metric.value+" · "+metric.status)
@@ -424,9 +425,9 @@ private struct ManagerEvent: Decodable {
 
 @MainActor private class ManagerActionButton:NSButton {
     enum Style {case neutral,primary,accent,danger,plain}
-    var managerStyle:Style = .neutral {didSet{restyle()}}
+    var managerStyle:Style = .neutral {didSet{if oldValue != managerStyle {restyle()}}}
     private var tracking:NSTrackingArea?,hovered=false
-    override var isEnabled:Bool {didSet{restyle()}}
+    override var isEnabled:Bool {didSet{if oldValue != isEnabled {restyle()}}}
     override func updateTrackingAreas(){
         super.updateTrackingAreas()
         if let tracking=tracking {removeTrackingArea(tracking)}
@@ -571,6 +572,7 @@ private struct ManagerEvent: Decodable {
     private let autoStatus=NSTextField(labelWithString:"Auto Renew is off by default")
     private var crashPreview="", performanceTask:URLSessionDataTask?
     private var appWorkspaceViews=[NSView]()
+    private var lastSearchQuery:String?,lastSearchFilter:Int?
     private var performancePane:ManagerCard?,performanceTable:NSTableView?,performanceTimer:Timer?
     private var performanceEpoch=0
     private let perfCPU=NSTextField(labelWithString:"—"),perfRAM=NSTextField(labelWithString:"—"),perfCount=NSTextField(labelWithString:"—"),perfStatus=NSTextField(labelWithString:"Waiting for sample")
@@ -968,12 +970,18 @@ private struct ManagerEvent: Decodable {
             }
         }
     }
-    @objc private func searchChanged(_ sender:Any?){updateFilteredApps()}
-    func controlTextDidChange(_ notification:Notification){
-        guard let field=notification.object as? NSSearchField,field === search else{return}
+    @objc private func searchChanged(_ sender:Any?){
+        // NSSearchField can send both a text-change notification and action.
+        // Rebuild the table only once for the same query/filter pair.
+        guard lastSearchQuery != search.stringValue || lastSearchFilter != filter.indexOfSelectedItem else{return}
         updateFilteredApps()
     }
+    func controlTextDidChange(_ notification:Notification){
+        guard let field=notification.object as? NSSearchField,field === search else{return}
+        searchChanged(field)
+    }
     private func updateFilteredApps(preserveSelection:Bool=true){
+        lastSearchQuery=search.stringValue;lastSearchFilter=filter.indexOfSelectedItem
         let previous=preserveSelection ? selectedApp?.bundleID:nil
         table.deselectAll(nil)
         let choice=max(0,filter.indexOfSelectedItem)

@@ -15,6 +15,7 @@ final class NativeAPI {
     let port: Int, token: String
     private let session: URLSession
     private let inputSession: URLSession
+    private let mediaControlSession: URLSession
     init(port: Int, token: String) {
         self.port=port; self.token=token
         let config=URLSessionConfiguration.ephemeral
@@ -27,6 +28,8 @@ final class NativeAPI {
         // Isolate HID ACKs from long-running clipboard/diagnostic requests.
         config.httpMaximumConnectionsPerHost=2
         inputSession=URLSession(configuration:config)
+        // Recovery/codec calls must not queue behind clipboard or diagnostics.
+        mediaControlSession=URLSession(configuration:config)
     }
     func request(_ path:String, method:String="GET", body:Data?=nil, timeout:TimeInterval=15) -> URLRequest {
         var r=URLRequest(url:URL(string:"http://127.0.0.1:\(port)\(path)")!,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:timeout)
@@ -37,7 +40,7 @@ final class NativeAPI {
     }
     @discardableResult func send(_ path:String, method:String="GET", body:Data?=nil, timeout:TimeInterval=15,
                                  backgroundInput:Bool=false, completion:@escaping (Result<Data,Error>)->Void) -> URLSessionDataTask {
-        let client=path=="/native-input" && !backgroundInput ? inputSession:session
+        let client=(path=="/codec" || path=="/pli") ? mediaControlSession:(path=="/native-input" && !backgroundInput ? inputSession:session)
         let task=client.dataTask(with:request(path,method:method,body:body,timeout:timeout)) { data,response,error in
             if let error=error { completion(.failure(error)); return }
             guard let r=response as? HTTPURLResponse, (200...299).contains(r.statusCode) else {
@@ -46,7 +49,7 @@ final class NativeAPI {
             completion(.success(data ?? Data()))
         }; task.resume(); return task
     }
-    func stop() { inputSession.invalidateAndCancel();session.invalidateAndCancel() }
+    func stop() { mediaControlSession.invalidateAndCancel();inputSession.invalidateAndCancel();session.invalidateAndCancel() }
 }
 struct VideoGeometry: Equatable {
     let fullW: Double, fullH: Double, contentW: Double, contentH: Double, rotation: Int
@@ -417,7 +420,9 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
     private var sequence:Int64=0
     private struct Pending { let record:StreamRecord; let time:TimeInterval }
     private var pending=[Pending](), drainScheduled=false
+    private var flushedForKey=false
     private var lastPLI:TimeInterval = -100, firstDeadline:DispatchWorkItem?
+    private var pliTask:URLSessionDataTask?
     private var recoverySince:TimeInterval?
     private var lastGeometry:VideoGeometry?
     private var rx=0, sent=0, bytes=0, skipped=0, lastStats=ProcessInfo.processInfo.systemUptime
@@ -493,7 +498,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
     }
     func stop() { queue.sync { [self] in
         finishRecording("USB stream closed")
-        running=false;generation+=1;firstDeadline?.cancel();firstDeadline=nil;configTask?.cancel();task?.cancel();task=nil
+        running=false;generation+=1;firstDeadline?.cancel();firstDeadline=nil;configTask?.cancel();pliTask?.cancel();pliTask=nil;task?.cancel();task=nil
         lastRecordAt=nil;pausedSince=nil;recoverySince=nil;keyRequests=0
         statsTimer?.cancel();statsTimer=nil;pending.removeAll();parser.reset();resetPerformance();session.invalidateAndCancel();layer.flushAndRemoveImage()
     } }
@@ -511,10 +516,10 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
                 retry("iPhone media session did not resume")
             }else if pausedSince==nil {
                 if let since=recoverySince {
-                    if now-since>=15 {retry("Video keyframe recovery timed out")}
+                    if now-since>=9 {retry("Video keyframe recovery timed out")}
                     else {requestKey()}
                 }else if hasSample,layer.status == .failed {
-                    pending.removeAll();waitingKey=true;hasSample=false
+                    pending.removeAll();waitingKey=true;flushedForKey=false;hasSample=false
                     recovery.unavailable(at:now);status("Recovering video decoder…",false);requestKey()
                 }
             }
@@ -538,8 +543,8 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
         guard running,!escalated else {return}
         finishRecording("Stream reconnected")
         generation+=1;let g=generation
-        firstDeadline?.cancel();configTask?.cancel();task?.cancel();task=nil
-        parser.reset();pending.removeAll();resetPerformance();format=nil;display=nil;rotation=0;waitingKey=true;hasSample=false;recoverySince=nil;lastGeometry=nil
+        firstDeadline?.cancel();configTask?.cancel();pliTask?.cancel();pliTask=nil;task?.cancel();task=nil
+        parser.reset();pending.removeAll();resetPerformance();format=nil;display=nil;rotation=0;waitingKey=true;flushedForKey=false;hasSample=false;recoverySince=nil;lastGeometry=nil
         lastRecordAt=nil;pausedSince=nil;keyRequests=0;lastPLI = -100
         layer.flush();status("Connecting to USB iPhone…",false)
         configTask=api.send("/codec",timeout:12) { [weak self] result in
@@ -551,7 +556,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
                     let task=self.session.dataTask(with:r);self.task=task;self.lastRecordAt=ProcessInfo.processInfo.systemUptime;task.resume()
                     let deadline=DispatchWorkItem { [weak self] in
                         guard let self=self,self.running,self.generation==g,!self.hasSample else {return};self.retry("Waiting for a keyframe")
-                    };self.firstDeadline=deadline;self.queue.asyncAfter(deadline:.now()+18,execute:deadline)
+                    };self.firstDeadline=deadline;self.queue.asyncAfter(deadline:.now()+15,execute:deadline)
                 } catch {self.retry("Waiting for USB stream: \(error.localizedDescription)")}
             }
         }
@@ -559,8 +564,8 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
     private func retry(_ reason:String,bridgeLost:Bool=false) {
         guard running,!escalated else{return}
         finishRecording("USB connection interrupted")
-        generation+=1;let g=generation;firstDeadline?.cancel();firstDeadline=nil;configTask?.cancel();task?.cancel();task=nil
-        pending.removeAll();parser.reset();resetPerformance();waitingKey=true;hasSample=false;recoverySince=nil;pausedSince=nil;lastRecordAt=nil;keyRequests=0
+        generation+=1;let g=generation;firstDeadline?.cancel();firstDeadline=nil;configTask?.cancel();pliTask?.cancel();pliTask=nil;task?.cancel();task=nil
+        pending.removeAll();parser.reset();resetPerformance();waitingKey=true;flushedForKey=false;hasSample=false;recoverySince=nil;pausedSince=nil;lastRecordAt=nil;keyRequests=0
         let now=ProcessInfo.processInfo.systemUptime
         recovery.failed(at:now)
         DispatchQueue.main.async{[weak self] in self?.onRecovery?(reason)}
@@ -589,7 +594,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
         guard code==0,let desc=desc else {throw APIError(message:"HEVC format error \(code)")}
         if let previous=format,(!CFEqual(previous,desc) || rotation != (config.display?.rotation ?? 0)){finishRecording("Video format changed")}
         format=desc;display=config.display;rotation=config.display?.rotation ?? 0
-        pending.removeAll();waitingKey=true;layer.flush();publishGeometry()
+        pending.removeAll();waitingKey=true;flushedForKey=false;publishGeometry()
     }
     private func publishGeometry() {
         guard let format=format else {return}
@@ -635,13 +640,13 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
                     if pausedSince==nil {
                         let now=ProcessInfo.processInfo.systemUptime
                         pausedSince=now;recovery.unavailable(at:now);firstDeadline?.cancel();firstDeadline=nil
-                        recoverySince=nil;keyRequests=0;hasSample=false;waitingKey=true;pending.removeAll()
+                        recoverySince=nil;keyRequests=0;hasSample=false;waitingKey=true;flushedForKey=false;pending.removeAll()
                         finishRecording("iPhone video paused");status("iPhone video paused",false)
                     }
                 }else if pausedSince != nil,j["online"] as? Bool == true {
                     // A resumed transport is not yet a usable picture. Do not
                     // enable touch on the previous session's last image.
-                    pausedSince=nil;waitingKey=true;hasSample=false;pending.removeAll()
+                    pausedSince=nil;waitingKey=true;flushedForKey=false;hasSample=false;pending.removeAll()
                     recoverySince=nil;keyRequests=0;status("Recovering video keyframe…",false);requestKey()
                 }
             }
@@ -653,13 +658,15 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
                     finishRecording("Recording stopped: writer backlog")
                 }
             }
-            if rec.type==2 {pending.removeAll();waitingKey=true;layer.flush()}
+            if rec.type==2 {skipped+=pending.count;pending.removeAll();waitingKey=true;flushedForKey=false}
             if waitingKey && rec.type==1 && pending.isEmpty {skipped+=1;requestKey();return}
-            if pending.count >= queueMode.maximumPending {
-                skipped+=pending.count;pending.removeAll();waitingKey=true
-                if rec.type==1 {skipped+=1;requestKey();return}
+            let now=ProcessInfo.processInfo.systemUptime
+            pending.append(Pending(record:rec,time:now))
+            peakPending=max(peakPending,pending.count)
+            if pending.count>queueMode.maximumPending {
+                expiredQueue=true;recoverPending(at:now)
             }
-            pending.append(Pending(record:rec,time:ProcessInfo.processInfo.systemUptime));peakPending=max(peakPending,pending.count);drain()
+            drain()
         default: break
         }
     }
@@ -667,28 +674,45 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
         let now=ProcessInfo.processInfo.systemUptime
         guard pausedSince==nil else{return}
         if recoverySince == nil {recoverySince=now;keyRequests=0}
-        guard keyRequests<3,now-lastPLI>=3 else{return}
+        guard keyRequests<3,now-lastPLI>=2,pliTask==nil else{return}
         lastPLI=now;keyRequests+=1
-        api.send("/pli",method:"POST",timeout:3){_ in}
+        let g=generation
+        pliTask=api.send("/pli",method:"POST",timeout:3){[weak self] _ in
+            guard let self=self else{return};self.queue.async {
+                if self.generation==g {self.pliTask=nil}
+            }
+        }
+    }
+    private func recoverPending(at now:TimeInterval) {
+        waitingKey=true;flushedForKey=false
+        if let key=queueMode.recoveryStart(types:pending.map{$0.record.type},times:pending.map(\.time),now:now) {
+            skipped+=key;pending.removeFirst(key)
+        } else {
+            skipped+=pending.count;pending.removeAll();requestKey()
+        }
     }
     private func drain() {
         guard running,!pending.isEmpty else{return}
         let now=ProcessInfo.processInfo.systemUptime
-        let maximumAge=queueMode.maximumAge
-        let expired=now-pending[0].time>maximumAge
-        if expired || layer.status == .failed {
-            if expired && layer.status != .failed {expiredQueue=true}
-            if let key=pending.lastIndex(where:{$0.record.type != 1}),now-pending[key].time<maximumAge {
-                skipped+=key;pending.removeFirst(key);waitingKey=true;layer.flush()
-            } else {skipped+=pending.count;pending.removeAll();waitingKey=true;requestKey();return}
+        let expired=now-pending[0].time>queueMode.maximumAge
+        if expired || (layer.status == .failed && !waitingKey) {
+            if expired {expiredQueue=true}
+            recoverPending(at:now)
+        }
+        guard !pending.isEmpty else{return}
+        // Flush once for the selected recovery key, before testing renderer
+        // readiness. Repeated flushes can keep a decoder from catching up.
+        if waitingKey && !flushedForKey {
+            guard pending[0].record.type != 1 else {
+                skipped+=pending.count;pending.removeAll();requestKey();return
+            }
+            layer.flush();flushedForKey=true
         }
         while !pending.isEmpty && layer.isReadyForMoreMediaData {
             let rec=pending.removeFirst().record
-            if waitingKey {
-                if rec.type==1 {skipped+=1;continue}
-                layer.flush();waitingKey=false
-            }
-            do {try enqueue(rec)} catch {waitingKey=true;skipped+=pending.count+1;pending.removeAll();requestKey();return}
+            if waitingKey && rec.type==1 {skipped+=1;requestKey();continue}
+            do {try enqueue(rec)} catch {waitingKey=true;flushedForKey=false;skipped+=pending.count+1;pending.removeAll();requestKey();return}
+            waitingKey=false;flushedForKey=false
             if rec.type != 1 {recoverySince=nil;keyRequests=0}
             if !hasSample {hasSample=true;recovery.ready(at:ProcessInfo.processInfo.systemUptime);firstDeadline?.cancel();firstDeadline=nil;status("Connected · native HEVC",true)}
         }

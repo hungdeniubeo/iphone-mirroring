@@ -269,6 +269,30 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(s._native_touch)
         self.assertEqual([v['type'] for k,v in s.calls if k=='touch'],['contact','release'])
 
+    async def test_quiet_quality_single_refresh_after_motion(self):
+        policy=bridge.QuietQualityRecovery()
+        self.assertFalse(policy.observe(100,0,0))
+        self.assertFalse(policy.observe(101,250000,0))
+        self.assertFalse(policy.observe(102,0,0))
+        self.assertFalse(policy.observe(103.7,0,0))
+        self.assertTrue(policy.observe(104,0,0))
+        for t in range(105,140):
+            self.assertFalse(policy.observe(t,0,0))
+
+    async def test_quiet_quality_ignores_motion_and_existing_recovery(self):
+        policy=bridge.QuietQualityRecovery()
+        for t in range(100,110):
+            self.assertFalse(policy.observe(t,250000,0))
+        self.assertFalse(policy.observe(110,0,0))
+        self.assertFalse(policy.observe(112,0,111))
+        self.assertFalse(policy.observe(130,0,111))
+        self.assertFalse(policy.observe(131,250000,130))
+        self.assertFalse(policy.observe(132,0,130))
+        self.assertFalse(policy.observe(134,0,130))
+        self.assertTrue(policy.observe(135,0,130))
+        policy.reset()
+        self.assertFalse(policy.observe(200,0,0))
+
     async def test_native_queue_preserves_control_on_overflow(self):
         def msg(kind, data=b"x"):
             return (1+len(data)).to_bytes(4,"big")+bytes([kind])+data
