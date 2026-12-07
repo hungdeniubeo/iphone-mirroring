@@ -113,9 +113,59 @@ def parse_job(body):
     elif op in ('paste','clipboard-set'):
         if not isinstance(data.get('text'), str) or not data['text']:
             raise ValueError('no text')
-    elif op not in ('warm','release-all','copy'):
+    elif op == 'copy':
+        if set(data)-{'op','capture'} or type(data.get('capture',False)) is not bool:
+            raise ValueError('invalid copy request')
+    elif op not in ('warm','release-all'):
         raise ValueError('unknown command')
     return data
+
+
+async def read_clipboard_snapshot(server):
+    # Primary representations only: rich Notes formats can stall the daemon.
+    from pymobiledevice3.remote.core_device.pasteboard_service import read_pasteboard, _change_id
+    snapshot,content = await read_pasteboard(server._rsd)
+    return _change_id(snapshot),content.text
+
+
+async def capture_phone_copy(server, chord, alive):
+    """Return only text from a new device clipboard change, not stale content."""
+    before = None
+    try:
+        before,_ = await asyncio.wait_for(read_clipboard_snapshot(server),.6)
+    except Exception:
+        pass
+    await chord(6)
+    if before is None:
+        return 200,encode({'text':None})
+    deadline=time.monotonic()+1.0
+    while alive() and time.monotonic()<deadline:
+        try:
+            after,text=await asyncio.wait_for(read_clipboard_snapshot(server),min(.35,max(.01,deadline-time.monotonic())))
+            if after is not None and after!=before:
+                return 200,encode({'text':text if isinstance(text,str) and len(text.encode('utf-8'))<=40000 else None})
+        except Exception:
+            pass
+        await asyncio.sleep(.04)
+    return 200,encode({'text':None})
+
+
+async def confirmed_clipboard_text(server,text):
+    """Wait for the real device SET_REPLY before acknowledging or pasting."""
+    from pymobiledevice3.remote.core_device import pasteboard_service as pb
+    monitor=server._clipboard_monitor
+    fingerprint=pb._fingerprint(text.encode('utf-8'))
+    if monitor is not None:
+        monitor._recent_host_content[fingerprint]=time.monotonic()
+    async with pb.PasteboardService(server._rsd) as service:
+        reply=await service.set_text(text)
+    if reply.get('command')!=pb.SET_REPLY_COMMAND:
+        raise RuntimeError('Device clipboard write not confirmed')
+    if monitor is not None:
+        change=pb._change_id(reply)
+        if change is not None:
+            monitor._own_changes=[*monitor._own_changes,change][-16:]
+        monitor._recent_host_content[fingerprint]=time.monotonic()
 
 
 async def dispatch_job(server, body):
@@ -269,6 +319,9 @@ async def dispatch_job(server, body):
                 await release_touch()
                 await key([])
             elif op == 'copy':
+                if data.get('capture'):
+                    async with server._native_clip_lock:
+                        return await capture_phone_copy(server,chord,alive)
                 await chord(6)
             elif op == 'paste':
                 # Use the service's actual UTF-8 pasteboard setter. Do NOT send
@@ -607,6 +660,13 @@ def install_patch(module, token, port, parent=0, status_file=None):
     cls = module.ScreenStreamServer
     orig_init, orig_serve, orig_refuse = cls.__init__, cls.serve, cls._refuse_request
     orig_fresh = getattr(cls, "_ensure_fresh_stream", None)
+    original_clip_set=getattr(cls,'_clipboard_set',None)
+    if hasattr(module,'PasteboardService') and original_clip_set is not None:
+        async def native_clip_set(self,*,text=None,image=None):
+            if image is not None:
+                return await original_clip_set(self,text=text,image=image)
+            return await confirmed_clipboard_text(self,text or '')
+        cls._clipboard_set=native_clip_set
     # Patch only the pinned serve() bind boundary, not asyncio globally.
     # Port 0 lets the OS assign a port atomically when the server actually binds.
     if status_file is not None or port == 0:

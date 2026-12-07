@@ -8,6 +8,7 @@ import QuartzCore
 final class InputPump {
     struct Job {
         let data:Data, kind:String, gesture:Int?, queued:TimeInterval
+        let response:((Data?)->Void)?
         let completion:((Bool)->Void)?
     }
     private let api:NativeAPI
@@ -22,18 +23,18 @@ final class InputPump {
     }
     func reset() {
         generation+=1;task?.cancel();task=nil;running=false;ready=false
-        let old=jobs;jobs.removeAll();old.forEach{$0.completion?(false)}
+        let old=jobs;jobs.removeAll();old.forEach{$0.response?(nil);$0.completion?(false)}
     }
-    func enqueue(_ payload:[String:Any],kind:String="edge",gesture:Int?=nil,completion:((Bool)->Void)?=nil) {
-        guard ready,let bytes=try? JSONSerialization.data(withJSONObject:payload),bytes.count<=48000 else {completion?(false);return}
-        let item=Job(data:bytes,kind:kind,gesture:gesture,queued:ProcessInfo.processInfo.systemUptime,completion:completion)
+    func enqueue(_ payload:[String:Any],kind:String="edge",gesture:Int?=nil,response:((Data?)->Void)?=nil,completion:((Bool)->Void)?=nil) {
+        guard ready,let bytes=try? JSONSerialization.data(withJSONObject:payload),bytes.count<=48000 else {response?(nil);completion?(false);return}
+        let item=Job(data:bytes,kind:kind,gesture:gesture,queued:ProcessInfo.processInfo.systemUptime,response:response,completion:completion)
         if kind=="move",let last=jobs.last,last.kind=="move",last.gesture==gesture {
-            jobs[jobs.count-1]=item;last.completion?(false)
+            jobs[jobs.count-1]=item;last.response?(nil);last.completion?(false)
         } else if kind=="autosync",let last=jobs.last,last.kind=="autosync" {
-            jobs[jobs.count-1]=item;last.completion?(false)
+            jobs[jobs.count-1]=item;last.response?(nil);last.completion?(false)
         } else {
             // A dead connection must not store a second of clicks to replay.
-            guard jobs.count<128 else{reset();completion?(false);onError?("Input backlog");return}
+            guard jobs.count<128 else{reset();response?(nil);completion?(false);onError?("Input backlog");return}
             jobs.append(item)
         }
         pump()
@@ -48,8 +49,9 @@ final class InputPump {
                 let elapsed=(ProcessInfo.processInfo.systemUptime-start)*1000
                 self.onTiming?((start-item.queued)*1000,elapsed,self.jobs.count)
                 switch result {
-                case .success: item.completion?(true);self.pump()
+                case .success(let data): item.response?(data);item.completion?(true);self.pump()
                 case .failure(let e):
+                    item.response?(nil)
                     // The system action explicitly declined before sending a
                     // gesture, or Settings launch was rejected. No stale input
                     // remains; do not disconnect an otherwise healthy stream.
@@ -66,94 +68,126 @@ final class InputPump {
 
 final class ClipboardSync {
     private let api:NativeAPI, pump:InputPump
-    private var generation=0, seq:Int?, task:URLSessionDataTask?, timer:Timer?
-    private var lastCount=NSPasteboard.general.changeCount, lastLocalCopy:TimeInterval = -100
-    private var localPushPending=0
+    private var generation=0, seq:Int?, task:URLSessionDataTask?, timer:Timer?, pushTask:URLSessionDataTask?
+    private var lastCount=NSPasteboard.general.changeCount
+    private var localPushPending=0, reconcileNeeded=false
     private(set) var enabled=false
     private var connected=false
     var onStatus:((String)->Void)?
     init(api:NativeAPI,pump:InputPump){self.api=api;self.pump=pump}
-    func setEnabled(_ on:Bool){enabled=on;restart()}
-    func setConnected(_ on:Bool) {if connected != on {connected=on;restart()}}
-    private func restart() {
-        generation+=1;task?.cancel();task=nil;timer?.invalidate();timer=nil;seq=nil;localPushPending=0
-        lastCount=NSPasteboard.general.changeCount;lastLocalCopy = -100
+    func setEnabled(_ on:Bool){if enabled != on {enabled=on;restart()}}
+    func setConnected(_ on:Bool){if connected != on {connected=on;restart()}}
+    private func restart(){
+        generation+=1;task?.cancel();task=nil;pushTask?.cancel();pushTask=nil
+        timer?.invalidate();timer=nil;seq=nil;localPushPending=0;reconcileNeeded=false
+        lastCount=NSPasteboard.general.changeCount
         guard connected,enabled else{return}
         poll(generation)
-        let t=Timer(timeInterval:0.45,repeats:true){[weak self] _ in self?.hostChanged()}
-        RunLoop.main.add(t,forMode:.common);timer=t
+        let t=Timer(timeInterval:0.1,repeats:true){[weak self] _ in self?.hostChanged()}
+        t.tolerance=0.02;RunLoop.main.add(t,forMode:.common);timer=t
     }
-    private func hostChanged() {
-        guard connected,enabled else{return}
+    private func hostChanged(){
+        guard connected,enabled,localPushPending==0 else{return}
         let pb=NSPasteboard.general
-        guard pb.changeCount != lastCount,localPushPending==0 else{return}
-        lastCount=pb.changeCount;lastLocalCopy=ProcessInfo.processInfo.systemUptime
-        // Opt-in only. Automatic Mac->iPhone transfer is limited to the app's
-        // foreground session; explicit Cmd+V always fetches the current text.
-        guard NSApp.isActive, let text=pb.string(forType:.string),!text.isEmpty,text.utf8.count<=40000 else{return}
-        guard let data=try? JSONSerialization.data(withJSONObject:["op":"clipboard-set","text":text]),data.count<=48000 else{return}
+        guard pb.changeCount != lastCount else{return}
+        lastCount=pb.changeCount
+        // Explicitly enabled global sync; do not transfer concealed,
+        // transient or application-internal pasteboards automatically.
+        let blocked:Set<String>=["org.nspasteboard.ConcealedType","org.nspasteboard.TransientType","org.nspasteboard.AutoGeneratedType","com.agilebits.onepassword"]
+        guard !(pb.types ?? []).contains(where:{blocked.contains($0.rawValue)}),
+              let text=pb.string(forType:.string),!text.isEmpty,text.utf8.count<=40000,
+              let data=try? JSONSerialization.data(withJSONObject:["op":"clipboard-set","text":text]),data.count<=48000 else{return}
         let g=generation;localPushPending+=1
-        // Keep automatic clipboard writes out of the interactive HID pool.
-        api.send("/native-input",method:"POST",body:data,timeout:14,backgroundInput:true) { [weak self] result in DispatchQueue.main.async {
-            guard let self=self,self.generation==g else{return};self.localPushPending=max(0,self.localPushPending-1)
-            if case .success=result{self.onStatus?("Text synced to iPhone")}
-            else{self.onStatus?("Auto-sync write failed · Cmd+V can retry")}
-        } }
+        pushTask=api.send("/native-input",method:"POST",body:data,timeout:14,backgroundInput:true){[weak self] result in DispatchQueue.main.async {
+            guard let self=self,self.generation==g else{return}
+            self.pushTask=nil
+            if case .success=result {self.finishWrite(g,true,"Text synced to iPhone")}
+            else {self.finishWrite(g,false,"Clipboard sync failed · Cmd+V can retry")}
+        }}
     }
-    private func poll(_ g:Int) {
+    private func applyPhoneText(_ text:String){
+        guard !text.isEmpty,text.utf8.count<=40000 else{return}
+        let pb=NSPasteboard.general
+        if pb.string(forType:.string) != text {pb.clearContents();guard pb.setString(text,forType:.string) else{lastCount=pb.changeCount;return}}
+        // Record our own pasteboard write before the host watcher sees it.
+        lastCount=pb.changeCount;onStatus?("Text copied from iPhone")
+    }
+    private func finishWrite(_ g:Int,_ ok:Bool,_ message:String){
+        guard generation==g else{return}
+        localPushPending=max(0,localPushPending-1);onStatus?(message)
+        // Coalesce bursts to the latest Mac copy, not a queue of old text.
+        hostChanged()
+        guard enabled,localPushPending==0,reconcileNeeded else{return}
+        reconcileNeeded=false
+        // If copies crossed while a write was in flight, read the actual
+        // final phone clipboard, rather than applying an old notification.
+        let count=lastCount,s=seq
+        readPhone(g,count:count,expectedSeq:s,quiet:true)
+    }
+    private func poll(_ g:Int){
         guard enabled,connected,generation==g else{return}
         let path=seq.map{"/clipboard/events?since=\($0)"} ?? "/clipboard/events"
-        task=api.send(path,timeout:70) { [weak self] result in DispatchQueue.main.async {
+        task=api.send(path,timeout:70){[weak self] result in DispatchQueue.main.async {
             guard let self=self,self.generation==g,self.enabled,self.connected else{return}
             self.task=nil
-            switch result {
-            case .success(let data):
-                if let j=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any],let s=j["seq"] as? Int {
-                    let fresh=self.seq != nil && self.seq != s;self.seq=s
-                    if fresh,let text=j["text"] as? String,!text.isEmpty {
-                        let pb=NSPasteboard.general
-                        // Prefer a newer Mac copy; never echo a received update.
-                        if pb.changeCount==self.lastCount,self.localPushPending==0,ProcessInfo.processInfo.systemUptime-self.lastLocalCopy>1 {
-                            if pb.string(forType:.string) != text {pb.clearContents();pb.setString(text,forType:.string)}
-                            self.lastCount=pb.changeCount;self.onStatus?("Text copied from iPhone")
-                        } else {self.onStatus?("Clipboard changed on both devices — use Pull to choose iPhone text")}
-                    }
+            if case .success(let data)=result,
+               let j=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any],let s=j["seq"] as? Int {
+                let fresh=self.seq != nil && self.seq != s;self.seq=s
+                if fresh,let text=j["text"] as? String,!text.isEmpty {
+                    if NSPasteboard.general.changeCount != self.lastCount {
+                        // A new Mac copy was observed before this response.
+                        self.hostChanged()
+                    } else if self.localPushPending>0 {
+                        self.reconcileNeeded=true
+                    } else {self.applyPhoneText(text)}
                 }
                 self.poll(g)
-            case .failure:
-                self.seq=nil
-                DispatchQueue.main.asyncAfter(deadline:.now()+1.5){[weak self] in self?.poll(g)}
+            } else {
+                // Retain the cursor on transient errors; do not lose a copy
+                // just because the long-poll request timed out.
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.25){[weak self] in self?.poll(g)}
             }
-        } }
-    }
-    func paste(_ text:String?=nil,onlySet:Bool=false) {
-        guard connected,let value=text ?? NSPasteboard.general.string(forType:.string),!value.isEmpty else {onStatus?("No text or iPhone not connected");return}
-        guard value.utf8.count<=40000,let encoded=try? JSONSerialization.data(withJSONObject:["op":onlySet ? "clipboard-set":"paste","text":value]),encoded.count<=48000 else {onStatus?("Text exceeds the 48 KB request limit");return}
-        lastCount=NSPasteboard.general.changeCount;lastLocalCopy=ProcessInfo.processInfo.systemUptime
-        onStatus?(onlySet ? "Sending text…":"Pasting into iPhone…")
-        let g=generation;localPushPending+=1
-        pump.enqueue(["op":onlySet ? "clipboard-set":"paste","text":value]) { [weak self] ok in
-            guard let self=self,self.generation==g else{return};self.localPushPending=max(0,self.localPushPending-1)
-            self.onStatus?(ok ? (onlySet ? "Text sent to iPhone":"Paste command delivered — check the selected field") : "Clipboard transfer failed")
-        }
-    }
-    func copyFromPhone() {
-        guard connected else{return}
-        pump.enqueue(["op":"copy"]) { [weak self] ok in
-            guard let self=self,ok else{return}
-            if !self.enabled {DispatchQueue.main.asyncAfter(deadline:.now()+0.25){[weak self] in self?.pull()}}
-            else{self.onStatus?("Copy sent · waiting for iPhone clipboard")}
-        }
-    }
-    func pull() {
-        guard connected else{return}
-        let g=generation
-        api.send("/clipboard",timeout:15){[weak self] result in DispatchQueue.main.async {
-            guard let self=self,self.generation==g,self.connected else{return}
-            if case .success(let data)=result,let j=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any],let text=j["text"] as? String,!text.isEmpty {
-                let pb=NSPasteboard.general;pb.clearContents();pb.setString(text,forType:.string);self.lastCount=pb.changeCount;self.onStatus?("iPhone text copied to Mac")
-            }else{self.onStatus?("No readable text on iPhone clipboard")}
         }}
+    }
+    func paste(_ text:String?=nil,onlySet:Bool=false){
+        guard connected,let value=text ?? NSPasteboard.general.string(forType:.string),!value.isEmpty else{onStatus?("No text or iPhone not connected");return}
+        let payload:[String:Any]=["op":onlySet ? "clipboard-set":"paste","text":value]
+        guard value.utf8.count<=40000,let encoded=try? JSONSerialization.data(withJSONObject:payload),encoded.count<=48000 else{onStatus?("Text exceeds the 48 KB request limit");return}
+        if text==nil {lastCount=NSPasteboard.general.changeCount}
+        let g=generation;localPushPending+=1
+        pump.enqueue(payload){[weak self] ok in
+            guard let self=self else{return}
+            self.finishWrite(g,ok,ok ? (onlySet ? "Text synced to iPhone":"Pasted to iPhone"):"Clipboard transfer failed")
+        }
+    }
+    func copyFromPhone(){
+        guard connected else{return}
+        let g=generation,count=NSPasteboard.general.changeCount
+        // The copy chord and its verified fresh text response are ordered
+        // with HID input. Never pull an old clipboard after a failed copy.
+        pump.enqueue(["op":"copy","capture":true],response:{[weak self] data in
+            guard let self=self,self.generation==g,self.connected,
+                  NSPasteboard.general.changeCount==count else{return}
+            if let data=data,let j=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any],
+               let text=j["text"] as? String,!text.isEmpty {
+                self.applyPhoneText(text)
+            } else if !self.enabled {self.onStatus?("No new readable iPhone text")}
+        })
+    }
+    private func readPhone(_ g:Int,count:Int,expectedSeq:Int?,quiet:Bool){
+        api.send("/clipboard",timeout:5){[weak self] result in DispatchQueue.main.async {
+            guard let self=self,self.generation==g,self.connected,
+                  NSPasteboard.general.changeCount==count,
+                  !quiet || (self.enabled && self.seq==expectedSeq && self.localPushPending==0) else{return}
+            if case .success(let data)=result,
+               let j=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any],
+               let text=j["text"] as? String,!text.isEmpty {self.applyPhoneText(text)}
+            else if !quiet {self.onStatus?("No readable text on iPhone clipboard")}
+        }}
+    }
+    func pull(){
+        guard connected else{return}
+        readPhone(generation,count:NSPasteboard.general.changeCount,expectedSeq:nil,quiet:false)
     }
 }
 

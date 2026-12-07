@@ -1,3 +1,9 @@
+# 2.1.20
+
+- Enable two-way plain-text clipboard sync by default for connected sessions, with a saved on/off preference. Detect new Mac clipboard text in other applications at a 100 ms polling interval; skip standard concealed/transient clipboard markers. Keep manual Push/Pull as fallback.
+- Remove the one-second receive suppression, preserve the event cursor across retry, coalesce rapid host copies, reconcile crossed writes, and avoid echoing received text. Explicit Cmd+C asks for a verified fresh phone clipboard change; Cmd+V waits for the device SET reply before sending the paste chord. Keep automatic writes off the interactive HID pool.
+- Sync is local over the connected device; turn it off before copying sensitive text. Text only, not images or files; iOS pasteboard permissions, response times and real-device behavior require testing. No IPA signing or layout changes.
+
 # 2.1.19
 
 - Fix Bundle ID editing, local text shortcuts, clearing and original-ID reset. Manual IPA selection suggests the original identifier; empty keeps automatic signing and separate copy remains available.

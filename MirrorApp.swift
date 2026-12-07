@@ -315,7 +315,7 @@ private final class MirrorPhoneStage:NSView {
     private var logURL:URL?, logHandle:FileHandle?
     private var stats:StreamStats?, hidWait=0.0,hidAck=0.0,hidQ=0
     private var token=""
-    private var clipboardEnabled=false
+    private var clipboardEnabled=UserDefaults.standard.object(forKey:"ClipboardAutoSyncV2") as? Bool ?? true
     func applicationDidFinishLaunching(_ notification:Notification) {
         NSApp.setActivationPolicy(.regular);makeMenu();makeWindow();launchBridge();NSApp.activate(ignoringOtherApps:true)
         let timer=Timer(timeInterval:60,repeats:true){[weak self] _ in DispatchQueue.main.async {self?.pollExpiryAlerts()}}
@@ -718,8 +718,9 @@ private final class MirrorPhoneStage:NSView {
     }
     @objc private func showClipboardMenu(_ sender:NSButton) {
         guard connected else{return}
-        let sync=actionItem("Auto-sync text",#selector(toggleSync(_:)));sync.state=clipboardEnabled ? .on : .off
-        showMenu([actionItem("Paste from Mac (⌘V)",#selector(pasteText(_:))),actionItem("Type text…",#selector(typeText(_:))),.separator(),actionItem("Push Mac clipboard to iPhone",#selector(pushText(_:))),actionItem("Pull iPhone clipboard to Mac",#selector(pullText(_:))),.separator(),sync],from:sender)
+        let sync=actionItem("Auto-sync text · Mac ↔ iPhone",#selector(toggleSync(_:)));sync.state=clipboardEnabled ? .on : .off
+        sync.toolTip="Sync newly copied text across connected devices, including other Mac apps. Turn off before copying sensitive text."
+        showMenu([sync,.separator(),actionItem("Paste from Mac (⌘V)",#selector(pasteText(_:))),actionItem("Type text…",#selector(typeText(_:))),.separator(),actionItem("Push Mac clipboard to iPhone",#selector(pushText(_:))),actionItem("Pull iPhone clipboard to Mac",#selector(pullText(_:)))],from:sender)
     }
     @objc private func toggleMiniMode(_ sender:Any?) {
         guard window.attachedSheet==nil else{return}
@@ -1231,6 +1232,7 @@ private final class MirrorPhoneStage:NSView {
         }
         pump.onTiming={[weak self] wait,ack,q in guard let self=self else{return};self.hidWait=wait;self.hidAck=ack;self.hidQ=q}
         clipboard.onStatus={[weak self] text in self?.setClipStatus(text)};clipboard.setEnabled(clipboardEnabled)
+        clipboardButton.contentTintColor=clipboardEnabled ? .controlAccentColor : .labelColor
         stream=NativeStream(api:api,layer:phone.displayLayer);stream.setLowLatency(lowLatencyMode);stream.setSmartPerformance(smartPerformance)
         stream.onGeometry={[weak self] geom in
             guard let self=self,self.bridgeGeneration==g else{return}
@@ -1281,6 +1283,7 @@ private final class MirrorPhoneStage:NSView {
     }
     @objc private func toggleSync(_ sender:NSMenuItem){
         guard connected else{return};clipboardEnabled.toggle();sender.state=clipboardEnabled ? .on : .off
+        UserDefaults.standard.set(clipboardEnabled,forKey:"ClipboardAutoSyncV2")
         clipboard?.setEnabled(clipboardEnabled)
         setClipStatus(clipboardEnabled ? "⌘C / ⌘V · Text sync on" : "⌘C / ⌘V · Text sync off")
         clipboardButton.contentTintColor=clipboardEnabled ? .controlAccentColor : .labelColor

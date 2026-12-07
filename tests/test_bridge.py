@@ -79,6 +79,26 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         s.calls.clear();s.fail=True
         code,_=await bridge.dispatch_job(s,bridge.encode({'op':'paste','text':'new'}))
         self.assertEqual(code,503);self.assertEqual(s.calls,[('clipboard','new')])
+    async def test_copy_capture_returns_new_text(self):
+        s=FakeServer()
+        with patch.object(bridge,'read_clipboard_snapshot',new=AsyncMock(side_effect=[(('n',1),'old'),(('n',2),'Tiếng Việt 😃')])):
+            code,data=await bridge.dispatch_job(s,bridge.encode({'op':'copy','capture':True}))
+        self.assertEqual(code,200)
+        self.assertEqual(json.loads(data),{'text':'Tiếng Việt 😃'})
+        self.assertEqual(s.calls,[('key',[227]),('key',[227,6]),('key',[])])
+
+    async def test_copy_capture_does_not_return_stale_text(self):
+        s=FakeServer()
+        with patch.object(bridge,'read_clipboard_snapshot',new=AsyncMock(return_value=(None,'old'))):
+            code,data=await bridge.dispatch_job(s,bridge.encode({'op':'copy','capture':True}))
+        self.assertEqual(code,200)
+        self.assertEqual(json.loads(data),{'text':None})
+
+    async def test_copy_capture_invalid_flag(self):
+        s=FakeServer()
+        self.assertEqual((await bridge.dispatch_job(s,bridge.encode({'op':'copy','capture':'yes'})))[0],400)
+        self.assertEqual(s.calls,[])
+
     async def test_touch_edges_and_release(self):
         s=FakeServer()
         for x in (0,1234,65535):
