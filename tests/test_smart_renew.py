@@ -71,6 +71,25 @@ class SmartRenewTests(unittest.IsolatedAsyncioTestCase):
                     await dt.get_quick_profile(work,BUNDLE,TEAM,SERIAL,preferred=FINGERPRINT,newer_than=1)
                 build.assert_awaited_once();misplaced.assert_not_called()
 
+    async def test_explicit_bundle_rejection_beats_consequent_missing_profile(self):
+        msg='error: Failed Registering Bundle Identifier: The app identifier "com.LobbyWorks.hungden" cannot be registered to your development team because it is not available. Change your bundle identifier to a unique string to try again.'
+        subsequent="error: No profiles for 'com.LobbyWorks.hungden' were found"
+        self.assertIs(dt.xcode_provisioning_blocker(msg+'\n'+subsequent),dt.BundleIDUnavailable)
+        self.assertIsNone(dt.xcode_provisioning_blocker(subsequent))
+        lines=msg+'\n'+'\n'.join('error: later diagnostic '+str(n) for n in range(60))
+        self.assertIn('Failed Registering Bundle Identifier',dt.xcode_failure_detail('',lines))
+        self.assertIs(dt.xcode_provisioning_blocker('The maximum number of App IDs has been reached.\n'+msg),dt.AppIDLimitReached)
+        self.assertIs(dt.xcode_provisioning_blocker('No accounts are configured.\n'+msg),dt.XcodeAccountRequired)
+
+    async def test_explicit_provisioning_blockers_preserved_without_repair(self):
+        for error_type in (dt.BundleIDUnavailable,dt.AppIDLimitReached):
+            with tempfile.TemporaryDirectory() as tmp:
+                work=pathlib.Path(tmp)
+                with patch.object(dt,'signing_teams',AsyncMock(return_value=[{'id':TEAM}])),patch.object(dt,'matching_cached_profile',AsyncMock(return_value=None)),patch.object(dt,'apple_tool',AsyncMock(side_effect=error_type('Apple rejected request'))) as build,patch.object(dt,'misplaced_ipas') as misplaced,patch.object(dt,'emit'):
+                    with self.assertRaises(error_type):
+                        await dt.get_quick_profile(work,BUNDLE,TEAM,SERIAL,preferred=FINGERPRINT,newer_than=1)
+                    build.assert_awaited_once();misplaced.assert_not_called()
+
     async def test_rejected_login_can_recover_new_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             work=pathlib.Path(tmp);cached=work/'new.mobileprovision';cached.write_bytes(b'new')

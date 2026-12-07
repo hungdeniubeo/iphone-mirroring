@@ -50,6 +50,19 @@ class XcodeAccountRequired(DeviceError):
     code = 'xcode_account_required'
 
 
+class BundleIDUnavailable(DeviceError):
+    code = 'bundle_id_unavailable'
+
+
+class AppIDLimitReached(DeviceError):
+    code = 'app_id_limit_reached'
+
+
+# These errors describe a rejected Apple provisioning request, not a
+# device installation failure. Retrying the same request cannot fix them.
+PROVISIONING_BLOCKERS = (XcodeAccountRequired, BundleIDUnavailable, AppIDLimitReached)
+
+
 class ProfileFolderRepairRequired(DeviceError):
     code = 'profile_folder_repair_required'
 
@@ -231,17 +244,42 @@ def xcode_account_rejected(text):
     ))
 
 
+def xcode_provisioning_blocker(text):
+    """Classify explicit Apple diagnostics before selecting bounded log lines.
+    'No profiles found' alone does not prove an unavailable ID or a quota.
+    """
+    if xcode_account_rejected(text):
+        return XcodeAccountRequired
+    if any(re.search(pattern,text,re.I) for pattern in (
+        r'maximum number of (?:registered )?app (?:ids|identifiers)',
+        r'(?:app id|app identifier) (?:registration )?limit (?:has been )?(?:reached|exceeded)',
+        r'can (?:only )?register (?:up to )?\d+ app (?:ids|identifiers)',
+        r'(?:cannot|can not|unable to) register more than \d+ app (?:ids|identifiers)',
+    )):
+        return AppIDLimitReached
+    if any(re.search(pattern,text,re.I) for pattern in (
+        r'(?:app|bundle) identifier[^\n]{0,350}cannot be registered[^\n]{0,250}(?:not available|unavailable|already (?:in use|registered|taken))',
+        r'(?:bundle|app) identifier[^\n]{0,250}(?:is not available|is unavailable|is already in use|has already been registered)',
+        r'failed registering bundle identifier[^\n]{0,500}(?:unique string|not available|already in use)',
+    )):
+        return BundleIDUnavailable
+    return None
+
+
 def xcode_failure_detail(stderr, stdout):
     # Provisioning-cache warnings are often very long. Prefer actual compiler
     # and account/provisioning errors; do not hide them behind repeated warnings.
     lines=[line.strip() for line in (stderr+'\n'+stdout).splitlines() if line.strip()]
     errors=[line for line in lines if re.search(r'(^|\s)error\s*:',line,re.I)]
-    useful=list(dict.fromkeys(errors))[-6:]
+    # Keep the primary rejection even if Xcode prints dozens of subsequent
+    # compiler/profile errors. Include the latest diagnostics after it.
+    primary=next((line for line in lines if xcode_provisioning_blocker(line)),None)
+    useful=list(dict.fromkeys(([primary] if primary else [])+errors[-6:]))
     if not useful:
         useful=list(dict.fromkeys(line for line in lines if not
                     ('No provisioning profile provider found' in line or 'Failed to load profile' in line)))[-6:]
     if not useful: useful=list(dict.fromkeys(lines))[-3:]
-    return '\n'.join(line[:400] for line in useful)[-1250:]
+    return '\n'.join(line[:400] for line in useful)[:3000]
 
 
 async def apple_tool(tool, *arguments, unsigned_ok=False, timeout=300):
@@ -265,8 +303,13 @@ async def apple_tool(tool, *arguments, unsigned_ok=False, timeout=300):
         if tool == '/usr/bin/xcodebuild':
             output=stdout.decode('utf-8',errors='replace')
             diagnostic=xcode_failure_detail(detail,output)
-            if xcode_account_rejected(detail+'\n'+output):
-                raise XcodeAccountRequired('Apple rejected or requires the Xcode account login. Sign in again in Xcode → Settings → Accounts using the original signing account, then click Renew. No new IPA is needed for direct profile renewal.\n\n'+diagnostic)
+            blocker=xcode_provisioning_blocker(detail+'\n'+output)
+            if blocker is XcodeAccountRequired:
+                raise XcodeAccountRequired('Apple rejected or requires the Xcode account login. Sign in again in Xcode → Settings → Accounts using the original signing account.\n\n'+diagnostic)
+            if blocker is BundleIDUnavailable:
+                raise BundleIDUnavailable('Apple rejected this Bundle ID for the selected development team. No development profile was issued for it. No app installation was requested.\n\n'+diagnostic)
+            if blocker is AppIDLimitReached:
+                raise AppIDLimitReached('Apple reports an App ID registration limit. No app installation was requested.\n\n'+diagnostic)
             raise DeviceError('xcodebuild failed:\n'+diagnostic)
         if unsigned_ok and 'code object is not signed at all' in detail.casefold():
             return b''
@@ -884,7 +927,7 @@ async def get_quick_profile(work, bundle, team, serial, preferred=None, newer_th
         # Cache recovery above is still allowed even after authentication
         # failed. If none is usable, do not prompt for an unrelated IPA move
         # or try another signing request with the same rejected account.
-        if isinstance(build_error,XcodeAccountRequired):
+        if isinstance(build_error,PROVISIONING_BLOCKERS):
             raise build_error
         misplaced=misplaced_ipas()
         if misplaced and not repair and newer_than is not None:
@@ -1803,7 +1846,7 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
                 attempted_profile=True
                 data,new=await prepare_profile_refresh(old,team,identity,bundle,serial,
                     repair=getattr(args,'repair_profile_folder',False) and not getattr(args,'auto_renew',False),metadata=metadata)
-            except (XcodeAccountRequired,ProfileFolderRepairRequired,ProfileNotExtended):
+            except PROVISIONING_BLOCKERS+(ProfileFolderRepairRequired,ProfileNotExtended):
                 # Pre-write: an IPA cannot fix a rejected login or an
                 # unchanged Apple expiry. Do not attempt redundant signing.
                 raise
@@ -1840,7 +1883,7 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
                                            version_override=record.get('versionOverride'),build_override=record.get('buildOverride'),cached_only=attempted_profile)
                 try:
                     await quick_install(renewal,serial,list_devices,connect,progress)
-                except (XcodeAccountRequired,ProfileFolderRepairRequired):
+                except PROVISIONING_BLOCKERS+(ProfileFolderRepairRequired,):
                     raise
                 except (DeviceError,OSError,ValueError,TimeoutError) as fallback:
                     raise DeviceError(str(exc)+'\n\nCached IPA fallback: '+str(fallback)) from fallback
@@ -1848,7 +1891,7 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
                 await install_profile_refresh(serial,bundle,row['version'],old,data,new,list_devices,connect,proxy_type)
             completed+=1
         except Exception as exc:
-            error_type=type(exc) if isinstance(exc,(XcodeAccountRequired,ProfileFolderRepairRequired,ProfileNotExtended)) else DeviceError
+            error_type=type(exc) if isinstance(exc,PROVISIONING_BLOCKERS+(ProfileFolderRepairRequired,ProfileNotExtended)) else DeviceError
             raise error_type(f'Renewed {completed} of {len(targets)} apps. Stopped at {bundle}. No automatic retry.\n\n'+describe_error(exc,'renew')) from exc
     emit('progress',text=f'Renewed {completed} app(s). Refresh to read device profiles; launch the app to confirm.')
 
@@ -2601,7 +2644,7 @@ def main(argv=None):
         emit('done')
         return 0
     except Exception as exc:
-        emit('error', text=describe_error(exc, args.action), code=getattr(exc,'code',None) if isinstance(exc,(XcodeAccountRequired,ProfileFolderRepairRequired,ProfileNotExtended)) else None)
+        emit('error', text=describe_error(exc, args.action), code=getattr(exc,'code',None) if isinstance(exc,PROVISIONING_BLOCKERS+(ProfileFolderRepairRequired,ProfileNotExtended)) else None)
         return 1
 
 

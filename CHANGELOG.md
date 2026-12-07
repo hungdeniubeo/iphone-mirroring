@@ -1,3 +1,9 @@
+# 2.1.25
+
+- Make IPA Installer and App Manager errors actionable: show a plain-language cause and recovery steps above selectable technical diagnostics. Distinguish unavailable Bundle IDs, explicit App ID limits, missing/expired profiles, Xcode login, signing keys and identity mismatch, unsupported capabilities, device authorization, USB, Developer Mode, storage and invalid IPAs. Keep the original diagnostic in Copy Error. For a rejected custom ID during Quick Install, offer Edit Bundle ID without automatically changing it or retrying.
+- Classify explicit Apple provisioning rejections before trimming the Xcode output, preserve the primary diagnostic, and stop futile renewal fallback for these confirmed pre-install rejections after checking compatible cached profiles. Never infer a registration limit from a generic missing-profile message. Keep existing signing safeguards, layout, clipboard and rename behavior.
+- Add portable regression tests for diagnostic precedence, preserved error codes, and safe recovery guidance for updates versus new installs. Native dialog interaction and real Apple responses still need macOS/device validation.
+
 # 2.1.24
 
 - Give the top toolbar a fixed 6-point gap instead of 1 point, smaller 16-point outline glyphs inside the existing 22-point controls, and clean neutral icons with hover/press backgrounds. Keep accent color for Update and the pinned state; all actions and keyboard shortcuts remain unchanged.

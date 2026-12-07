@@ -56,6 +56,35 @@ for (name,query,expected) in [
         try expect(ManagerApp.filtered(managerApps,query:query).map(\.bundleID)==expected,"incorrect filtered identity or order")
     }
 }
+test("manager-error/bundle-identifier-diagnosis") {
+    let diagnostic="error: Failed Registering Bundle Identifier: The app identifier com.example.app cannot be registered to your development team because it is not available.\nerror: No profiles for com.example.app were found"
+    let install=ManagerFailureHelp.resolve(action:"quick-install",message:diagnostic,code:"bundle_id_unavailable")
+    try expect(install?.title=="Bundle ID unavailable" && install?.editBundle==true,"missing ID editing guidance")
+    try expect(install?.guidance.contains("exact installed Bundle ID")==true,"must protect existing app identity")
+    let renew=ManagerFailureHelp.resolve(action:"renew",message:diagnostic,code:"bundle_id_unavailable")
+    try expect(renew?.editBundle==false && renew?.guidance.contains("Do not change the ID")==true,"renew must never change the ID")
+    try expect(ManagerFailureHelp.resolve(action:"quick-install",message:"No profiles for com.example.app were found",code:nil)?.title=="Development profile unavailable","missing profile is not necessarily an ID conflict")
+}
+test("manager-error/explicit-recovery-guidance") {
+    for (message,code,expected) in [
+        ("No profiles found", "app_id_limit_reached", "Apple App ID limit reached"),
+        ("No profiles found", "xcode_account_required", "Sign in to Xcode"),
+        ("Use a reverse-DNS Bundle ID, such as com.example.app.", "", "Invalid Bundle ID"),
+        ("Profile does not authorize these existing capabilities: aps-environment", "", "Unsupported app capabilities"),
+        ("Custom Bundle ID belongs to a different or ambiguous signing identity.", "", "Signing identity mismatch"),
+        ("The original Apple Development private key is unavailable in Keychain.", "", "Signing key unavailable"),
+        ("The provisioning profile does not authorize the connected iPhone.", "", "iPhone not authorized by profile"),
+        ("Provisioning profile expired.", "", "Provisioning profile expired"),
+        ("Enable Developer Mode on this iPhone.", "", "Developer Mode required"),
+        ("The USB connection was interrupted.", "", "iPhone connection problem"),
+        ("Free storage on the iPhone before installing again.", "", "Not enough iPhone storage"),
+        ("Could not read a valid IPA archive.", "", "IPA cannot be signed")
+    ] {
+        let help=ManagerFailureHelp.resolve(action:"quick-install",message:message,code:code.isEmpty ? nil:code)
+        try expect(help?.title==expected && help?.guidance.isEmpty==false,"incorrect diagnosis: "+message)
+    }
+    try expect(ManagerFailureHelp.resolve(action:"install",message:"Unknown native error 22",code:nil)==nil,"do not guess unknown errors")
+}
 test("manager-filter/empty-source") {
     try expect(ManagerApp.filtered([],query:"notes").isEmpty,"empty source unexpectedly matched")
 }

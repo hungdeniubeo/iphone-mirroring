@@ -160,6 +160,77 @@ private struct ManagerTeam: Decodable {
 private struct ManagerProcess:Decodable {let pid:Int,name:String,cpu:Double?,memory:Int64?}
 private struct ManagerPerformance:Decodable {let deviceID:String,processes:[ManagerProcess]}
 private struct ManagerRemoteFile:Decodable {let name:String,directory:Bool,size:Int64}
+// Plain-language troubleshooting is independent of AppKit, so the same
+// guidance can be checked by portable tests and used in the status/dialog.
+struct ManagerFailureHelp {
+    let title:String, guidance:String
+    var editBundle=false
+    static func resolve(action:String,message:String,code:String?)->ManagerFailureHelp? {
+        let m=message.lowercased()
+        func has(_ terms:String...)->Bool {terms.contains{m.contains($0)}}
+        let fresh=action=="quick-install", renewal=action=="renew" || action=="renew-all"
+        let retry=renewal ? "Refresh App Manager and click Renew.":(action=="rename-app" ? "Refresh App Manager and retry Rename.":"Refresh the iPhone if needed, then retry.")
+        if code=="xcode_account_required" {
+            return .init(title:"Sign in to Xcode",guidance:"Apple needs a valid Xcode login. Open Xcode → Settings → Accounts and sign in with the original Apple Account and Team. "+retry)
+        }
+        if code=="profile_not_extended" {
+            return .init(title:"Profile expiry unchanged",guidance:"Apple has not issued a newer compatible profile. The current expiry is unchanged. Try Renew closer to expiration.")
+        }
+        if code=="app_id_limit_reached" {
+            return .init(title:"Apple App ID limit reached",guidance:"Apple rejected the registration because the account has reached its App ID limit. Avoid creating more IDs. Use an existing authorized ID when updating the same app, or wait until Apple allows new registrations. Do not remove an installed app just to free an App ID.")
+        }
+        if code=="bundle_id_unavailable" || (has("failed registering bundle identifier","cannot be registered to your development team") && has("not available","unavailable","unique string","already in use")) {
+            if fresh {
+                return .init(title:"Bundle ID unavailable",guidance:"Apple will not register this ID for the selected Team. For a NEW app, enter a unique custom Bundle ID or use Automatic only if you intend to use its generated ID. For an UPDATE, keep the exact installed Bundle ID and check the original Apple Team. Do not delete the old app. "+retry,editBundle:true)
+            }
+            return .init(title:"Bundle ID unavailable",guidance:"Apple rejected this app's identifier for the selected Team. Keep its installed Bundle ID and check the original signing account and Team. Do not change the ID or delete the app. "+retry)
+        }
+        if has("reverse-dns bundle id","invalid application bundle identifier","invalid bundle identifier","custom bundle id or an automatically generated separate copy") {
+            return .init(title:"Invalid Bundle ID",guidance:"Use letters, digits, hyphens and dots, for example com.example.myapp. For a custom ID, turn off Install as separate copy. Leave the field empty only if you intend to use Automatic.",editBundle:fresh)
+        }
+        if has("profile does not authorize these existing capabilities") {
+            return .init(title:"Unsupported app capabilities",guidance:"The selected development profile does not authorize all of the app's requested features. Choose a matching profile, or explicitly enable Allow reduced capabilities when signing if you accept that login, notifications or other features/data access may break. Do not remove capabilities silently.")
+        }
+        if has("different or ambiguous signing identity","different signing certificate","signing identity differs","application identifier differs","signing fingerprint cannot be matched","signing identity changed","certificate changed","original signing certificate is not authorized") {
+            return .init(title:"Signing identity mismatch",guidance:"The installed app and the selected signing information do not match or cannot be verified. Use the original Apple Team, compatible certificate and exact installed Bundle ID. Do not uninstall the app to bypass this check.")
+        }
+        if has("private key","valid keychain identity","no matching apple development identity","signing access test failed","errsecinternalcomponent") {
+            return .init(title:"Signing key unavailable",guidance:"Open Signing Setup. Check Xcode → Settings → Accounts and the Apple Development certificate with its private key in Keychain. Unlock Keychain if needed. Do not revoke certificates just to retry.")
+        }
+        if has("maximum number of apps","maximum number of installed apps","maximum number of free developer apps","maximum number of applications","0xe8008029") {
+            return .init(title:"Device app limit reached",guidance:"iOS reports an installed-app limit for development signing. Renew or update the intended existing app rather than creating another copy. Review the signing account's limits before removing any app; removing an app may delete its data.")
+        }
+        if has("provisioning profile expired","profile has expired","profile is expired") {
+            return .init(title:"Provisioning profile expired",guidance:"The development profile is no longer valid. Refresh the existing app with Renew, or sign the IPA with a current compatible profile. Keep the original Bundle ID when updating.")
+        }
+        if has("does not authorize the connected iphone","register it in xcode","device is not registered","doesn't include the currently selected device","does not include the currently selected device") {
+            return .init(title:"iPhone not authorized by profile",guidance:"Connect and unlock the iPhone, select the correct Team in Xcode and register this device or choose a profile that includes it. "+retry)
+        }
+        if has("no profiles for","no profiles found","no valid provisioning profile","did not issue a usable profile","did not produce a device provisioning profile","no matching development profile","selected profile does not authorize that bundle id") {
+            return .init(title:"Development profile unavailable",guidance:"No usable Apple development profile was found for this app, Team and iPhone. Check the exact Bundle ID, Apple Account, device registration and signing key in Xcode. The log below may identify a more specific rejection.")
+        }
+        if has("enable developer mode","developermodeisnotenabled","developer mode is not enabled") {
+            return .init(title:"Developer Mode required",guidance:"On iPhone, open Settings → Privacy & Security → Developer Mode. Enable it and follow iOS instructions, then reconnect and refresh.")
+        }
+        if has("usb connection was interrupted","usb operation timed out","connect and trust exactly one usb iphone","nottrustederror","notpairederror","accept trust this computer","connectionterminatederror","devicenotfounderror") {
+            return .init(title:"iPhone connection problem",guidance:"Unlock the iPhone, connect one device with a working USB cable and accept Trust This Computer if prompted. Refresh App Manager before retrying.")
+        }
+        if has("free storage on the iphone","nospace","not enough space","notenoughspace") {
+            return .init(title:"Not enough iPhone storage",guidance:"Check Settings → General → iPhone Storage and free sufficient space for the app and installation files. Then refresh and retry.")
+        }
+        if has("installation restrictions","installprohibited","device-management policy") {
+            return .init(title:"Installation restricted",guidance:"Check iPhone installation restrictions or device management. Contact the device administrator if the restriction is managed.")
+        }
+        if has("unsupported architecture","minimumosversion","minimum os","check that the app supports") {
+            return .init(title:"IPA not compatible",guidance:"Check the app's minimum iOS version and supported device architecture. Choose a compatible IPA.")
+        }
+        if has("encrypted executable","could not read a valid ipa","ipa contains an unsafe","ipa must contain one main") {
+            return .init(title:"IPA cannot be signed",guidance:"Choose a valid, authorized, unencrypted IPA that supports this signing workflow. Do not alter or delete the original archive.")
+        }
+        return nil
+    }
+}
+
 private struct ManagerEvent: Decodable {
     let event:String
     let text:String?, percent:Double?, device:ManagerDevice?, apps:[ManagerApp]?, ipa:ManagerIPA?, teams:[ManagerTeam]?
@@ -1545,7 +1616,8 @@ private struct ManagerEvent: Decodable {
     private func recordFailure(_ action:String,_ message:String,present:Bool=true,code:String?=nil){
         let detail=message.isEmpty ? "No error details were returned. Refresh before retrying.":message
         lastFailure=(action,detail,code)
-        status.stringValue=code=="profile_not_extended" ? "No newer profile · expiry unchanged":(code=="xcode_account_required" ? "Sign in to Xcode · Renew paused":failureTitle(action))
+        let help=ManagerFailureHelp.resolve(action:action,message:detail,code:code)
+        status.stringValue=code=="profile_not_extended" ? "No newer profile · expiry unchanged":(code=="xcode_account_required" && (action=="renew" || action=="renew-all") ? "Sign in to Xcode · Renew paused":(help?.title ?? failureTitle(action)))
         status.textColor=code=="profile_not_extended" ? .secondaryLabelColor:.systemRed;status.toolTip=detail
         syncControls()
         if present,action != "snapshot",action != "battery",activeSheet.isVisible {showError(nil)}
@@ -1553,11 +1625,14 @@ private struct ManagerEvent: Decodable {
     @objc private func showError(_ sender:Any?){
         guard !busy,let failure=lastFailure else{return}
         let alert=NSAlert();alert.alertStyle = .warning;alert.messageText=failureTitle(failure.action)
+        let help=ManagerFailureHelp.resolve(action:failure.action,message:failure.message,code:failure.code)
         let auth=failure.code=="xcode_account_required"
+        let edit=help?.editBundle==true && installerMode && ipa != nil && bundleField.isEnabled
         let repair=failure.code=="profile_folder_repair_required" && renewalRepairTarget != nil && !misplacedProfileIPAs().isEmpty
         if auth {alert.messageText="Sign in to Xcode"}
         else if failure.code=="profile_not_extended" {alert.messageText="Profile expiry unchanged"}
         else if repair {alert.messageText="Repair Xcode profile folder?"}
+        else if let help=help {alert.messageText=help.title}
         let detail=NSTextView(frame:NSRect(x:0,y:0,width:516,height:230))
         detail.isEditable=false;detail.isSelectable=true;detail.font = .systemFont(ofSize:12);detail.string=failure.message
         detail.isVerticallyResizable=true;detail.isHorizontallyResizable=false;detail.autoresizingMask=[.width]
@@ -1565,31 +1640,36 @@ private struct ManagerEvent: Decodable {
         let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:516,height:230))
         scroll.hasVerticalScroller=true;scroll.borderType = .bezelBorder;scroll.documentView=detail
         if auth {
-            alert.informativeText="Apple rejected the saved Xcode login. Open Xcode → Settings → Accounts and sign in to the original Apple Account again. Return here and click Renew. Your installed app has not been reinstalled by this preflight failure."
+            alert.informativeText=help?.guidance ?? "Open Xcode → Settings → Accounts and sign in to the original Apple Account again."
             alert.addButton(withTitle:"Open Xcode")
         }else if repair {
             let files=misplacedProfileIPAs()
             alert.informativeText="Xcode failed to create a profile. Move valid misplaced IPA files to Recovered IPAs without deleting them or any profiles, then retry?\n\n"+files.prefix(5).map(\.lastPathComponent).joined(separator:"\n")
             alert.addButton(withTitle:"Move & Renew")
         }else{
-            alert.informativeText="The full error is available below. Copy Error retains all details."
-            alert.addButton(withTitle:"Done")
+            alert.informativeText=help?.guidance ?? "Review the original diagnostic below. The exact cause is not yet classified; copy the error for troubleshooting."
+            alert.addButton(withTitle:edit ? "Edit Bundle ID":"Done")
         }
         alert.accessoryView=scroll
         alert.addButton(withTitle:"Copy Error")
-        if auth || repair {alert.addButton(withTitle:"Cancel")}
+        if auth || repair || edit {alert.addButton(withTitle:"Cancel")}
         let response=alert.runModal()
         if response == .alertFirstButtonReturn {
             if auth {
                 if let url=NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.apple.dt.Xcode"),NSWorkspace.shared.open(url) {
-                    status.stringValue="Sign in under Xcode → Settings → Accounts, then Renew"
+                    status.stringValue="Sign in under Xcode → Settings → Accounts, then retry"
                 }else{status.stringValue="Open Xcode manually → Settings → Accounts"}
             }else if repair,let pending=renewalRepairTarget {
                 renewalRepairTarget=nil;startRenewal(pending.apps,target:pending.device,repair:true)
+            }else if edit {
+                // Focus the field without rewriting the user's installed ID or
+                // starting another provisioning request.
+                installerPanel.makeFirstResponder(bundleField)
+                bundleField.selectText(nil)
             }
         }else if response == .alertSecondButtonReturn {
             let pb=NSPasteboard.general;pb.clearContents()
-            if pb.setString(failureTitle(failure.action)+"\n"+failure.message,forType:.string){status.stringValue="Error copied to clipboard"}
+            if pb.setString(failureTitle(failure.action)+"\n"+(help.map{$0.title+"\n"+$0.guidance+"\n\n"} ?? "")+failure.message,forType:.string){status.stringValue="Error copied to clipboard"}
         }
     }
     private func run(_ action:String,arguments:[String],completion:@escaping (Bool)->Void){
