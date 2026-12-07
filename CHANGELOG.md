@@ -1,3 +1,8 @@
+# 2.1.21
+
+- Fix Rename & Install for managed apps whose Apple development profile authorizes multiple certificates. Reuse the saved installation's certificate when authorized by all matching profiles; honor exact device signer fingerprints and reject contradictory evidence. Do not weaken generic custom Bundle ID replacement checks.
+- Recheck the original archive digest, installed build/version, exact bundle/application identifier, selected certificate and signed display name before installation. Keep the original app in place and let iOS validate the update. Keep the v2.1.20 two-way clipboard changes and existing layout. Physical iPhone rename and data retention still require real-device testing.
+
 # 2.1.20
 
 - Enable two-way plain-text clipboard sync by default for connected sessions, with a saved on/off preference. Detect new Mac clipboard text in other applications at a 100 ms polling interval; skip standard concealed/transient clipboard markers. Keep manual Push/Pull as fallback.

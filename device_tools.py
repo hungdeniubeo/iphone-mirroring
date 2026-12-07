@@ -940,12 +940,17 @@ async def quick_install(args, serial, list_devices, connect, progress):
                     if not isinstance(existing,dict) or text_value(existing.get('CFBundleShortVersionString'),'Unknown')!=args.expected_version or text_value(existing.get('CFBundleVersion'),'Unknown')!=args.expected_build:
                         raise DeviceError('Installed app or build changed. Nothing was installed.')
                     if candidate.get('signingIdentifier')!=args.expected_identifier or candidate.get('signingIdentity')!=args.preferred_identity:
-                        raise DeviceError('Signing identity changed. Nothing was installed.')
+                        raise DeviceError('Rename: Xcode selected a different signing certificate or application identifier. Nothing was installed.')
+                    if candidate.get('version')!=args.expected_version or candidate.get('buildVersion')!=args.expected_build or candidate.get('name')!=args.display_name:
+                        raise DeviceError('Rename: signed IPA name, version or build differs from the request. Nothing was installed.')
                 if target_bundle in installed:
                     if getattr(args,'clone',None) is not None:
                         raise DeviceError('Clone ID is already installed. Nothing was overwritten.')
                     profiles=await read_device_profiles(lockdown)
-                    ensure_custom_replacement(target_bundle,installed[target_bundle],profiles,serial,args.team,candidate)
+                    if getattr(args,'require_existing',False):
+                        ensure_managed_rename_identity(target_bundle,installed[target_bundle],profiles,serial,args.team,candidate)
+                    else:
+                        ensure_custom_replacement(target_bundle,installed[target_bundle],profiles,serial,args.team,candidate)
             emit('progress', text='Signed copy ready · installing over verified USB…')
             await verified_install(lockdown, signed, candidate, True, serial, list_devices, progress)
         return candidate
@@ -963,6 +968,43 @@ def ensure_custom_replacement(bundle,metadata,profiles,serial,team,candidate):
     required=required_signer_certificates(current,metadata)
     if old_team!=team or identifier!=candidate.get('signingIdentifier') or required!={candidate.get('signingIdentity')}:
         raise DeviceError('Custom Bundle ID belongs to a different or ambiguous signing identity. Nothing was overwritten.')
+
+
+def ensure_managed_rename_identity(bundle,metadata,profiles,serial,team,candidate):
+    """Managed rename only: an authorized certificate set is not a signer.
+    Keep the recorded signing key and exact installed application identifier,
+    reject contradictory device evidence, and let iOS validate the update.
+    The generic custom-ID replacement policy remains unchanged.
+    """
+    if not isinstance(metadata,dict) or metadata.get('IsAppStoreVendable') is True or metadata.get('iTunesMetadata'):
+        raise DeviceError('Rename requires a managed development app, not an App Store app. Nothing was overwritten.')
+    matches=matching_device_profiles(bundle,metadata,profiles)
+    current=latest_matching_profile(matches,bundle,serial,metadata)
+    if current is None:
+        raise DeviceError('Rename: no compatible installed development profile. Nothing was overwritten.')
+    identifier,old_team,_,certs=profile_family(current,bundle,serial)
+    identity=candidate.get('signingIdentity')
+    if old_team!=team or identifier!=candidate.get('signingIdentifier'):
+        raise DeviceError('Rename: Apple Team or application identifier differs from the saved installation. Nothing was overwritten.')
+    if identity not in certs:
+        raise DeviceError('Rename: the original saved signing certificate is not authorized by the installed profile. Restore that Apple Development key. Nothing was overwritten.')
+    # A known exact device fingerprint is stronger evidence than a manifest.
+    # If iOS reports only a display name, require the saved certificate to be
+    # authorized by every matching profile, not just the newest one.
+    reported=metadata.get('SignerIdentity')
+    if isinstance(reported,str) and re.fullmatch(r'(?:[0-9A-F]{40}|[0-9A-F]{64})',reported.strip().upper()):
+        reported=reported.strip().upper()
+        for profile in matches:
+            exact={hashlib.sha1(c).hexdigest().upper() for c in profile.get('DeveloperCertificates',[])
+                   if reported in (hashlib.sha1(c).hexdigest().upper(),hashlib.sha256(c).hexdigest().upper())}
+            if exact and exact!={identity}:
+                raise DeviceError('Rename: iPhone reports a different signing certificate. Nothing was overwritten.')
+        if not any(reported in (hashlib.sha1(c).hexdigest().upper(),hashlib.sha256(c).hexdigest().upper())
+                   for c in current['DeveloperCertificates'] if hashlib.sha1(c).hexdigest().upper()==identity):
+            raise DeviceError('Rename: iPhone signing fingerprint cannot be matched to the saved key. Nothing was overwritten.')
+    elif any(identity not in profile_family(p,bundle,serial)[3] for p in matches):
+        raise DeviceError('Rename: the saved signing certificate is not authorized by all matching profiles. Nothing was overwritten.')
+    return current
 
 
 def validated_display_name(value):
@@ -1523,6 +1565,8 @@ async def install_and_remember(args, serial, list_devices, connect, progress):
             raise DeviceError('IPA changed while copying. Nothing was installed.')
         local_args = argparse.Namespace(**vars(args))
         local_args.path = str(archive)
+        if getattr(args,'require_existing',False) and digest!=args.expected_digest:
+            raise DeviceError('Saved IPA changed during preparation. Nothing was installed.')
         signed = await quick_install(local_args, serial, list_devices, connect, progress)
         # Publish only after a successful device installation, with the actual
         # selected certificate and application identifier (not the UI preference).
@@ -1757,11 +1801,8 @@ async def rename_installed_app(args, serial, list_devices, connect, proxy_type, 
     row,metadata,profiles=await read_renewal_target(serial,bundle,list_devices,connect,proxy_type)
     if row['version']!=args.app_version or row['version']!=record['version'] or file_digest(archive)!=record['sha256']:
         raise DeviceError('Installed version or saved IPA changed. Nothing was installed.')
-    current=latest_matching_profile(matching_device_profiles(bundle,metadata,profiles),bundle,serial,metadata)
-    if current is None:
-        raise DeviceError('Current signing profile could not be verified.')
-    ensure_custom_replacement(bundle,metadata,profiles,serial,record['team'],
-                              dict(signingIdentity=record['identity'],signingIdentifier=record['identifier']))
+    ensure_managed_rename_identity(bundle,metadata,profiles,serial,record['team'],
+                                   dict(signingIdentity=record['identity'],signingIdentifier=record['identifier']))
     source=inspect_ipa(archive)
     build=record.get('buildOverride') or source.get('buildVersion')
     if text_value(metadata.get('CFBundleVersion'),'Unknown')!=build or build=='Unknown':
@@ -1771,7 +1812,7 @@ async def rename_installed_app(args, serial, list_devices, connect, proxy_type, 
         approve_provisioning=True,remember=True,display_name=name,new_bundle=bundle,
         version_override=record.get('versionOverride'),build_override=record.get('buildOverride'),
         require_existing=True,expected_version=row['version'],expected_build=build,
-        expected_identifier=record['identifier'])
+        expected_identifier=record['identifier'],expected_digest=record['sha256'])
     await install_and_remember(rename,serial,list_devices,connect,progress)
 
 

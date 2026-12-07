@@ -61,6 +61,45 @@ class QuickIdentity(unittest.TestCase):
         with self.assertRaisesRegex(dt.DeviceError,'unambiguous'):
             dt.ensure_custom_replacement(installed_bundle,metadata,[],installed_serial,installed_team,candidate)
 
+    def test_managed_rename_allows_expanded_certificate_set(self):
+        p=dev_profile();p['DeveloperCertificates'].append(b'additional certificate')
+        meta={'ApplicationIdentifier':TEAM+'.'+TARGET,'SignerIdentity':'Apple Development: Test'}
+        candidate=dict(signingIdentifier=TEAM+'.'+TARGET,signingIdentity=IDENTITY)
+        dt.ensure_managed_rename_identity(TARGET,meta,[p],SERIAL,TEAM,candidate)
+        with self.assertRaisesRegex(dt.DeviceError,'ambiguous'):
+            dt.ensure_custom_replacement(TARGET,meta,[p],SERIAL,TEAM,candidate)
+
+    def test_managed_rename_accepts_reported_fingerprint(self):
+        p=dev_profile();p['DeveloperCertificates'].append(b'additional certificate')
+        candidate=dict(signingIdentifier=TEAM+'.'+TARGET,signingIdentity=IDENTITY)
+        for fp in (IDENTITY,hashlib.sha256(p['DeveloperCertificates'][0]).hexdigest()):
+            dt.ensure_managed_rename_identity(TARGET,{'ApplicationIdentifier':TEAM+'.'+TARGET,'SignerIdentity':fp},[p],SERIAL,TEAM,candidate)
+
+    def test_managed_rename_rejects_conflicting_fingerprint(self):
+        p=dev_profile();other=b'additional certificate';p['DeveloperCertificates'].append(other)
+        candidate=dict(signingIdentifier=TEAM+'.'+TARGET,signingIdentity=IDENTITY)
+        for fp in (hashlib.sha1(other).hexdigest(), 'F'*40):
+            with self.assertRaisesRegex(dt.DeviceError,'certificate|fingerprint'):
+                dt.ensure_managed_rename_identity(TARGET,{'ApplicationIdentifier':TEAM+'.'+TARGET,'SignerIdentity':fp},[p],SERIAL,TEAM,candidate)
+
+    def test_managed_rename_rejects_wrong_team_identifier_or_certificate(self):
+        p=dev_profile();meta={'ApplicationIdentifier':TEAM+'.'+TARGET}
+        candidate=dict(signingIdentifier=TEAM+'.'+TARGET,signingIdentity=IDENTITY)
+        for team,c in [('OTHERTEAM1',candidate),(TEAM,dict(candidate,signingIdentifier='OTHERTEAM1.'+TARGET)),(TEAM,dict(candidate,signingIdentity='F'*40))]:
+            with self.assertRaises(dt.DeviceError):
+                dt.ensure_managed_rename_identity(TARGET,meta,[p],SERIAL,team,c)
+        with self.assertRaises(dt.DeviceError):
+            dt.ensure_managed_rename_identity(TARGET,dict(meta,IsAppStoreVendable=True),[p],SERIAL,TEAM,candidate)
+
+    def test_managed_rename_accepts_compatible_older_and_newer_profiles(self):
+        old=dev_profile(days=2);new=dev_profile(days=4);new['DeveloperCertificates'].append(b'additional certificate')
+        meta={'ApplicationIdentifier':TEAM+'.'+TARGET}
+        candidate=dict(signingIdentifier=TEAM+'.'+TARGET,signingIdentity=IDENTITY)
+        dt.ensure_managed_rename_identity(TARGET,meta,[old,new],SERIAL,TEAM,candidate)
+        other=dict(candidate,signingIdentity=hashlib.sha1(b'additional certificate').hexdigest().upper())
+        with self.assertRaisesRegex(dt.DeviceError,'all matching profiles'):
+            dt.ensure_managed_rename_identity(TARGET,meta,[old,new],SERIAL,TEAM,other)
+
     def test_different_app_id(self):
         self.assertNotEqual(dt.quick_bundle_id('com.example.other', TEAM), TARGET)
     def test_different_team(self):
@@ -221,6 +260,35 @@ class QuickFlow(unittest.IsolatedAsyncioTestCase):
             await self.run_quick()
             self.verify.assert_awaited_once()
         self.assertEqual(self.source.read_bytes(),self.before)
+
+    async def test_managed_rename_rechecks_identity_and_build_before_install(self):
+        self.args.new_bundle=TARGET;self.args.require_existing=True
+        self.args.expected_version='1';self.args.expected_build='2'
+        self.args.expected_identifier=TEAM+'.'+TARGET;self.args.preferred_identity=IDENTITY
+        self.args.display_name='Renamed'
+        async def fake_sign(args,serial,**kwargs):
+            result=await self.fake_sign(args,serial,**kwargs)
+            return dict(result,version='1',buildVersion='2',name='Renamed',signingIdentity=IDENTITY,signingIdentifier=TEAM+'.'+TARGET)
+        self.sign.side_effect=fake_sign
+        meta={'ApplicationIdentifier':TEAM+'.'+TARGET,'CFBundleShortVersionString':'1','CFBundleVersion':'2'}
+        class Proxy:
+            def __init__(self,**kwargs):pass
+            async def __aenter__(self):return self
+            async def __aexit__(self,*args):pass
+            async def get_apps(self,**kwargs):return {TARGET:meta}
+        p=dev_profile();p['DeveloperCertificates'].append(b'extra certificate')
+        modules={'pymobiledevice3.services.installation_proxy':types.SimpleNamespace(InstallationProxyService=Proxy)}
+        with patch.dict(sys.modules,modules),patch.object(dt,'read_device_profiles',AsyncMock(return_value=[p])),patch.object(dt,'signing_teams',AsyncMock(return_value=[TEAM_ROW])):
+            await self.run_quick()
+            self.verify.assert_awaited_once()
+            self.verify.reset_mock()
+            meta['CFBundleVersion']='3'
+            with self.assertRaisesRegex(dt.DeviceError,'build changed'):await self.run_quick()
+            self.verify.assert_not_awaited()
+            meta['CFBundleVersion']='2'
+            meta['SignerIdentity']=hashlib.sha1(b'extra certificate').hexdigest()
+            with self.assertRaisesRegex(dt.DeviceError,'different signing certificate'):await self.run_quick()
+            self.verify.assert_not_awaited()
 
     async def test_mismatched_version_never_installs(self):
         self.args.version_override='6.33.1'
