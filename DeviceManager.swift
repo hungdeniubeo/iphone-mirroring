@@ -73,9 +73,13 @@ struct ManagerApp: Decodable {
 // selected row or a mutable row index. Re-resolve after filtering/refresh.
 struct ManagerRenewalTarget:Equatable {
     let deviceID:String,bundleID:String,version:String
-    func resolve(in apps:[ManagerApp],deviceID current:String?,busy:Bool)->ManagerApp? {
+    func resolveInstalled(in apps:[ManagerApp],deviceID current:String?,busy:Bool)->ManagerApp? {
         guard !busy,current==deviceID else{return nil}
-        return apps.first{$0.bundleID==bundleID && $0.version==version && $0.canRenew}
+        return apps.first{$0.bundleID==bundleID && $0.version==version}
+    }
+    func resolve(in apps:[ManagerApp],deviceID current:String?,busy:Bool)->ManagerApp? {
+        guard let app=resolveInstalled(in:apps,deviceID:current,busy:busy),app.canRenew else{return nil}
+        return app
     }
 }
 struct AutoRenewPolicy {
@@ -304,6 +308,23 @@ private struct ManagerEvent: Decodable {
         super.sendEvent(event)
     }
 }
+// Row actions use the underlying identifier, not the truncated button title
+// or whichever row happened to be selected. Context menus work on any column.
+@MainActor private final class ManagerAppsTable:NSTableView {
+    var menuForRow:((Int)->NSMenu?)?
+    override func menu(for event:NSEvent)->NSMenu? {
+        let index=row(at:convert(event.locationInWindow,from:nil))
+        if index>=0,let menu=menuForRow?(index){return menu}
+        return super.menu(for:event)
+    }
+}
+@MainActor private final class ManagerBundleButton:NSButton {
+    var bundleTarget:ManagerRenewalTarget?
+    override func resetCursorRects(){
+        super.resetCursorRects()
+        if isEnabled {addCursorRect(bounds,cursor:.pointingHand)}
+    }
+}
 @MainActor private final class ManagerRenameButton:ManagerActionButton {
     var renameTarget:ManagerRenewalTarget?
 }
@@ -317,7 +338,7 @@ private struct ManagerEvent: Decodable {
     private var installerMode=false
     private var activeSheet:NSWindow {installerMode ? installerPanel:panel}
     private weak var parent:NSWindow?
-    private let table=NSTableView()
+    private let table=ManagerAppsTable()
     private let search=NSSearchField(frame:NSRect(x:278,y:432,width:644,height:28))
     private let countLabel=NSTextField(labelWithString:"0 apps")
     private let filter=NSPopUpButton(frame:NSRect(x:473,y:466,width:124,height:26),pullsDown:false)
@@ -498,6 +519,11 @@ private struct ManagerEvent: Decodable {
         appWorkspaceViews += [countLabel,filter,search,scroll,emptyList,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus]
         makeInstallerPanel()
         table.dataSource=self;table.delegate=self
+        table.menuForRow={[weak self] row in
+            guard let self=self,self.visibleApps.indices.contains(row),let device=self.device else{return nil}
+            let app=self.visibleApps[row]
+            return self.bundleMenu(ManagerRenewalTarget(deviceID:device.id,bundleID:app.bundleID,version:app.version))
+        }
         updateFilteredApps(preserveSelection:false)
     }
     private func makeInstallerPanel(){
@@ -578,10 +604,59 @@ private struct ManagerEvent: Decodable {
         guard installerPanel.makeFirstResponder(nil) else{return}
         bundleField.stringValue=original
     }
+    private func copyBundle(_ app:ManagerApp,to paste:NSPasteboard = .general){
+        paste.clearContents()
+        if paste.setString(app.bundleID,forType:.string){status.stringValue="Bundle ID copied";status.toolTip=app.bundleID}
+    }
     @objc private func copySelectedBundle(_ sender:Any?){
         guard !busy,let app=selectedApp else{return}
-        let paste=NSPasteboard.general;paste.clearContents()
-        if paste.setString(app.bundleID,forType:.string){status.stringValue="Bundle ID copied";status.toolTip=app.bundleID}
+        copyBundle(app)
+    }
+    private func resolvedBundle(_ target:ManagerRenewalTarget?)->ManagerApp? {
+        target?.resolveInstalled(in:apps,deviceID:device?.id,busy:busy)
+    }
+    @objc private func copyRowBundle(_ sender:ManagerBundleButton){
+        guard let app=resolvedBundle(sender.bundleTarget) else{return}
+        copyBundle(app)
+    }
+    private func bundleMenu(_ target:ManagerRenewalTarget)->NSMenu {
+        let menu=NSMenu();menu.autoenablesItems=false
+        for (title,action,icon) in [("View Bundle ID…",#selector(viewMenuBundle(_:)),"info.circle"),
+                                    ("Copy Bundle ID",#selector(copyMenuBundle(_:)),"doc.on.doc")] {
+            let item=NSMenuItem(title:title,action:action,keyEquivalent:"")
+            item.target=self;item.representedObject=target;item.isEnabled=resolvedBundle(target) != nil
+            item.image=NSImage(systemSymbolName:icon,accessibilityDescription:nil)
+            menu.addItem(item)
+        }
+        return menu
+    }
+    @objc private func copyMenuBundle(_ sender:NSMenuItem){
+        guard let app=resolvedBundle(sender.representedObject as? ManagerRenewalTarget) else{return}
+        copyBundle(app)
+    }
+    private func bundleDetailView(_ app:ManagerApp)->NSScrollView {
+        let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:460,height:110))
+        scroll.hasVerticalScroller=true;scroll.borderType = .bezelBorder
+        let text=NSTextView(frame:NSRect(origin:.zero,size:scroll.contentSize))
+        text.isEditable=false;text.isSelectable=true
+        text.isHorizontallyResizable=false;text.isVerticallyResizable=true
+        text.autoresizingMask=[.width]
+        text.textContainer?.widthTracksTextView=true
+        text.textContainer?.lineBreakMode = .byCharWrapping
+        text.textContainerInset=NSSize(width:8,height:8)
+        text.font = .monospacedSystemFont(ofSize:12,weight:.regular)
+        text.string=app.bundleID;text.setAccessibilityLabel("Full installed Bundle ID")
+        scroll.documentView=text
+        return scroll
+    }
+    @objc private func viewMenuBundle(_ sender:NSMenuItem){
+        guard let target=sender.representedObject as? ManagerRenewalTarget,
+              let app=resolvedBundle(target) else{return}
+        let alert=NSAlert();alert.messageText="Bundle ID"
+        alert.informativeText=app.name+" · Version "+app.version+"\nFull identifier of the app installed on your iPhone."
+        alert.accessoryView=bundleDetailView(app)
+        alert.addButton(withTitle:"Copy ID");alert.addButton(withTitle:"Done")
+        if alert.runModal() == .alertFirstButtonReturn,let current=resolvedBundle(target){copyBundle(current)}
     }
     @objc private func showDeviceTools(_ sender:NSButton){
         guard !busy else{return}
@@ -669,12 +744,15 @@ private struct ManagerEvent: Decodable {
         let range=table.rows(in:table.visibleRect)
         guard range.location != NSNotFound,range.length>0,range.location<visibleApps.count else{return}
         for row in range.location..<min(visibleApps.count,NSMaxRange(range)){
-            guard let cell=table.view(atColumn:column,row:row,makeIfNecessary:false) else{continue}
-            for case let button as ManagerRenewButton in cell.subviews {
-                configureRowRenew(button,app:visibleApps[row])
+            if let cell=table.view(atColumn:column,row:row,makeIfNecessary:false) {
+                for case let button as ManagerRenewButton in cell.subviews {configureRowRenew(button,app:visibleApps[row])}
             }
             if let appCell=table.view(atColumn:0,row:row,makeIfNecessary:false) {
                 for case let rename as ManagerRenameButton in appCell.subviews {configureRowRename(rename,app:visibleApps[row])}
+                for case let bundle as ManagerBundleButton in appCell.subviews {
+                    bundle.isEnabled=resolvedBundle(bundle.bundleTarget) != nil
+                    if let key=bundle.bundleTarget {bundle.menu=bundleMenu(key);appCell.menu=bundle.menu}
+                }
             }
         }
     }
@@ -755,11 +833,23 @@ private struct ManagerEvent: Decodable {
         icon.layer?.backgroundColor=NSColor.systemBlue.withAlphaComponent(0.10).cgColor;icon.contentTintColor = .systemBlue
         if let encoded=app.iconPNG,let data=Data(base64Encoded:encoded),data.count<=131072,let image=NSImage(data:data){icon.image=image;icon.contentTintColor=nil;icon.layer?.backgroundColor=NSColor.clear.cgColor}
         let autoEnabled=device.map{Self.autoConsent.contains(AutoRenewPolicy.key(device:$0.id,bundle:app.bundleID))} ?? false
-        let name=NSTextField(labelWithString:app.name),bundle=NSTextField(labelWithString:(autoEnabled ? "Auto Renew · ":"")+app.bundleID)
+        let name=NSTextField(labelWithString:app.name)
+        let bundle=ManagerBundleButton(frame:NSRect(x:44,y:6,width:max(0,width-82),height:16))
         label(name,NSRect(x:44,y:24,width:max(0,width-82),height:17),12,weight:.semibold)
-        label(bundle,NSRect(x:44,y:7,width:max(0,width-82),height:14),10,secondary:true)
+        bundle.setButtonType(.momentaryChange);bundle.isBordered=false
+        bundle.bezelStyle = .regularSquare;bundle.alignment = .left;bundle.imagePosition = .noImage
+        bundle.font = .systemFont(ofSize:10)
+        let paragraph=NSMutableParagraphStyle();paragraph.alignment = .left;paragraph.lineBreakMode = .byTruncatingTail
+        bundle.attributedTitle=NSAttributedString(string:(autoEnabled ? "Auto Renew · ":"")+app.bundleID,
+            attributes:[.font:NSFont.systemFont(ofSize:10),.foregroundColor:NSColor.controlAccentColor,.paragraphStyle:paragraph])
+        bundle.cell?.lineBreakMode = .byTruncatingTail
+        bundle.target=self;bundle.action=#selector(copyRowBundle(_:))
+        bundle.bundleTarget=device.map{ManagerRenewalTarget(deviceID:$0.id,bundleID:app.bundleID,version:app.version)}
+        bundle.isEnabled=resolvedBundle(bundle.bundleTarget) != nil
+        bundle.setAccessibilityLabel("Copy Bundle ID: "+app.bundleID)
         name.autoresizingMask = [.width];bundle.autoresizingMask = [.width]
-        name.toolTip=app.name;bundle.toolTip=app.bundleID
+        name.toolTip=app.name;bundle.toolTip=app.bundleID+"\nClick to copy · Right-click to view full ID"
+        if let key=bundle.bundleTarget {bundle.menu=bundleMenu(key);cell.menu=bundle.menu}
         cell.addSubview(icon);cell.addSubview(name);cell.addSubview(bundle);cell.textField=name;cell.imageView=icon
         let rename=ManagerRenameButton(frame:NSRect(x:width-32,y:8,width:28,height:28))
         rename.title="";rename.image=NSImage(systemSymbolName:"pencil",accessibilityDescription:nil);rename.imagePosition = .imageOnly
@@ -1606,6 +1696,21 @@ private struct ManagerEvent: Decodable {
         let renameButtons=renameCells.compactMap{$0.subviews.compactMap{$0 as? ManagerRenameButton}.first}
         checks.append(("manager-rename-row-aligned",renameButtons.count==3 && renameButtons.allSatisfy{$0.frame==renameButtons.first?.frame}))
         checks.append(("manager-rename-only-matching-archive",renameButtons.count==3 && renameButtons[0].isEnabled && !renameButtons[1].isEnabled && !renameButtons[2].isEnabled))
+        let idButtons=renameCells.compactMap{$0.subviews.compactMap{$0 as? ManagerBundleButton}.first}
+        checks.append(("manager-bundle-actions-all-apps",idButtons.count==3 && idButtons.allSatisfy{$0.isEnabled && $0.action==#selector(copyRowBundle(_:)) && $0.menu?.items.map(\.title)==["View Bundle ID…","Copy Bundle ID"]}))
+        checks.append(("manager-bundle-layout-no-overlap",idButtons.count==3 && renameButtons.count==3 && zip(idButtons,renameButtons).allSatisfy{!$0.0.frame.intersects($0.1.frame)} && idButtons.allSatisfy{$0.frame==idButtons.first?.frame}))
+        table.selectRowIndexes(IndexSet(integer:0),byExtendingSelection:false)
+        let other=resolvedBundle(idButtons.last?.bundleTarget)
+        checks.append(("manager-bundle-exact-row-not-selection",other?.bundleID=="test.c" && selectedApp?.bundleID=="test.a"))
+        let longID="com.iphonemirror.personal."+String(repeating:"a",count:210)
+        let longApp=ManagerApp(bundleID:longID,name:"Long ID",version:"1")
+        let detailView=bundleDetailView(longApp)
+        let detailText=detailView.documentView as? NSTextView
+        checks.append(("manager-full-id-view",detailText?.string==longID && detailText?.isSelectable==true && detailText?.isEditable==false))
+        let isolatedPaste=NSPasteboard.withUniqueName()
+        copyBundle(longApp,to:isolatedPaste)
+        checks.append(("manager-full-id-copy",isolatedPaste.string(forType:.string)==longID))
+        isolatedPaste.releaseGlobally()
         let expiryColumn=table.tableColumns[2]
         let expiryCell=tableView(table,viewFor:expiryColumn,row:0) as? NSTableCellView
         let expiredCell=tableView(table,viewFor:expiryColumn,row:1) as? NSTableCellView

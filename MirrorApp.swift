@@ -58,14 +58,15 @@ private class MirrorFrameButton: NSButton {
     }
 }
 
-// Original, resolution-independent outline artwork. The eight dock glyphs
+// Original, resolution-independent outline artwork. Dock and header glyphs
 // share a 24-unit grid, optical scale, rounded caps and the same stroke weight.
 // Template rendering preserves native disabled, light and dark appearances.
 private enum MirrorDockGlyph:String,CaseIterable {
     case lock,switcher="app-switcher",rotate,home,clipboard,audio,performance="smart-performance",more
-    func image()->NSImage {
+    case reconnect,capture,captureBusy="capture-busy",pin,pinned,ipa,manager,update
+    func image(size:CGFloat=18)->NSImage {
         let glyph=self
-        let result=NSImage(size:NSSize(width:18,height:18),flipped:true){ rect in
+        let result=NSImage(size:NSSize(width:size,height:size),flipped:true){ rect in
             let scale=min(rect.width,rect.height)/24
             func point(_ x:CGFloat,_ y:CGFloat)->NSPoint {NSPoint(x:rect.midX+(x-12)*scale,y:rect.midY+(y-12)*scale)}
             func box(_ x:CGFloat,_ y:CGFloat,_ w:CGFloat,_ h:CGFloat)->NSRect {
@@ -111,6 +112,36 @@ private enum MirrorDockGlyph:String,CaseIterable {
                 curve(20,18,21,14.8,20.7,16.5)
                 move(6,13);line(7.5,13);move(12,7);line(12,8.5);move(18,13);line(16.5,13)
                 move(12,15);line(16.5,10);move(9,19);line(15,19)
+            case .reconnect:
+                move(20,9);curve(12,3,18.8,5.3,15.8,3)
+                curve(3,12,7,3,3,7);curve(12,21,3,17,7,21)
+                curve(20,15,16,21,19,18)
+                move(20,3);line(20,9);line(14,9)
+            case .capture:
+                move(8,6);line(9.5,3.5);line(14.5,3.5);line(16,6);line(19,6)
+                curve(21,8,20.1,6,21,6.9);line(21,18)
+                curve(19,20,21,19.1,20.1,20);line(5,20)
+                curve(3,18,3.9,20,3,19.1);line(3,8)
+                curve(5,6,3,6.9,3.9,6);line(8,6);path.close()
+                path.appendOval(in:box(8,9,8,8))
+            case .captureBusy:
+                move(6,3);line(18,3);move(6,21);line(18,21)
+                move(8,3);line(8,7);line(16,17);line(16,21)
+                move(16,3);line(16,7);line(8,17);line(8,21)
+            case .pin,.pinned:
+                move(8,3);line(16,3);line(15,9);line(19,14);line(5,14);line(9,9);line(8,3);path.close()
+                move(12,14);line(12,21)
+                if glyph == .pinned {move(9,6);line(15,6);move(8,11);line(16,11)}
+            case .ipa:
+                move(12,3);line(21,8);line(21,17);line(12,22);line(3,17);line(3,8);path.close()
+                move(3,8);line(12,13);line(21,8)
+                move(12,13);line(12,22);move(7.5,5.5);line(16.5,10.5)
+            case .manager:
+                rounded(3,3,7,7,1.6);rounded(14,3,7,7,1.6)
+                rounded(3,14,7,7,1.6);rounded(14,14,7,7,1.6)
+            case .update:
+                path.appendOval(in:box(3,3,18,18))
+                move(12,7);line(12,16);move(8,12);line(12,16);line(16,12)
             case .more:
                 for x:CGFloat in [5,12,19] {
                     path.appendOval(in:box(x-1.4,10.6,2.8,2.8))
@@ -131,6 +162,7 @@ private final class MirrorToolButton: MirrorFrameButton {
     var accent = false
     var primary = false
     var circular = false
+    var headerTile = false {didSet{needsDisplay=true}}
     private func feedback(from opacity:Float) {
         guard isEnabled,!NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,let layer=layer else{return}
         let fade=CABasicAnimation(keyPath:"opacity");fade.fromValue=opacity;fade.toValue=1;fade.duration=0.14
@@ -158,9 +190,9 @@ private final class MirrorToolButton: MirrorFrameButton {
     }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
     override func draw(_ dirtyRect: NSRect) {
-        if accent || primary || (isEnabled && (hovering || pressing)) {
+        if headerTile || accent || primary || (isEnabled && (hovering || pressing)) {
             let tint=accent ? NSColor.controlAccentColor:NSColor.labelColor
-            let opacity:CGFloat = isEnabled ? (pressing ? 0.19 : (hovering ? 0.12 : (primary ? 0.065 : 0.10))) : 0.035
+            let opacity:CGFloat = isEnabled ? (pressing ? 0.19 : (hovering ? 0.12 : (accent ? 0.10 : (primary || headerTile ? 0.055 : 0.10)))) : 0.025
             tint.withAlphaComponent(opacity).setFill()
             if circular {
                 let inset:CGFloat=pressing ? 3:1
@@ -169,7 +201,8 @@ private final class MirrorToolButton: MirrorFrameButton {
                 tint.withAlphaComponent(isEnabled ? (pressing ? 0.6:0.36):0.12).setStroke()
                 circle.lineWidth=1;circle.stroke()
             } else {
-                NSBezierPath(roundedRect:bounds.insetBy(dx:1,dy:1),xRadius:9,yRadius:9).fill()
+                let radius:CGFloat=headerTile ? 6:9
+                NSBezierPath(roundedRect:bounds.insetBy(dx:1,dy:1),xRadius:radius,yRadius:radius).fill()
             }
         }
         super.draw(dirtyRect)
@@ -485,20 +518,25 @@ private final class MirrorPhoneStage:NSView {
         NSLayoutConstraint.activate([statusStack.leadingAnchor.constraint(equalTo:chip.leadingAnchor,constant:5),statusStack.trailingAnchor.constraint(equalTo:chip.trailingAnchor,constant:-5),statusStack.centerYAnchor.constraint(equalTo:chip.centerYAnchor),chip.heightAnchor.constraint(equalToConstant:24)])
         chip.setContentHuggingPriority(.defaultHigh,for:.horizontal)
         NSLayoutConstraint.activate([chip.widthAnchor.constraint(equalToConstant:68)])
-        let retry=iconButton("Reconnect","arrow.clockwise",#selector(reconnect(_:)),size:MirrorWindowLayout.headerButtonSize)
+        let retry=iconButton("Reconnect","arrow.clockwise",#selector(reconnect(_:)),"reconnect",size:MirrorWindowLayout.headerButtonSize)
         let capture=iconButton("Capture screenshot (⌘⇧S)","camera.fill",#selector(captureScreenshot(_:)),"capture",size:MirrorWindowLayout.headerButtonSize,fallback:"camera")
         capture.primary=true;captureButton=capture
-        managerButton=iconButton("App Manager (⌘⇧A)","square.grid.2x2",#selector(showDeviceManager(_:)),size:MirrorWindowLayout.headerButtonSize)
+        managerButton=iconButton("App Manager (⌘⇧A)","square.grid.2x2",#selector(showDeviceManager(_:)),"manager",size:MirrorWindowLayout.headerButtonSize)
         (managerButton as? MirrorToolButton)?.accent=true
         managerButton.contentTintColor = .controlAccentColor
-        ipaButton=iconButton("IPA Installer (⌘⇧I)","shippingbox",#selector(showIPAInstaller(_:)),size:MirrorWindowLayout.headerButtonSize)
-        pinButton=iconButton("Keep window on top","pin",#selector(togglePin(_:)),size:MirrorWindowLayout.headerButtonSize)
+        ipaButton=iconButton("IPA Installer (⌘⇧I)","shippingbox",#selector(showIPAInstaller(_:)),"ipa",size:MirrorWindowLayout.headerButtonSize)
+        pinButton=iconButton("Keep window on top","pin",#selector(togglePin(_:)),"pin",size:MirrorWindowLayout.headerButtonSize)
+        for button in [retry,capture,pinButton!,ipaButton!,managerButton!] {
+            (button as? MirrorToolButton)?.headerTile=true
+        }
         let update=MirrorToolButton(title:"Update",target:self,action:#selector(checkUpdate(_:)))
-        update.accent=true;update.wantsLayer=true;update.isBordered=false;update.contentTintColor = .controlAccentColor
+        update.accent=true;update.headerTile=true;update.wantsLayer=true;update.isBordered=false;update.contentTintColor = .controlAccentColor
         updateButton=update
         updateButton.bezelStyle = .regularSquare;updateButton.controlSize = .small;updateButton.refusesFirstResponder=true
         updateButton.font = .systemFont(ofSize:11,weight:.medium)
-        updateButton.image=NSImage(systemSymbolName:"arrow.down.circle",accessibilityDescription:"Check for updates")
+        updateButton.image=MirrorDockGlyph.update.image(size:14)
+        updateButton.identifier=NSUserInterfaceItemIdentifier("update")
+        updateButton.setAccessibilityLabel("Check for updates")
         updateButton.imagePosition = .imageLeading
         // Keep the icon and title centered as a single unit, including while checking/updating.
         updateButton.imageHugsTitle=true;updateButton.alignment = .center
@@ -606,9 +644,7 @@ private final class MirrorPhoneStage:NSView {
     private func refreshCaptureButton(available:Bool) {
         captureButton.isEnabled=available && !captureBusy
         let title=captureBusy ? "Capturing screenshot…":"Capture screenshot (⌘⇧S)"
-        if let image=toolImage(captureBusy ? "hourglass":"camera.fill",title,fallback:captureBusy ? "clock":"camera") {
-            captureButton.image=image
-        }
+        captureButton.image=(captureBusy ? MirrorDockGlyph.captureBusy:MirrorDockGlyph.capture).image()
         captureButton.toolTip=title;captureButton.setAccessibilityLabel(title);captureButton.needsDisplay=true
     }
     private func actionItem(_ title:String,_ action:Selector,tag:String?=nil)->NSMenuItem {
@@ -1301,10 +1337,10 @@ private final class MirrorPhoneStage:NSView {
         window.level=window.level == .floating ? .normal:.floating
         let pinned=window.level == .floating
         let title=pinned ? "Unpin window" : "Keep window on top"
-        if let image=NSImage(systemSymbolName:pinned ? "pin.fill":"pin",accessibilityDescription:title){
-            pinButton.image=image.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:15,weight:.medium)) ?? image
-        }
+        pinButton.image=(pinned ? MirrorDockGlyph.pinned:MirrorDockGlyph.pin).image()
+        (pinButton as? MirrorToolButton)?.accent=pinned
         pinButton.contentTintColor=pinned ? .controlAccentColor : .labelColor
+        pinButton.needsDisplay=true
         pinButton.toolTip=title;pinButton.setAccessibilityLabel(title);window.makeFirstResponder(phone)
     }
     @objc private func showLog(_ sender:Any?){if let logURL=logURL{NSWorkspace.shared.open(logURL)}}
@@ -1369,6 +1405,11 @@ private final class MirrorPhoneStage:NSView {
         test("offline-camera-disabled",!captureButton.isEnabled)
         test("offline-manager-available",managerButton.isEnabled && ipaButton.isEnabled && managerButton.action != ipaButton.action)
         test("camera-and-rotate-accessible",captureButton.identifier?.rawValue == "capture" && rotateButton.identifier?.rawValue == "rotate")
+        let headerIcons=Array(chromeButtons.dropFirst(dockButtons.count).prefix(5))
+        test("header-outline-artwork",headerIcons.compactMap{$0.identifier?.rawValue}==["reconnect","capture","pin","ipa","manager"] && headerIcons.allSatisfy{
+            $0.image?.isTemplate==true && $0.image?.size==NSSize(width:18,height:18) && ($0 as? MirrorToolButton)?.headerTile==true
+        })
+        test("header-update-artwork",updateButton.image?.isTemplate==true && updateButton.image?.size==NSSize(width:14,height:14) && (updateButton as? MirrorToolButton)?.headerTile==true)
         let direct=controlButtons.filter{$0.action == #selector(hardware(_:))}.compactMap{$0.identifier?.rawValue}
         let menuHardware=audioMenuItems()+[siriMenuItem()]
         test("hardware-commands",Set(direct+menuHardware.compactMap{$0.representedObject as? String}) == Set(["home","lock","volume-up","volume-down","mute","siri"]))
@@ -1441,6 +1482,10 @@ private final class MirrorPhoneStage:NSView {
                     print("DETAIL ui/\(label) control=\(button.toolTip ?? button.title) frame=\(NSStringFromRect(button.convert(button.bounds,to:root))) video=\(NSStringFromRect(videoRect))")
                 }
                 test("\(label)-no-video-overlap",overlaps.isEmpty)
+                let headerRects=headerIcons.map{$0.convert($0.bounds,to:root)}
+                test("\(label)-header-icons-aligned",headerRects.count==5 && headerRects.allSatisfy{rect in
+                    abs(rect.width-MirrorWindowLayout.headerButtonSize)<0.5 && abs(rect.height-MirrorWindowLayout.headerButtonSize)<0.5 && abs(rect.midY-headerRects[0].midY)<0.5
+                } && zip(headerRects,headerRects.dropFirst()).allSatisfy{abs($0.1.minX-$0.0.maxX-MirrorWindowLayout.headerSpacing)<1})
                 let dockRects=dockButtons.map{$0.convert($0.bounds,to:root)}
                 let ordered=zip(dockRects,dockRects.dropFirst()).allSatisfy{$0.0.maxX <= $0.1.minX+0.5}
                 test("\(label)-dock-spacing",ordered && dockRects.enumerated().allSatisfy{index,rect in

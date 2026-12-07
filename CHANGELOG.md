@@ -1,3 +1,9 @@
+# 2.1.23
+
+- App Manager: click a Bundle ID to copy its complete installed identifier, even if the row is truncated. Right-click a row for View Bundle ID and Copy Bundle ID. Full IDs are selectable and wrap in a separate dialog; row actions bind to the exact device, bundle and version, not selection. No new columns or changes to app data.
+- Redesign the top mirroring toolbar with matching resolution-independent rounded outline icons, light/dark-aware tiles, clear pin/capture states, and a smaller matching Update glyph. Keep all existing actions, button widths, alignment, spacing and window dimensions. Preserve the clipboard, IPA installer, and optimized rename behavior.
+- Add native UI smoke checks for exact row targeting, full-length clipboard text, view layout, and toolbar alignment at all existing test window sizes. Native compilation and actual UI interaction require macOS CI.
+
 # 2.1.22
 
 - Speed up managed Rename & Install: reuse the original Apple-issued unexpired provisioning profile read from the connected iPhone before scanning the Xcode cache or requesting provisioning. Validate the CMS, exact app/team/key, grants and non-decreasing expiry before signing and recheck against the installed profile before USB installation. Fail early if the original Keychain identity is unavailable.
