@@ -61,6 +61,9 @@ private final class MirrorStatusChip:MirrorSurface {
         addSubview(dot);addSubview(text)
     }
     required init?(coder:NSCoder){fatalError("init(coder:) not supported")}
+    override func setFrameSize(_ newSize:NSSize){
+        super.setFrameSize(newSize);needsLayout=true
+    }
     override func layout(){
         super.layout()
         let compact=bounds.width<MirrorWindowLayout.headerStatusTextThreshold
@@ -68,6 +71,34 @@ private final class MirrorStatusChip:MirrorSurface {
         let x:CGFloat=compact ? floor((bounds.width-7)/2):6
         dot.frame=NSRect(x:x,y:floor((bounds.height-7)/2),width:7,height:7)
         text.frame=NSRect(x:17,y:floor((bounds.height-16)/2),width:max(0,bounds.width-23),height:16)
+    }
+}
+
+// The outer header participates in Auto Layout, but its children are
+// positioned inside its assigned bounds. In particular, the full status chip
+// must not impose a preferred/minimum window width through nested constraints.
+private final class MirrorHeaderView:NSView {
+    private let status:MirrorStatusChip, actions:[NSButton]
+    init(status:MirrorStatusChip,actions:[NSButton]){
+        self.status=status;self.actions=actions
+        super.init(frame:.zero)
+        for view in [status as NSView]+actions.map({$0 as NSView}) {
+            view.translatesAutoresizingMaskIntoConstraints=true
+            view.autoresizingMask=[]
+            addSubview(view)
+        }
+    }
+    required init?(coder:NSCoder){fatalError("init(coder:) not supported")}
+    override func setFrameSize(_ newSize:NSSize){
+        super.setFrameSize(newSize);needsLayout=true
+    }
+    override func layout(){
+        super.layout()
+        guard let frames=MirrorWindowLayout.headerFrames(in:bounds),frames.actions.count==actions.count else{return}
+        if status.frame != frames.status {status.frame=frames.status}
+        for (button,frame) in zip(actions,frames.actions) {
+            if button.frame != frame {button.frame=frame}
+        }
     }
 }
 
@@ -450,7 +481,7 @@ private final class MirrorPhoneStage:NSView {
             ?? fallback.flatMap{NSImage(systemSymbolName:$0,accessibilityDescription:title)}
         return image.flatMap{$0.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:14,weight:.medium,scale:.medium)) ?? $0}
     }
-    private func iconButton(_ title:String,_ symbol:String,_ action:Selector,_ id:String="",size:CGFloat=28,fallback:String?=nil,glyphSize:CGFloat=18)->MirrorToolButton {
+    private func iconButton(_ title:String,_ symbol:String,_ action:Selector,_ id:String="",size:CGFloat=28,fallback:String?=nil,glyphSize:CGFloat=18,manualLayout:Bool=false)->MirrorToolButton {
         let b=MirrorToolButton(title:"",target:self,action:action)
         b.isBordered=false;b.bezelStyle = .regularSquare;b.controlSize = .regular;b.wantsLayer=true
         b.refusesFirstResponder=true;b.setButtonType(.momentaryChange)
@@ -461,8 +492,12 @@ private final class MirrorPhoneStage:NSView {
             b.imagePosition = .imageOnly
         } else {b.title=String(title.prefix(1))}
         b.contentTintColor = .labelColor
-        b.translatesAutoresizingMaskIntoConstraints=false
-        NSLayoutConstraint.activate([b.widthAnchor.constraint(equalToConstant:size),b.heightAnchor.constraint(equalToConstant:size)])
+        b.translatesAutoresizingMaskIntoConstraints=manualLayout
+        if manualLayout {
+            b.frame=NSRect(x:0,y:0,width:size,height:size)
+        } else {
+            NSLayoutConstraint.activate([b.widthAnchor.constraint(equalToConstant:size),b.heightAnchor.constraint(equalToConstant:size)])
+        }
         return b
     }
     private func quickButton(_ title:String,_ symbol:String,_ action:Selector,_ id:String,_ tip:String)->NSButton {
@@ -542,13 +577,13 @@ private final class MirrorPhoneStage:NSView {
         statusChip=chip
         chip.translatesAutoresizingMaskIntoConstraints=false
         chip.toolTip="Connecting";chip.setAccessibilityLabel("Connection status: Connecting")
-        let retry=iconButton("Reconnect","arrow.clockwise",#selector(reconnect(_:)),"reconnect",size:MirrorWindowLayout.headerButtonSize,glyphSize:MirrorWindowLayout.headerGlyphSize)
-        let capture=iconButton("Capture screenshot (⌘⇧S)","camera.fill",#selector(captureScreenshot(_:)),"capture",size:MirrorWindowLayout.headerButtonSize,fallback:"camera",glyphSize:MirrorWindowLayout.headerGlyphSize)
+        let retry=iconButton("Reconnect","arrow.clockwise",#selector(reconnect(_:)),"reconnect",size:MirrorWindowLayout.headerButtonSize,glyphSize:MirrorWindowLayout.headerGlyphSize,manualLayout:true)
+        let capture=iconButton("Capture screenshot (⌘⇧S)","camera.fill",#selector(captureScreenshot(_:)),"capture",size:MirrorWindowLayout.headerButtonSize,fallback:"camera",glyphSize:MirrorWindowLayout.headerGlyphSize,manualLayout:true)
         capture.primary=true;captureButton=capture
-        managerButton=iconButton("App Manager (⌘⇧A)","square.grid.2x2",#selector(showDeviceManager(_:)),"manager",size:MirrorWindowLayout.headerButtonSize,glyphSize:MirrorWindowLayout.headerGlyphSize)
+        managerButton=iconButton("App Manager (⌘⇧A)","square.grid.2x2",#selector(showDeviceManager(_:)),"manager",size:MirrorWindowLayout.headerButtonSize,glyphSize:MirrorWindowLayout.headerGlyphSize,manualLayout:true)
         managerButton.contentTintColor = .labelColor
-        ipaButton=iconButton("IPA Installer (⌘⇧I)","shippingbox",#selector(showIPAInstaller(_:)),"ipa",size:MirrorWindowLayout.headerButtonSize,glyphSize:MirrorWindowLayout.headerGlyphSize)
-        pinButton=iconButton("Keep window on top","pin",#selector(togglePin(_:)),"pin",size:MirrorWindowLayout.headerButtonSize,glyphSize:MirrorWindowLayout.headerGlyphSize)
+        ipaButton=iconButton("IPA Installer (⌘⇧I)","shippingbox",#selector(showIPAInstaller(_:)),"ipa",size:MirrorWindowLayout.headerButtonSize,glyphSize:MirrorWindowLayout.headerGlyphSize,manualLayout:true)
+        pinButton=iconButton("Keep window on top","pin",#selector(togglePin(_:)),"pin",size:MirrorWindowLayout.headerButtonSize,glyphSize:MirrorWindowLayout.headerGlyphSize,manualLayout:true)
         for button in [retry,capture,pinButton!,ipaButton!,managerButton!] {
             (button as? MirrorToolButton)?.headerTile=true
         }
@@ -564,30 +599,9 @@ private final class MirrorPhoneStage:NSView {
         // Keep the icon and title centered as a single unit, including while checking/updating.
         updateButton.imageHugsTitle=true;updateButton.alignment = .center
         updateButton.toolTip="Check GitHub for a new version"
-        updateButton.translatesAutoresizingMaskIntoConstraints=false
-        NSLayoutConstraint.activate([updateButton.widthAnchor.constraint(equalToConstant:MirrorWindowLayout.headerUpdateWidth),updateButton.heightAnchor.constraint(equalToConstant:26)])
-        let actions=NSStackView(views:[retry,capture,pinButton,ipaButton,managerButton,updateButton])
-        actions.orientation = .horizontal;actions.alignment = .centerY;actions.spacing=MirrorWindowLayout.headerSpacing
-        actions.translatesAutoresizingMaskIntoConstraints=false
-        // The action stack has a fixed width, independent of status text.
-        let header=NSView();header.translatesAutoresizingMaskIntoConstraints=false
-        header.addSubview(chip);header.addSubview(actions)
-        let preferredStatus=chip.widthAnchor.constraint(equalToConstant:MirrorWindowLayout.headerStatusPreferred)
-        preferredStatus.priority = .defaultHigh
-        NSLayoutConstraint.activate([
-            header.heightAnchor.constraint(equalToConstant:28),
-            actions.trailingAnchor.constraint(equalTo:header.trailingAnchor),
-            actions.centerYAnchor.constraint(equalTo:header.centerYAnchor),
-            actions.widthAnchor.constraint(equalToConstant:MirrorWindowLayout.headerActionsWidth),
-            actions.heightAnchor.constraint(equalToConstant:26),
-            chip.leadingAnchor.constraint(equalTo:header.leadingAnchor),
-            chip.centerYAnchor.constraint(equalTo:header.centerYAnchor),
-            chip.heightAnchor.constraint(equalToConstant:24),
-            chip.widthAnchor.constraint(greaterThanOrEqualToConstant:MirrorWindowLayout.headerStatusMinimum),
-            chip.widthAnchor.constraint(lessThanOrEqualToConstant:MirrorWindowLayout.headerStatusPreferred),
-            chip.trailingAnchor.constraint(lessThanOrEqualTo:actions.leadingAnchor,constant:-MirrorWindowLayout.headerStatusGap),
-            preferredStatus
-        ])
+        let header=MirrorHeaderView(status:chip,actions:[retry,capture,pinButton,ipaButton,managerButton,updateButton])
+        header.translatesAutoresizingMaskIntoConstraints=false
+        header.heightAnchor.constraint(equalToConstant:28).isActive=true
 
         let home=iconButton("Home","house.fill",#selector(hardware(_:)),"home",size:MirrorWindowLayout.homeButtonSize,fallback:"house")
         home.circular=true;home.primary=true;home.contentTintColor = .labelColor
@@ -1499,7 +1513,8 @@ private final class MirrorPhoneStage:NSView {
         test("recovering-shows-standby",!phoneStage.standby.isHidden && !phone.showsVideo && phone.displayLayer.superlayer?.isHidden==true)
         test("recovering-disables-device-controls",controlButtons.allSatisfy{!$0.isEnabled})
         test("recovering-cancels-capture",!captureButton.isEnabled && !captureBusy && captureTask==nil)
-        let sizes=[MirrorWindowLayout.minimumSize,MirrorWindowLayout.defaultSize,NSSize(width:420,height:740),NSSize(width:800,height:600)]
+        // Shrink, cross the status threshold in both directions, then grow.
+        let sizes=[MirrorWindowLayout.minimumSize,NSSize(width:266,height:440),NSSize(width:287,height:480),NSSize(width:288,height:480),MirrorWindowLayout.defaultSize,NSSize(width:420,height:740),NSSize(width:800,height:600),MirrorWindowLayout.minimumSize]
         for appearance in [NSAppearance.Name.aqua,.darkAqua] {
             root.appearance=NSAppearance(named:appearance)
             for size in sizes {
@@ -1507,6 +1522,12 @@ private final class MirrorPhoneStage:NSView {
                 phoneStage.layoutSubtreeIfNeeded();phone.layoutSubtreeIfNeeded();phoneStage.standby.layoutSubtreeIfNeeded()
                 let label="\(appearance.rawValue)-\(Int(size.width))x\(Int(size.height))"
                 let allowed=root.convert(window.contentLayoutRect,from:nil).insetBy(dx:-1,dy:-1)
+                let actual=window.contentRect(forFrameRect:window.frame).size
+                let actualFits=abs(actual.width-size.width)<1 && abs(actual.height-size.height)<1 && abs(root.bounds.width-actual.width)<1
+                if !actualFits {
+                    print("DETAIL ui/\(label) requested=\(NSStringFromSize(size)) actual=\(NSStringFromSize(actual)) root=\(NSStringFromRect(root.bounds)) allowed=\(NSStringFromRect(allowed))")
+                }
+                test("\(label)-window-and-root-size",actualFits)
                 test("\(label)-rounded-exterior",root.layer?.cornerRadius == MirrorWindowFrame.radius && root.layer?.masksToBounds == false)
                 test("\(label)-video-fits",phone.bounds.width>0 && phone.bounds.height>=149 && allowed.contains(phone.convert(phone.bounds,to:root)))
                 let screen=phoneStage.screenRect,shell=phoneStage.shell.frame
@@ -1516,7 +1537,12 @@ private final class MirrorPhoneStage:NSView {
                 test("\(label)-standby-layer-visibility",!phoneStage.standby.isHidden && phone.displayLayer.superlayer?.isHidden==true)
                 let buttons=chromeButtons
                 let videoRect=phone.convert(phone.bounds,to:root)
-                test("\(label)-buttons-fit",buttons.allSatisfy{ $0.window === window && $0.bounds.width>0 && $0.bounds.height>0 && allowed.contains($0.convert($0.bounds,to:root)) })
+                let outside=buttons.filter{ $0.window !== window || $0.bounds.width<=0 || $0.bounds.height<=0 || !allowed.contains($0.convert($0.bounds,to:root)) }
+                if !outside.isEmpty || !allowed.contains(videoRect) {
+                    print("DETAIL ui/\(label) root=\(NSStringFromRect(root.bounds)) allowed=\(NSStringFromRect(allowed)) video=\(NSStringFromRect(videoRect))")
+                    for button in outside {print("DETAIL ui/\(label) outside=\(button.identifier?.rawValue ?? button.title) frame=\(NSStringFromRect(button.convert(button.bounds,to:root)))")}
+                }
+                test("\(label)-buttons-fit",outside.isEmpty)
                 let overlaps=buttons.filter{ $0.convert($0.bounds,to:root).intersects(videoRect) }
                 for button in overlaps {
                     print("DETAIL ui/\(label) control=\(button.toolTip ?? button.title) frame=\(NSStringFromRect(button.convert(button.bounds,to:root))) video=\(NSStringFromRect(videoRect))")
@@ -1532,6 +1558,9 @@ private final class MirrorPhoneStage:NSView {
                 } && actionRects.allSatisfy{abs($0.midY-updateRect.midY)<0.5})
                 test("\(label)-header-status-does-not-squeeze-actions",chipRect.width>=MirrorWindowLayout.headerStatusMinimum-0.5 && headerRects.first.map{$0.minX-chipRect.maxX>=MirrorWindowLayout.headerStatusGap-0.5}==true && allowed.contains(chipRect))
                 test("\(label)-header-status-responsive",statusLabel.isHidden==(chipRect.width<MirrorWindowLayout.headerStatusTextThreshold) && statusChip.bounds.contains(statusDot.frame) && (statusLabel.isHidden || statusChip.bounds.contains(statusLabel.frame)))
+                let availableStatus=size.width-2*MirrorWindowLayout.headerSidePadding-MirrorWindowLayout.headerActionsWidth-MirrorWindowLayout.headerStatusGap
+                let expectedStatus=availableStatus<MirrorWindowLayout.headerStatusTextThreshold ? MirrorWindowLayout.headerStatusMinimum:min(MirrorWindowLayout.headerStatusPreferred,availableStatus)
+                test("\(label)-header-exact-status-width",abs(chipRect.width-expectedStatus)<0.5 && statusLabel.isHidden==(availableStatus<MirrorWindowLayout.headerStatusTextThreshold))
                 test("\(label)-header-icons-aligned",headerRects.count==5 && headerRects.allSatisfy{rect in
                     abs(rect.width-MirrorWindowLayout.headerButtonSize)<0.5 && abs(rect.height-MirrorWindowLayout.headerButtonSize)<0.5 && abs(rect.midY-headerRects[0].midY)<0.5
                 } && zip(headerRects,headerRects.dropFirst()).allSatisfy{abs($0.1.minX-$0.0.maxX-MirrorWindowLayout.headerSpacing)<1})

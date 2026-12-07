@@ -342,6 +342,23 @@ test("phone-stage/slim-frame") {
     try expect(MirrorWindowLayout.headerActionsWidth+MirrorWindowLayout.headerStatusPreferred+MirrorWindowLayout.headerStatusGap+2*MirrorWindowLayout.headerSidePadding<=MirrorWindowLayout.defaultSize.width,"full status fits default portrait")
     try expect(MirrorWindowLayout.headerStatusMinimum<MirrorWindowLayout.headerStatusTextThreshold && MirrorWindowLayout.headerStatusTextThreshold<=MirrorWindowLayout.headerStatusPreferred,"compact status threshold")
 }
+test("window-layout/header-contained-at-every-width") {
+    for width in 265...900 {
+        let header=CGRect(x:MirrorWindowLayout.headerSidePadding,y:40,width:CGFloat(width)-2*MirrorWindowLayout.headerSidePadding,height:28)
+        guard let frames=MirrorWindowLayout.headerFrames(in:header) else{throw TestFailure(description:"missing header at \(width)")}
+        try expect(frames.actions.count==6 && header.contains(frames.status) && frames.actions.allSatisfy{header.contains($0)},"header escaped at \(width)")
+        try expect(frames.actions[0].minX-frames.status.maxX>=MirrorWindowLayout.headerStatusGap,"status overlaps action")
+        for (left,right) in zip(frames.actions,frames.actions.dropFirst()) {
+            try expect(right.minX-left.maxX==MirrorWindowLayout.headerSpacing,"changed action gap")
+        }
+        try expect(frames.actions.allSatisfy{$0.midY==header.midY} && frames.actions.last!.maxX==header.maxX,"misaligned action row")
+        let available=header.width-MirrorWindowLayout.headerActionsWidth-MirrorWindowLayout.headerStatusGap
+        let expected=available<MirrorWindowLayout.headerStatusTextThreshold ? MirrorWindowLayout.headerStatusMinimum:min(available,MirrorWindowLayout.headerStatusPreferred)
+        try expect(frames.status.width==expected,"incorrect responsive status")
+    }
+    try expect(MirrorWindowLayout.headerFrames(in:.zero)==nil,"zero rectangle accepted")
+    try expect(MirrorWindowLayout.headerFrames(in:CGRect(x:0,y:0,width:100,height:28))==nil,"too narrow rectangle accepted")
+}
 test("window-layout/fit-actual-stage") {
     let size=CGSize(width:1248,height:2704),height:CGFloat=620
     guard let width=MirrorWindowLayout.fittedWidth(stageHeight:height,size:size,visibleWidth:1440) else{throw TestFailure(description:"fit unavailable")}

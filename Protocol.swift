@@ -105,6 +105,22 @@ struct MirrorWindowLayout {
     static let headerActionsWidth:CGFloat=5*headerButtonSize+headerUpdateWidth+5*headerSpacing
     static let headerMinimumWidth:CGFloat=2*headerSidePadding+headerStatusMinimum+headerStatusGap+headerActionsWidth
     static let quickButtonWidth:CGFloat=78
+    // Layout the header inside an already assigned rectangle. No preferred
+    // status width or child intrinsic size may enlarge the outer window.
+    static func headerFrames(in bounds:CGRect)->(status:CGRect,actions:[CGRect])? {
+        let available=bounds.width-headerActionsWidth-headerStatusGap
+        guard bounds.origin.x.isFinite,bounds.origin.y.isFinite,
+              bounds.width.isFinite,bounds.height.isFinite,
+              available>=headerStatusMinimum,bounds.height>=26 else{return nil}
+        let statusWidth=available<headerStatusTextThreshold ? headerStatusMinimum:min(headerStatusPreferred,available)
+        let status=CGRect(x:bounds.minX,y:bounds.midY-12,width:statusWidth,height:24)
+        let start=bounds.maxX-headerActionsWidth
+        let icons=(0..<5).map { index in
+            CGRect(x:start+CGFloat(index)*(headerButtonSize+headerSpacing),y:bounds.midY-headerButtonSize/2,width:headerButtonSize,height:headerButtonSize)
+        }
+        let update=CGRect(x:bounds.maxX-headerUpdateWidth,y:bounds.midY-13,width:headerUpdateWidth,height:26)
+        return (status,icons+[update])
+    }
     static func preferredSize(visible:CGSize)->CGSize {
         let w=visible.width.isFinite && visible.width>0 ? visible.width-24:defaultSize.width
         let h=visible.height.isFinite && visible.height>0 ? visible.height-74:defaultSize.height
