@@ -98,6 +98,10 @@ struct ManagerMetricSummary {
 
 // Fit the three reference-style cards into the existing 644-point list area.
 struct ManagerMetricLayout {
+    static let baseHeight:CGFloat=650, maximumHeight:CGFloat=750
+    static func preferredHeight(availableHeight:CGFloat)->CGFloat {
+        min(maximumHeight,max(baseHeight,floor(availableHeight-56)))
+    }
     static let cardWidth:CGFloat=208,cardHeight:CGFloat=112,gap:CGFloat=10
     static let firstX:CGFloat=278,rowY:CGFloat=446
     static let searchFrame=CGRect(x:278,y:378,width:644,height:28)
@@ -656,7 +660,7 @@ private struct ManagerEvent: Decodable {
         let mark=symbol("square.stack.3d.up.fill",NSRect(x:21,y:594,width:36,height:38),size:25)
         mark.contentTintColor = .systemBlue;root.addSubview(mark)
         label(title,NSRect(x:67,y:606,width:450,height:33),28,weight:.semibold)
-        root.addSubview(title);_ = caption("Installed apps · renewal · device diagnostics",NSRect(x:68,y:586,width:460,height:18),in:root)
+        root.addSubview(title);let subtitle=caption("Installed apps · renewal · device diagnostics",NSRect(x:68,y:586,width:460,height:18),in:root)
         refreshButton=button("Refresh",NSRect(x:824,y:602,width:116,height:32),#selector(refreshAction(_:)),icon:"arrow.clockwise")
 
         let card=ManagerCard(frame:NSRect(x:20,y:426,width:224,height:148))
@@ -731,6 +735,13 @@ private struct ManagerEvent: Decodable {
         (removeButton as? ManagerActionButton)?.managerStyle = .danger
         for v in [refreshButton!,appInfoCard,countLabel,filter,search,scroll,emptyList,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,status,progress,managerErrorButton!,removeButton!,doneButton!] as [NSView] {root.addSubview(v)}
         appWorkspaceViews += [countLabel,filter,search,scroll,emptyList,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus]
+        // Keep the original 960 x 650 layout as the baseline. Extra vertical
+        // space belongs to the table, not larger text, buttons or metric cards.
+        root.autoresizesSubviews=true
+        let topViews:[NSView]=[mark,title,subtitle,refreshButton!,card,appInfoCard,tools,listTitle,countLabel,filter,search]
+        for v in topViews+metricCards.map({$0 as NSView}) {v.autoresizingMask = [.minYMargin]}
+        listCard.autoresizingMask = [.height];scroll.autoresizingMask = [.height]
+        emptyList.autoresizingMask = [.minYMargin,.maxYMargin]
         makeInstallerPanel()
         table.dataSource=self;table.delegate=self
         table.menuForRow={[weak self] row in
@@ -882,7 +893,12 @@ private struct ManagerEvent: Decodable {
     }
     @discardableResult func show(in window:NSWindow,installer:Bool=false)->Bool {
         guard !busy,window.attachedSheet==nil else{return false}
-        installerMode=installer;parent=window;syncControls();window.beginSheet(activeSheet,completionHandler:nil);refresh()
+        installerMode=installer;parent=window
+        if !installer {
+            let available=(window.screen ?? NSScreen.main)?.visibleFrame.height ?? ManagerMetricLayout.baseHeight
+            panel.setContentSize(NSSize(width:960,height:ManagerMetricLayout.preferredHeight(availableHeight:available)))
+        }
+        syncControls();window.beginSheet(activeSheet,completionHandler:nil);refresh()
         batteryTimer?.invalidate()
         if !installer {
             let timer=Timer(timeInterval:60,repeats:true){[weak self] _ in DispatchQueue.main.async{self?.pollBattery()}}
@@ -1306,14 +1322,15 @@ private struct ManagerEvent: Decodable {
         let pane=ManagerCard(frame:NSRect(x:260,y:64,width:680,height:510))
         let title=NSTextField(labelWithString:"Performance Monitor")
         label(title,NSRect(x:18,y:458,width:390,height:28),21,weight:.semibold);pane.addSubview(title)
-        _ = caption("Live iPhone process telemetry · CPU % of one core · RAM footprint",NSRect(x:18,y:437,width:644,height:18),in:pane)
+        let subtitle=caption("Live iPhone process telemetry · CPU % of one core · RAM footprint",NSRect(x:18,y:437,width:644,height:18),in:pane)
         let back=button("Back to Apps",NSRect(x:528,y:458,width:134,height:30),#selector(backToApps(_:)),icon:"chevron.left")
         pane.addSubview(back)
+        for v in [title,subtitle,back] as [NSView] {v.autoresizingMask = [.minYMargin]}
         for (index,item) in [("Top CPU",perfCPU),("Highest RAM",perfRAM),("Processes shown",perfCount)].enumerated() {
             let card=ManagerCard(frame:NSRect(x:18+index*216,y:357,width:212,height:66))
             _ = caption(item.0,NSRect(x:12,y:42,width:188,height:15),in:card)
             label(item.1,NSRect(x:12,y:9,width:188,height:28),20,weight:.semibold);card.addSubview(item.1);pane.addSubview(card)
-            item.1.stringValue="—";item.1.toolTip=nil
+            item.1.stringValue="—";item.1.toolTip=nil;card.autoresizingMask = [.minYMargin]
         }
         let scroll=NSScrollView(frame:NSRect(x:18,y:54,width:644,height:291))
         scroll.hasVerticalScroller=true;scroll.autohidesScrollers=true;scroll.borderType = .noBorder;scroll.drawsBackground=false
@@ -1324,6 +1341,9 @@ private struct ManagerEvent: Decodable {
         }
         performanceRows=[];performanceTable=list;list.dataSource=self;list.delegate=self;scroll.documentView=list;pane.addSubview(scroll)
         label(perfStatus,NSRect(x:18,y:17,width:644,height:22),11,secondary:true);perfStatus.stringValue="Waiting for iPhone telemetry…";pane.addSubview(perfStatus)
+        pane.autoresizesSubviews=true;scroll.autoresizingMask = [.height]
+        pane.setFrameSize(NSSize(width:680,height:510+max(0,root.bounds.height-ManagerMetricLayout.baseHeight)))
+        pane.autoresizingMask = [.height]
         appWorkspaceViews.forEach{$0.isHidden=true};root.addSubview(pane);performancePane=pane;syncControls()
     }
     private func performanceCell(_ column:NSTableColumn?,row:Int)->NSView? {
@@ -1897,6 +1917,11 @@ private struct ManagerEvent: Decodable {
         guard let root=panel.contentView else{return checks+[("manager-layout",false)]}
         root.layoutSubtreeIfNeeded()
         checks.append(("manager-dashboard-size",root.bounds.width>=960 && root.bounds.height>=650))
+        let baselineSearch=search.frame,baselineCard=metricCards.first?.frame,baselineTable=table.enclosingScrollView?.frame,baselineDone=doneButton.frame
+        panel.setContentSize(NSSize(width:960,height:ManagerMetricLayout.maximumHeight));root.layoutSubtreeIfNeeded()
+        let delta=ManagerMetricLayout.maximumHeight-ManagerMetricLayout.baseHeight
+        checks.append(("manager-taller-table",baselineTable.map{old in table.enclosingScrollView?.frame == NSRect(x:old.minX,y:old.minY,width:old.width,height:old.height+delta)} ?? false))
+        checks.append(("manager-taller-preserves-chrome",search.frame==baselineSearch.offsetBy(dx:0,dy:delta) && metricCards.first?.frame==baselineCard?.offsetBy(dx:0,dy:delta) && doneButton.frame==baselineDone))
         checks.append(("manager-metrics-offline",metricCards.count==3 && metricCards.allSatisfy{$0.displayedValue=="—" && $0.displayedStatus=="Offline"}))
         for appearance in [NSAppearance.Name.aqua,.darkAqua] {
             root.appearance=NSAppearance(named:appearance);root.layoutSubtreeIfNeeded()
