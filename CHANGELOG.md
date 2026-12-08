@@ -1,3 +1,10 @@
+# 2.1.29
+
+- Rebuild the bottom control panel around eight evenly spaced, equal-sized icon buttons. Increase the outline glyphs from 18 to 22 points and expand the dock to the available window width with 8-point side margins, capped at 420 points. Keep the original action order and neutral circular Home emphasis, not an artificially offset center slot.
+- Give all eleven bottom controls visible hover and pressed states, a pointing-hand cursor, and a restrained 170 ms press animation that respects Reduce Motion. Preserve disabled and meaningful active states and Light/Dark Mode. Align the three quick shortcuts in equal-width cells; use Alerts on compact windows and Notifications where space allows.
+- Keep the existing header, phone aspect, minimum/default window dimensions, mini mode, App Manager, IPA Installer, and v2.1.28 warm reconnect logic. The dock grows from 64 to 70 points where height permits.
+- Add portable geometry tests across widths 265–900 and heights 64–70 points, state-feedback tests, and updated native AppKit smoke assertions. Physical pointer behavior and visual appearance still need macOS verification.
+
 # 2.1.28
 
 - Recover a verified USB detach with a fresh tunnel, fresh private loopback port/session token and new HEVC/HID state inside the same Python process. Avoid redundant DDI preparation on that path; fall back to the existing cold setup when the tunnel cannot be recovered safely. Keep the previously selected iPhone across automatic recovery; manual Reconnect can select another phone.
