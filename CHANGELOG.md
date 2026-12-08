@@ -1,5 +1,6 @@
 # 2.1.29
 
+- Fix an unreleased AppKit wide-window regression: a full-width dock host now centers the capped 420-point panel without constraining the root view. Keep the 800 × 600 smoke checks in both appearances, validate the root's width and height, and cover resizing across the 436-point cap threshold and back to compact windows.
 - Rebuild the bottom control panel around eight evenly spaced, equal-sized icon buttons. Increase the outline glyphs from 18 to 22 points and expand the dock to the available window width with 8-point side margins, capped at 420 points. Keep the original action order and neutral circular Home emphasis, not an artificially offset center slot.
 - Give all eleven bottom controls visible hover and pressed states, a pointing-hand cursor, and a restrained 170 ms press animation that respects Reduce Motion. Preserve disabled and meaningful active states and Light/Dark Mode. Align the three quick shortcuts in equal-width cells; use Alerts on compact windows and Notifications where space allows.
 - Keep the existing header, phone aspect, minimum/default window dimensions, mini mode, App Manager, IPA Installer, and v2.1.28 warm reconnect logic. The dock grows from 64 to 70 points where height permits.

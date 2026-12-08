@@ -412,6 +412,20 @@ test("phone-stage/slim-frame") {
     try expect(MirrorWindowLayout.headerActionsWidth+MirrorWindowLayout.headerStatusPreferred+MirrorWindowLayout.headerStatusGap+2*MirrorWindowLayout.headerSidePadding<=MirrorWindowLayout.defaultSize.width,"full status fits default portrait")
     try expect(MirrorWindowLayout.headerStatusMinimum<MirrorWindowLayout.headerStatusTextThreshold && MirrorWindowLayout.headerStatusTextThreshold<=MirrorWindowLayout.headerStatusPreferred,"compact status threshold")
 }
+test("window-layout/dock-panel-cap-is-local-to-host") {
+    for width in 265...900 {
+        for height in 64...70 {
+            let host=CGRect(x:7,y:11,width:CGFloat(width),height:CGFloat(height))
+            guard let panel=MirrorWindowLayout.dockPanelFrame(in:host) else{throw TestFailure(description:"missing dock panel at \(width)x\(height)")}
+            try expect(host.contains(panel) && panel.minY==host.minY && panel.height==host.height,"panel escaped host")
+            try expect(panel.width==min(420,CGFloat(width)-16),"panel width independent of root")
+            try expect(abs(panel.midX-host.midX)<0.0001 && panel.minX-host.minX>=8 && host.maxX-panel.maxX>=8,"center and margins")
+        }
+    }
+    try expect(MirrorWindowLayout.dockPanelFrame(in:CGRect(x:0,y:0,width:800,height:70))==CGRect(x:190,y:0,width:420,height:70),"800pt host must keep 190pt margins")
+    try expect(MirrorWindowLayout.dockPanelFrame(in:CGRect(x:0,y:0,width:264,height:70))==nil,"reject undersized host")
+    try expect(MirrorWindowLayout.dockPanelFrame(in:CGRect(x:0,y:0,width:800,height:63))==nil,"reject undersized height")
+}
 test("window-layout/dock-balanced-at-every-width-and_height") {
     for width in 265...900 {
         for height in 64...70 {
