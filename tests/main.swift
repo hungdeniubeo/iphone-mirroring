@@ -403,20 +403,50 @@ test("phone-stage/slim-frame") {
     let stage=CGRect(x:0,y:0,width:292,height:620)
     let screen=PhoneStageLayout.screen(in:stage)
     try expect(abs(screen.height-616)<0.000001 && screen.width>280,"preview should use available height")
-    try expect(MirrorWindowLayout.dockWidth+16==MirrorWindowLayout.minimumSize.width,"dock fits minimum width")
-    try expect(3*MirrorWindowLayout.quickButtonWidth+8<=MirrorWindowLayout.dockWidth,"quick buttons fit")
-    let offsets=MirrorWindowLayout.dockOffsets
-    try expect(offsets.count==8 && offsets[3]==0,"Home at exact center")
-    let halfWidths=offsets.indices.map{$0==3 ? MirrorWindowLayout.homeButtonSize/2:MirrorWindowLayout.dockButtonSize/2}
-    try expect(offsets.first! - halfWidths.first! == -MirrorWindowLayout.dockContentWidth/2 && offsets.last!+halfWidths.last! == MirrorWindowLayout.dockContentWidth/2,"balanced dock extents")
-    for i in 1..<offsets.count {
-        try expect(offsets[i]-halfWidths[i]>=offsets[i-1]+halfWidths[i-1]+2,"dock buttons do not overlap")
-    }
+    try expect(MirrorWindowLayout.dockPanelWidth(windowWidth:265)==249,"dock fits minimum width")
+    try expect(MirrorWindowLayout.dockPanelWidth(windowWidth:350)==334,"dock expands across portrait window")
+    try expect(MirrorWindowLayout.dockPanelWidth(windowWidth:800)==420,"dock capped in wide windows")
     try expect(MirrorWindowLayout.headerMinimumWidth<=MirrorWindowLayout.minimumSize.width,"header fits with screenshot and compact status")
     try expect(MirrorWindowLayout.headerMinimumWidth<=MirrorWindowLayout.landscapeMinimumSize.width,"header fits in landscape")
     try expect(MirrorWindowLayout.headerSpacing==6 && MirrorWindowLayout.headerGlyphSize<MirrorWindowLayout.headerButtonSize,"comfortable header gap and icon padding")
     try expect(MirrorWindowLayout.headerActionsWidth+MirrorWindowLayout.headerStatusPreferred+MirrorWindowLayout.headerStatusGap+2*MirrorWindowLayout.headerSidePadding<=MirrorWindowLayout.defaultSize.width,"full status fits default portrait")
     try expect(MirrorWindowLayout.headerStatusMinimum<MirrorWindowLayout.headerStatusTextThreshold && MirrorWindowLayout.headerStatusTextThreshold<=MirrorWindowLayout.headerStatusPreferred,"compact status threshold")
+}
+test("window-layout/dock-balanced-at-every-width-and_height") {
+    for width in 265...900 {
+        for height in 64...70 {
+            let panel=CGRect(x:0,y:0,width:MirrorWindowLayout.dockPanelWidth(windowWidth:CGFloat(width)),height:CGFloat(height))
+            guard let f=MirrorWindowLayout.lowerChromeFrames(in:panel) else{throw TestFailure(description:"missing dock at \(width)x\(height)")}
+            try expect(f.buttons.count==8 && f.quick.count==3,"all actions preserved")
+            try expect((f.buttons+f.quick+[f.divider]).allSatisfy{panel.contains($0)},"dock escaped panel")
+            try expect(f.buttons.allSatisfy{$0.width>=26 && $0.height>=26 && $0.width>=MirrorWindowLayout.dockGlyphSize+4},"glyph/hit target too small")
+            let pitch=(panel.width-12)/8
+            for (left,right) in zip(f.buttons,f.buttons.dropFirst()) {
+                try expect(abs(right.midX-left.midX-pitch)<0.0001 && right.minX-left.maxX>=2.999,"unequal or overlapping dock cells")
+            }
+            try expect(abs(f.buttons.first!.midX+f.buttons.last!.midX-2*panel.midX)<0.0001,"asymmetric dock")
+            try expect(f.buttons.allSatisfy{rect in rect.midY==f.buttons[0].midY && rect.maxY<=f.divider.minY && f.quick.allSatisfy{!rect.intersects($0)}},"vertical overlap")
+            try expect(f.quick.allSatisfy{$0.minY>=f.divider.maxY} && abs(f.quick[1].midX-panel.midX)<0.0001,"quick row alignment")
+            for (left,right) in zip(f.quick,f.quick.dropFirst()) {
+                try expect(abs(right.minX-left.maxX-3)<0.0001,"quick row spacing")
+            }
+        }
+    }
+    let narrow=MirrorWindowLayout.lowerChromeFrames(in:CGRect(x:0,y:0,width:249,height:70))!
+    let normal=MirrorWindowLayout.lowerChromeFrames(in:CGRect(x:0,y:0,width:334,height:70))!
+    try expect(!narrow.fullNotificationTitle && normal.fullNotificationTitle,"responsive Notifications title")
+    try expect(normal.buttons[0].width>narrow.buttons[0].width && normal.buttons[0].width>30,"larger normal dock targets")
+    try expect(MirrorWindowLayout.lowerChromeFrames(in:CGRect(x:0,y:0,width:200,height:70))==nil,"reject undersized panel")
+}
+test("dock-feedback/hover-press-active-disabled") {
+    for selected in [false,true] {for primary in [false,true] {
+        let idle=DockFeedback.make(enabled:true,hovered:false,pressed:false,selected:selected,primary:primary)
+        let hover=DockFeedback.make(enabled:true,hovered:true,pressed:false,selected:selected,primary:primary)
+        let press=DockFeedback.make(enabled:true,hovered:true,pressed:true,selected:selected,primary:primary)
+        let disabled=DockFeedback.make(enabled:false,hovered:true,pressed:true,selected:selected,primary:primary)
+        try expect(hover.fill>idle.fill && press.fill>hover.fill && disabled.fill<hover.fill,"distinct visual states")
+        try expect(disabled==DockFeedback.make(enabled:false,hovered:false,pressed:false,selected:selected,primary:primary),"no hover feedback when disabled")
+    }}
 }
 test("window-layout/header-contained-at-every-width") {
     for width in 265...900 {
