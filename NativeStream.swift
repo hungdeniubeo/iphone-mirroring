@@ -496,11 +496,12 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
         recordingAudio?.stop();recordingAudio=nil
         recorder?.finish(reason);recorder=nil
     }
-    func stop() { queue.sync { [self] in
+    func stop(preserveImage:Bool=false) { queue.sync { [self] in
         finishRecording("USB stream closed")
         running=false;generation+=1;firstDeadline?.cancel();firstDeadline=nil;configTask?.cancel();pliTask?.cancel();pliTask=nil;task?.cancel();task=nil
         lastRecordAt=nil;pausedSince=nil;recoverySince=nil;keyRequests=0
-        statsTimer?.cancel();statsTimer=nil;pending.removeAll();parser.reset();resetPerformance();session.invalidateAndCancel();layer.flushAndRemoveImage()
+        statsTimer?.cancel();statsTimer=nil;pending.removeAll();parser.reset();resetPerformance();session.invalidateAndCancel()
+        if preserveImage {layer.flush()} else {layer.flushAndRemoveImage()}
     } }
     private func startStats() {
         let timer=DispatchSource.makeTimerSource(queue:queue)

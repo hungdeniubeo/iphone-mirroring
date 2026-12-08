@@ -391,11 +391,13 @@ private final class MirrorPhoneStage:NSView {
     private let shortcutPreference="iPhoneMirror.shortcuts.v1"
     private var nativeAudio:NativeAudio?, audioEpoch=0,lowLatencyMode=false
     private var chromeViews=[NSView](), normalStageConstraints=[NSLayoutConstraint](), miniStageConstraints=[NSLayoutConstraint]()
-    private struct SetupStatus:Decodable {let state:String;let message:String;let port:Int?}
+    private struct SetupStatus:Decodable {let state:String;let message:String;let port:Int?;let session:String?}
     private var setupDirectory:URL?, setupTimer:Timer?, lastSetup:SetupStatus?
     private var restartRequested=false,restartImmediate=false
     private var bridgeRecovery=USBRecoveryBudget(),restartWork:DispatchWorkItem?
-    private var bridgeEmbedded=false
+    private var bridgeEmbedded=false,bridgeWarmMode=false,legacyFallback=false,restartManual=false
+    private var expectedUSBTarget:String?,activeSession:String?,warmLossSession:String?
+    private var warmLossAt:TimeInterval?,warmAckAt:TimeInterval?,clientGeneration=0,holdLastFrame=false
     private var streamRecoveryCount=0,bridgeRestartCount=0,lastRecoveryReason="None"
     private var liveActivity:NSObjectProtocol?
     private var inputHandshakeTask:URLSessionDataTask?,inputHandshakeEpoch=0
@@ -545,7 +547,8 @@ private final class MirrorPhoneStage:NSView {
         case "Connecting":hint="Unlock your iPhone and follow any prompts."
         default:hint="Check USB and click Reconnect."
         }
-        phoneStage.setLive(ready,title:statusLabel.stringValue,subtitle:hint,detail:text)
+        if ready || statusLabel.stringValue=="Setup required" || statusLabel.stringValue=="Developer Mode required" {holdLastFrame=false}
+        phoneStage.setLive(ready || holdLastFrame,title:statusLabel.stringValue,subtitle:hint,detail:text)
     }
     private func setClipStatus(_ text:String) {
         let activePrefix=recording ? "● REC · ":(phone?.recordingTouches==true ? "● Touch REC · ":"")
@@ -1147,16 +1150,76 @@ private final class MirrorPhoneStage:NSView {
     private func clearSetup() {
         setupTimer?.invalidate();setupTimer=nil
         if let dir=setupDirectory {try? FileManager.default.removeItem(at:dir)}
-        setupDirectory=nil;lastSetup=nil
+        setupDirectory=nil;lastSetup=nil;activeSession=nil;warmLossSession=nil;warmLossAt=nil;warmAckAt=nil
+    }
+    private func rememberUSBTarget() {
+        guard let path=setupDirectory?.appendingPathComponent("target"),
+              let data=try? Data(contentsOf:path),data.count<=128,
+              let value=String(data:data,encoding:.utf8),!value.isEmpty,
+              value.utf8.allSatisfy({(48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0==45}) else{return}
+        expectedUSBTarget=value
+    }
+    private func validSession(_ value:String)->Bool {
+        value.utf8.count==32 && value.utf8.allSatisfy{(48...57).contains($0) || (97...102).contains($0)}
+    }
+    private func dropBridgeClient(preserveImage:Bool) {
+        // Old callback generations, URL requests and gestures cannot cross
+        // the next private HTTP listener, even if the OS reuses its port.
+        clientGeneration+=1;cancelInputHandshake();setLiveActivity(false)
+        bridgeRecovery.unavailable(at:ProcessInfo.processInfo.systemUptime)
+        phone.stopInputLocally();pump?.reset();clipboard?.setConnected(false);connected=false;setControls(false)
+        stream?.stop(preserveImage:preserveImage);api?.stop()
+        phone.pump=nil;phone.clipboard=nil;stream=nil;api=nil;pump=nil;clipboard=nil;activeSession=nil
+    }
+    private func beginWarmLoss(_ session:String) {
+        guard warmLossSession != session else{return}
+        warmLossSession=session;warmLossAt=ProcessInfo.processInfo.systemUptime;warmAckAt=nil
+        lastRecoveryReason="USB device or tunnel disconnected";streamRecoveryCount+=1
+        holdLastFrame=holdLastFrame || connected
+        rememberUSBTarget()
+        dropBridgeClient(preserveImage:holdLastFrame)
+        setStatus("Reconnecting USB iPhone…")
     }
     private func pollSetup(_ generation:Int) {
         guard !closing,!restartRequested,bridgeGeneration==generation,let next=readSetup() else{return}
-        if lastSetup?.state==next.state && lastSetup?.message==next.message && lastSetup?.port==next.port{return}
-        lastSetup=next;setStatus(next.message)
-        if next.state=="stream",let port=next.port,(1024...65535).contains(port),api==nil {
-            connectBridgeClient(port:port,generation:generation)
-        }else if next.state=="usb-lost" {
-            requestBridgeRestart("USB device or tunnel disconnected",confirmedLoss:true)
+        let changed=lastSetup?.state != next.state || lastSetup?.message != next.message || lastSetup?.port != next.port || lastSetup?.session != next.session
+        lastSetup=next
+        if next.state=="usb-lost" {
+            if bridgeWarmMode,let session=next.session,validSession(session) {
+                beginWarmLoss(session)
+                // Fence all old input before allowing Python to open the next
+                // tunnel. Never interrupt an active IPA/device operation.
+                if deviceManager?.isDeviceOperationRunning==true {
+                    setStatus("Waiting for the device operation before reconnecting…")
+                    return
+                }
+                let now=ProcessInfo.processInfo.systemUptime
+                if warmAckAt==nil,let path=setupDirectory?.appendingPathComponent("resume") {
+                    do {try Data(session.utf8).write(to:path,options:.atomic);warmAckAt=now;setStatus("Reconnecting USB iPhone…")}
+                    catch {requestBridgeRestart("Cannot acknowledge USB recovery",confirmedLoss:true)}
+                }else if let since=warmAckAt,now-since>=10 {
+                    requestBridgeRestart("USB tunnel cleanup timed out",confirmedLoss:true)
+                }
+            }else if changed {requestBridgeRestart("USB device or tunnel disconnected",confirmedLoss:true)}
+            return
+        }
+        if !changed {
+            // A wire-level disconnect can arrive before the status file. If
+            // the bridge never acknowledges it, fall back to a full restart.
+            if warmAckAt==nil,let since=warmLossAt,ProcessInfo.processInfo.systemUptime-since>=10,
+               deviceManager?.isDeviceOperationRunning != true {
+                requestBridgeRestart("USB loss status timed out",confirmedLoss:true)
+            }
+            return
+        }
+        warmLossSession=nil;warmLossAt=nil;warmAckAt=nil
+        setStatus(next.message)
+        if next.state=="stream",let port=next.port,(1024...65535).contains(port) {
+            if bridgeWarmMode {
+                guard let session=next.session,validSession(session) else{requestBridgeRestart("Invalid USB session");return}
+                if api != nil && activeSession != session {dropBridgeClient(preserveImage:holdLastFrame)}
+            }
+            if api==nil {connectBridgeClient(port:port,generation:generation,session:next.session)}
         }
     }
     private func setLiveActivity(_ on:Bool) {
@@ -1231,10 +1294,10 @@ private final class MirrorPhoneStage:NSView {
         // Upstream has bounded graceful teardown, but a wedged device RPC
         // may outlive it. Never create a replacement before this process
         // has actually exited. Only hard-kill our own embedded runtime.
-        DispatchQueue.main.asyncAfter(deadline:.now()+(confirmedLoss ? 12:35)){[weak self,weak process] in
+        DispatchQueue.main.asyncAfter(deadline:.now()+(confirmedLoss ? 6:35)){[weak self,weak process] in
             guard let self=self,let process=process,!self.closing,self.bridgeGeneration==generation,self.bridge===process,process.isRunning else{return}
             process.terminate()
-            DispatchQueue.main.asyncAfter(deadline:.now()+(confirmedLoss ? 6:15)){[weak self,weak process] in
+            DispatchQueue.main.asyncAfter(deadline:.now()+(confirmedLoss ? 2:15)){[weak self,weak process] in
                 guard let self=self,let process=process,!self.closing,self.bridgeGeneration==generation,self.bridge===process,process.isRunning,self.bridgeEmbedded else{return}
                 Darwin.kill(process.processIdentifier,SIGKILL)
             }
@@ -1243,14 +1306,16 @@ private final class MirrorPhoneStage:NSView {
     private func requestBridgeRestart(_ reason:String,manual:Bool=false,confirmedLoss:Bool=false) {
         guard !closing,!restartRequested else{return}
         lastRecoveryReason=reason;bridgeRestartCount+=1
-        if manual {bridgeRecovery=USBRecoveryBudget()}
+        restartManual=manual
+        if manual {bridgeRecovery=USBRecoveryBudget();legacyFallback=false;expectedUSBTarget=nil;holdLastFrame=false}
+        else {rememberUSBTarget();if bridgeWarmMode {legacyFallback=true};holdLastFrame=holdLastFrame || connected}
         restartWork?.cancel();restartWork=nil
         bridgeRecovery.unavailable(at:ProcessInfo.processInfo.systemUptime)
         cancelInputHandshake();setLiveActivity(false)
         phone.stopInputLocally();pump?.reset();clipboard?.setConnected(false);connected=false;setControls(false);setStatus("Reconnecting…")
         guard let process=bridge else{launchBridge();return}
         restartRequested=true;restartImmediate=manual || confirmedLoss
-        setupTimer?.invalidate();setupTimer=nil;stream?.stop()
+        setupTimer?.invalidate();setupTimer=nil;stream?.stop(preserveImage:holdLastFrame)
         finishBridgeRestartRequest(process,generation:bridgeGeneration,confirmedLoss:confirmedLoss)
     }
     private func launchBridge() {
@@ -1264,7 +1329,7 @@ private final class MirrorPhoneStage:NSView {
             }
             restartWork=work;DispatchQueue.main.asyncAfter(deadline:.now()+2,execute:work);return
         }
-        restartRequested=false;restartImmediate=false;clearSetup()
+        restartRequested=false;restartImmediate=false;restartManual=false;clearSetup()
         bridgeGeneration+=1;let g=bridgeGeneration
         token=UUID().uuidString+UUID().uuidString
         guard let script=Bundle.main.url(forResource:"bridge",withExtension:"py"),let resources=Bundle.main.resourceURL else{setStatus("Missing bridge resources — reinstall app");return}
@@ -1286,9 +1351,13 @@ private final class MirrorPhoneStage:NSView {
         setupDirectory=dir
         let p=Process();p.executableURL=executable;p.currentDirectoryURL=FileManager.default.homeDirectoryForCurrentUser
         var arguments=(embedded ? ["-I","-B","-u",script.path] : ["run","--managed-python","--script",script.path])+["--port","0","--parent",String(ProcessInfo.processInfo.processIdentifier),"--status-file",dir.appendingPathComponent("status.json").path]
-        if ProcessInfo.processInfo.arguments.contains("--kernel"){arguments.append("--kernel")}
+        let kernel=ProcessInfo.processInfo.arguments.contains("--kernel")
+        bridgeWarmMode = !kernel && !legacyFallback;legacyFallback=false
+        if kernel {arguments.append("--kernel")}
+        if bridgeWarmMode {arguments.append("--warm-reconnect")}
         if ProcessInfo.processInfo.arguments.contains("--rctl"){arguments.append("--rctl")}
         p.arguments=arguments;var environment=ProcessInfo.processInfo.environment;environment["MIRROR_TOKEN"]=token
+        environment["MIRROR_EXPECTED_DEVICE"]=expectedUSBTarget
         environment["PYTHONUNBUFFERED"]="1";environment["PYTHONDONTWRITEBYTECODE"]="1";environment["PYTHONNOUSERSITE"]="1"
         environment.removeValue(forKey:"PYTHONHOME");environment.removeValue(forKey:"PYTHONPATH")
         if embedded {environment["PATH"]=runtime.appendingPathComponent("bin").path+":/usr/bin:/bin:/usr/sbin:/sbin"}
@@ -1296,11 +1365,13 @@ private final class MirrorPhoneStage:NSView {
         p.terminationHandler={[weak self] proc in DispatchQueue.main.async {
             guard let self=self,self.bridgeGeneration==g,!self.closing else{return}
             let setup=self.readSetup() ?? self.lastSetup,requested=self.restartRequested,immediate=self.restartImmediate
-            self.restartRequested=false;self.restartImmediate=false;self.restartWork?.cancel();self.restartWork=nil;self.clearSetup();self.bridgeGeneration+=1
-            self.cancelInputHandshake();self.setLiveActivity(false);self.bridgeRecovery.unavailable(at:ProcessInfo.processInfo.systemUptime)
-            self.connected=false;self.pump?.reset();self.phone.stopInputLocally();self.clipboard?.setConnected(false);self.setControls(false);self.stream?.stop();self.api?.stop();self.phone.pump=nil;self.phone.clipboard=nil;self.stream=nil;self.api=nil;self.pump=nil;self.clipboard=nil;self.bridge=nil
+            if !self.restartManual {self.rememberUSBTarget()}
+            if !requested && self.bridgeWarmMode && proc.terminationStatus != 42 {self.legacyFallback=true}
+            self.holdLastFrame=self.holdLastFrame || (!requested && self.connected)
+            self.restartRequested=false;self.restartImmediate=false;self.restartManual=false;self.restartWork?.cancel();self.restartWork=nil;self.clearSetup();self.bridgeGeneration+=1
+            self.dropBridgeClient(preserveImage:self.holdLastFrame);self.bridge=nil
             try? self.logHandle?.close();self.logHandle=nil
-            if requested && immediate {self.launchBridge()}
+            if (requested && immediate) || (!requested && proc.terminationStatus==43) {self.launchBridge()}
             else if proc.terminationStatus==42 && !requested {self.setStatus(setup?.message ?? "Developer Disk Image setup failed. Click Reconnect after checking the iPhone.")}
             else {
                 if !requested {self.bridgeRestartCount+=1;self.lastRecoveryReason="USB bridge exited (\(proc.terminationStatus))"}
@@ -1309,34 +1380,39 @@ private final class MirrorPhoneStage:NSView {
         }}
         do {try p.run()}catch{clearSetup();setStatus("Cannot start USB bridge: \(error.localizedDescription)");try? logHandle?.close();logHandle=nil;return}
         bridge=p;setStatus("Starting USB bridge…")
-        let timer=Timer(timeInterval:0.20,repeats:true){[weak self] _ in DispatchQueue.main.async {self?.pollSetup(g)}}
+        let timer=Timer(timeInterval:0.10,repeats:true){[weak self] _ in DispatchQueue.main.async {self?.pollSetup(g)}}
         setupTimer=timer;RunLoop.main.add(timer,forMode:.common);pollSetup(g)
     }
-    private func connectBridgeClient(port:Int,generation g:Int) {
+    private func connectBridgeClient(port:Int,generation g:Int,session:String?=nil) {
         guard !closing,!restartRequested,bridgeGeneration==g,bridge != nil,api==nil else{return}
-        api=NativeAPI(port:port,token:token);pump=InputPump(api:api);clipboard=ClipboardSync(api:api,pump:pump)
+        clientGeneration+=1;let c=clientGeneration;activeSession=session
+        let sessionToken=session.map{token+":"+$0} ?? token
+        api=NativeAPI(port:port,token:sessionToken);pump=InputPump(api:api);clipboard=ClipboardSync(api:api,pump:pump)
         phone.pump=pump;phone.clipboard=clipboard
         pump.onError={[weak self] text in
-            guard let self=self,self.bridgeGeneration==g,!self.closing,!self.restartRequested else{return}
+            guard let self=self,self.bridgeGeneration==g,self.clientGeneration==c,!self.closing,!self.restartRequested else{return}
             self.recoverInputConnection(text)
         }
-        pump.onTiming={[weak self] wait,ack,q in guard let self=self else{return};self.hidWait=wait;self.hidAck=ack;self.hidQ=q}
-        clipboard.onStatus={[weak self] text in self?.setClipStatus(text)};clipboard.setEnabled(clipboardEnabled)
+        pump.onTiming={[weak self] wait,ack,q in guard let self=self,self.clientGeneration==c else{return};self.hidWait=wait;self.hidAck=ack;self.hidQ=q}
+        clipboard.onStatus={[weak self] text in guard let self=self,self.clientGeneration==c else{return};self.setClipStatus(text)};clipboard.setEnabled(clipboardEnabled)
         clipboardButton.contentTintColor=clipboardEnabled ? .controlAccentColor : .labelColor
         stream=NativeStream(api:api,layer:phone.displayLayer);stream.setLowLatency(lowLatencyMode);stream.setSmartPerformance(smartPerformance)
         stream.onGeometry={[weak self] geom in
-            guard let self=self,self.bridgeGeneration==g else{return}
+            guard let self=self,self.bridgeGeneration==g,self.clientGeneration==c else{return}
             self.phoneStage.updateGeometry(geom);self.adaptWindow(geom)
         }
         stream.onRecovery={[weak self] reason in
-            guard let self=self,self.bridgeGeneration==g,!self.closing,!self.restartRequested else{return}
+            guard let self=self,self.bridgeGeneration==g,self.clientGeneration==c,!self.closing,!self.restartRequested else{return}
             self.streamRecoveryCount+=1;self.lastRecoveryReason=reason
         }
         stream.onBridgeRecovery={[weak self] reason in
-            guard let self=self,self.bridgeGeneration==g,!self.closing,!self.restartRequested else{return};self.requestBridgeRestart(reason,confirmedLoss:reason=="iPhone disconnected")
+            guard let self=self,self.bridgeGeneration==g,self.clientGeneration==c,!self.closing,!self.restartRequested else{return}
+            if reason=="iPhone disconnected",self.bridgeWarmMode,let session=self.activeSession {
+                self.beginWarmLoss(session);self.pollSetup(g)
+            }else{self.requestBridgeRestart(reason,confirmedLoss:reason=="iPhone disconnected")}
         }
         stream.onStatus={[weak self] text,ready in
-            guard let self=self,self.bridgeGeneration==g,!self.closing,!self.restartRequested else{return}
+            guard let self=self,self.bridgeGeneration==g,self.clientGeneration==c,!self.closing,!self.restartRequested else{return}
             if ready {self.establishInput(text,generation:g)}
             else{
                 let hadInput=self.connected || self.inputHandshakeTask != nil
@@ -1347,7 +1423,7 @@ private final class MirrorPhoneStage:NSView {
                 self.setStatus(text,ready:false)
             }
         }
-        stream.onStats={[weak self] s in guard let self=self,self.bridgeGeneration==g else{return};self.stats=s;self.renderStats()}
+        stream.onStats={[weak self] s in guard let self=self,self.bridgeGeneration==g,self.clientGeneration==c else{return};self.stats=s;self.renderStats()}
         stream.start()
     }
     private func renderStats() {
