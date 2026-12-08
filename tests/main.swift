@@ -104,6 +104,11 @@ test("manager-metrics/live-profile-states") {
     let offline=ManagerMetricSummary.make(apps:[active],connected:false,now:now)
     try expect(offline.allSatisfy{$0.value=="—" && $0.status=="Offline"},"offline must not show stale counts")
 }
+test("manager-metrics/adaptive-height") {
+    try expect(ManagerMetricLayout.preferredHeight(availableHeight:900)==750,"larger screens should show a taller list")
+    try expect(ManagerMetricLayout.preferredHeight(availableHeight:760)==704,"fit the usable display height")
+    try expect(ManagerMetricLayout.preferredHeight(availableHeight:620)==650,"retain original minimum layout")
+}
 test("manager-metrics/fixed-grid") {
     let list=CGRect(x:260,y:64,width:680,height:510)
     let cards=(0..<3).map(ManagerMetricLayout.cardFrame)

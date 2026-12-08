@@ -21,12 +21,16 @@ import signal
 import sys
 import textwrap
 import time
+import uuid
 from pathlib import Path
 
 VERSION = '11.64.0'
 BUTTONS = {'home', 'lock', 'volume-up', 'volume-down', 'mute', 'siri'}
 LOG = logging.getLogger('native-bridge')
 SETUP_BLOCKED = 42
+WARM_FALLBACK = 43
+USB_SCAN_INTERVAL = .15
+USB_DISCOVERY_INTERVAL = .10
 
 
 
@@ -543,24 +547,72 @@ async def scan_usb_serials():
     return {d.serial for d in devices if d.is_usb}
 
 
+def normalize_usb_serial(serial):
+    return serial.replace('-', '').casefold()
+
+
 class USBPresence:
     """Two consecutive successful enumerations; errors are not detach evidence."""
     def __init__(self, serial):
-        self.serial = serial.casefold()
+        self.serial = normalize_usb_serial(serial)
         self.misses = 0
 
     def absent(self, serials):
-        if serials is None or self.serial in {s.casefold() for s in serials}:
+        if serials is None or self.serial in {normalize_usb_serial(s) for s in serials}:
             self.misses = 0
         else:
             self.misses = min(2, self.misses + 1)
         return self.misses >= 2
 
 
-async def watch_usb_presence(server, serial, status_file, scan=None, interval=0.5):
+async def listen_usb_detach(serial, on_detach, create=None):
+    """Watch usbmux notifications; never interpret a failed listener as detach."""
+    if create is None:
+        from pymobiledevice3.usbmux import create_mux
+        create = create_mux
+    target = normalize_usb_serial(serial)
+    mux = await asyncio.wait_for(create(), 2)
+    try:
+        await asyncio.wait_for(mux.listen(), 2)
+        seen = False
+        while True:
+            await mux.receive_device_state_update()
+            present = any(d.is_usb and normalize_usb_serial(d.serial) == target
+                          for d in mux.devices)
+            if seen and not present:
+                on_detach()
+                return
+            seen = seen or present
+    finally:
+        await mux.close()
+
+
+async def watch_usb_events(server, serial, status_file):
+    while not server._device_disconnected.is_set():
+        try:
+            await listen_usb_detach(serial, lambda: mark_tunnel_lost(server, status_file))
+        except Exception as exc:
+            LOG.debug('USB event listener unavailable (%s); polling remains active', type(exc).__name__)
+        if not server._device_disconnected.is_set():
+            await asyncio.sleep(.5)
+
+
+async def watch_usb_presence(server, serial, status_file, scan=None, interval=USB_SCAN_INTERVAL):
     # Host-only USB enumeration, not a device RPC or a video/FPS test.
+    event_task = (asyncio.create_task(watch_usb_events(server, serial, status_file))
+                  if scan is None and serial else None)
     scan = scan or scan_usb_serials
     presence = USBPresence(serial) if serial else None
+    try:
+        await poll_usb_presence(server, presence, status_file, scan, interval)
+    finally:
+        if event_task:
+            event_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await event_task
+
+
+async def poll_usb_presence(server, presence, status_file, scan, interval):
     while not server._device_disconnected.is_set():
         if presence is not None:
             try:
@@ -569,15 +621,15 @@ async def watch_usb_presence(server, serial, status_file, scan=None, interval=0.
                 serials = None
             if presence.absent(serials):
                 LOG.warning('USB device absent in two successful scans; ending stale session')
-                server._device_disconnected.set()
-                server._broadcast_device_silent(True)
+                mark_tunnel_lost(server, status_file)
                 break
         try:
             await asyncio.wait_for(server._device_disconnected.wait(), timeout=interval)
         except TimeoutError:
             pass
-    # Upstream can also signal a dead tunnel before USB enumeration changes.
-    setup_status(status_file, 'usb-lost', 'USB connection lost. Reconnecting automatically...')
+    # Upstream may set the event without going through our loss handler.
+    setup_status(status_file, 'usb-lost', 'USB connection lost. Reconnecting automatically...',
+                 session=getattr(server, '_native_epoch', None))
     LOG.info('USB session lost; automatic recovery requested')
 
 
@@ -639,7 +691,8 @@ def mark_tunnel_lost(server, status_file):
     if server._device_disconnected.is_set():
         return
     server._device_disconnected.set()
-    setup_status(status_file, 'usb-lost', 'USB tunnel closed. Reconnecting automatically...')
+    setup_status(status_file, 'usb-lost', 'USB connection lost. Reconnecting automatically...',
+                 session=getattr(server, '_native_epoch', None))
     with contextlib.suppress(Exception):
         server._broadcast_device_silent(True)
 
@@ -652,7 +705,8 @@ def publish_http_listener(server, listener, status_file):
     server._http_port = sockets[0].getsockname()[1]
     if server._device_disconnected.is_set():
         return
-    setup_status(status_file, 'stream', 'USB bridge ready. Connecting video...', port=server._http_port)
+    setup_status(status_file, 'stream', 'USB bridge ready. Connecting video...', port=server._http_port,
+                 session=getattr(server, '_native_epoch', None))
     LOG.info('Private HTTP listener ready on port %d', server._http_port)
 
 
@@ -710,7 +764,7 @@ async def quiet_quality_loop(server):
             server._request_recovery_idr(reason='native-quality-settle')
 
 
-def install_patch(module, token, port, parent=0, status_file=None):
+def install_patch(module, token, port, parent=0, status_file=None, warm=False):
     cls = module.ScreenStreamServer
     orig_init, orig_serve, orig_refuse = cls.__init__, cls.serve, cls._refuse_request
     orig_fresh = getattr(cls, "_ensure_fresh_stream", None)
@@ -729,6 +783,19 @@ def install_patch(module, token, port, parent=0, status_file=None):
         anchor = '        ssl=ssl_ctx,\n    )\n    watchdog ='
         serve_source = replace_once(serve_source, anchor,
             '        ssl=ssl_ctx,\n    )\n    _native_http_ready(self, http_server)\n    watchdog =')
+        if warm:
+            # A single supervisor owns SIGINT/SIGTERM across all sessions.
+            # Once USB is gone, do not spend the healthy-device timeout on
+            # each best-effort RPC cleanup. The tunnel and all tasks still
+            # have to close before the supervisor may open another one.
+            serve_source = replace_once(serve_source,
+                '            await asyncio.wait_for(coro, timeout=timeout)',
+                '            await asyncio.wait_for(coro, timeout=min(timeout, .75) if self._device_disconnected.is_set() else timeout)')
+            serve_source = replace_once(serve_source, '    stop_event = asyncio.Event()',
+                                        '    stop_event = self._native_stop_event')
+            serve_source = replace_once(serve_source,
+                '            loop.add_signal_handler(getattr(signal, signame), _request_stop)',
+                '            pass  # supervisor owns process signals')
         module._native_http_ready = lambda server, listener: publish_http_listener(server, listener, status_file)
         serve_namespace = {}
         exec(compile(serve_source, '<native-listener>', 'exec'), vars(module), serve_namespace)
@@ -852,9 +919,11 @@ def install_patch(module, token, port, parent=0, status_file=None):
 
     def refuse(self, headers):
         supplied = headers.get('x-mirror-token','')
+        epoch = getattr(self, '_native_epoch', None)
+        session_token = token + ':' + epoch if epoch else token
         actual_port = self._http_port if port == 0 else port
         if (not actual_port or headers.get('host','').lower() != f'127.0.0.1:{actual_port}' or 'origin' in headers
-                or not hmac.compare_digest(supplied.encode('utf-8'), token.encode('utf-8'))):
+                or not hmac.compare_digest(supplied.encode('utf-8'), session_token.encode('utf-8'))):
             return b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
         return orig_refuse(self, headers)
 
@@ -867,7 +936,7 @@ def install_patch(module, token, port, parent=0, status_file=None):
                 except ProcessLookupError:
                     os.kill(os.getpid(),signal.SIGINT)
                     return
-        task = asyncio.create_task(monitor()) if parent > 1 else None
+        task = asyncio.create_task(monitor()) if parent > 1 and not warm else None
         usb_task = None
         if status_file:
             serial = getattr(getattr(self, '_rsd', None), 'udid', None)
@@ -886,7 +955,8 @@ def install_patch(module, token, port, parent=0, status_file=None):
                     await keyboard_task
             # Report a real upstream disconnect even if teardown won the race.
             if status_file and self._device_disconnected.is_set():
-                setup_status(status_file, 'usb-lost', 'USB connection lost. Reconnecting automatically...')
+                setup_status(status_file, 'usb-lost', 'USB connection lost. Reconnecting automatically...',
+                             session=getattr(self, '_native_epoch', None))
             for worker in (task, usb_task):
                 if worker:
                     worker.cancel()
@@ -911,7 +981,7 @@ def install_patch(module, token, port, parent=0, status_file=None):
         cls._ensure_fresh_stream = fresh
 
 
-def setup_status(path, state, message, port=None):
+def setup_status(path, state, message, port=None, session=None):
     """Private status channel to the parent app; never includes a device ID."""
     if not path:
         return
@@ -921,6 +991,8 @@ def setup_status(path, state, message, port=None):
         payload = dict(state=state, message=message)
         if port is not None:
             payload['port'] = port
+        if session is not None:
+            payload['session'] = session
         temporary.write_text(json.dumps(payload), encoding='utf-8')
         os.chmod(temporary, 0o600)
         os.replace(temporary, dest)
@@ -1005,19 +1077,19 @@ async def classify_mount_result(udid, output):
         serials = await scan_usb_serials()
     except Exception:
         return 'retry'
-    if udid.casefold() not in {s.casefold() for s in serials}:
+    if normalize_usb_serial(udid) not in {normalize_usb_serial(s) for s in serials}:
         return 'detached'
     return 'retry'
 
 
-async def select_usb(status_file=None, expected=None, scan=None, interval=0.3):
+async def select_usb(status_file=None, expected=None, scan=None, interval=USB_DISCOVERY_INTERVAL):
     scan = scan or scan_usb_serials
     last = None
     candidate = None
     while True:
         try:
             serials = sorted(await scan())
-            if len(serials) == 1 and (expected is None or serials[0].casefold() == expected.casefold()):
+            if len(serials) == 1 and (expected is None or normalize_usb_serial(serials[0]) == normalize_usb_serial(expected)):
                 if candidate == serials[0]:
                     return candidate
                 candidate = serials[0]
@@ -1036,13 +1108,14 @@ async def select_usb(status_file=None, expected=None, scan=None, interval=0.3):
         await asyncio.sleep(interval)
 
 
-async def prepare_usb(args):
+async def prepare_usb(args, expected=None):
     # Keep the selected serial within this setup attempt. Repeated brief cable
     # loss does not exhaust the failure budget or require a manual reconnect.
-    udid = None
+    udid = expected
     failures = 0
     while True:
         udid = await select_usb(args.status_file, expected=udid)
+        remember_target(args.status_file, udid)
         result = await prepare_ddi(udid, args)
         if result == 'ready':
             return udid
@@ -1060,7 +1133,173 @@ async def prepare_usb(args):
                 setup_status(args.status_file, 'blocked', mount_failure(''))
                 return None
             setup_status(args.status_file, 'waiting', 'Waiting for iPhone. Developer setup interrupted; retrying automatically.')
-        await asyncio.sleep(min(3, 0.3 * 2 ** failures))
+        await asyncio.sleep(min(3, .10 if result == 'detached' else .3 * 2 ** failures))
+
+
+def remember_target(status_file, udid):
+    # A private, short-lived file only; never include a device ID in status or logs.
+    if not status_file:
+        return
+    path = Path(status_file).with_name('target')
+    temporary = path.with_suffix('.tmp')
+    try:
+        temporary.write_text(udid, encoding='utf-8')
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    except OSError:
+        LOG.warning('Could not preserve USB target for recovery')
+
+
+async def until_stopped(awaitable, stop):
+    task = asyncio.ensure_future(awaitable)
+    stopper = asyncio.create_task(stop.wait())
+    try:
+        await asyncio.wait({task, stopper}, return_when=asyncio.FIRST_COMPLETED)
+        if stop.is_set():
+            return None
+        return task.result()
+    finally:
+        for worker in (task, stopper):
+            if not worker.done():
+                worker.cancel()
+        await asyncio.gather(task, stopper, return_exceptions=True)
+
+
+async def wait_resume_permission(args, epoch, stop):
+    """Wait for the native client to fence its old session and device operations."""
+    if not args.status_file or args.parent <= 1:
+        return not stop.is_set()
+    path = Path(args.status_file).with_name('resume')
+    while not stop.is_set():
+        try:
+            if path.read_text(encoding='utf-8') == epoch:
+                return True
+        except OSError:
+            pass
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=.05)
+        except TimeoutError:
+            pass
+    return False
+
+
+def usb_tunnel(udid):
+    # The pinned upstream handle supports a custom provider. Explicitly choose
+    # USB and do not silently pair or switch to a Wi-Fi/Bonjour transport.
+    from pymobiledevice3.lockdown import create_using_usbmux
+    from pymobiledevice3.remote.tunnel_service import CoreDeviceTunnelProxy
+    from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel, TunnelProvider
+    async def provider():
+        lockdown = await create_using_usbmux(serial=udid, connection_type='USB', autopair=False)
+        try:
+            return TunnelProvider(await CoreDeviceTunnelProxy.create(lockdown), lockdown)
+        except BaseException:
+            await lockdown.close()
+            raise
+    return UserspaceRsdTunnel(serial=udid, provider_factory=provider)
+
+
+async def run_warm_sessions(args, server_class, udid, stop, make_tunnel=usb_tunnel):
+    """One Python process, one physical device, one complete tunnel at a time.
+
+    A verified USB loss skips developer-image mounting and constructs a fresh
+    tunnel, HTTP listener, decoder state and input session. If anything else
+    fails, exit to the original cold recovery path rather than reuse bad state.
+    """
+    while not stop.is_set():
+        epoch = uuid.uuid4().hex
+        setup_status(args.status_file, 'starting', 'Connecting USB iPhone...', session=epoch)
+        tunnel = make_tunnel(udid)
+        server = None
+        lost = False
+        # No task from this session may survive into the next one.
+        before = asyncio.all_tasks()
+        try:
+            rsd = await asyncio.wait_for(tunnel.aopen(), timeout=12)
+            actual = getattr(rsd, 'udid', None)
+            if not actual or normalize_usb_serial(actual) != normalize_usb_serial(udid):
+                raise RuntimeError('USB tunnel device identity mismatch')
+            if stop.is_set():
+                return 0
+            server = server_class(rsd, bind='127.0.0.1', http_port=args.port or 8766,
+                                  audio_default_on=False, motion_idr=False, rctl_enabled=args.rctl)
+            server._native_epoch = epoch
+            server._native_stop_event = stop
+            await server.serve()
+            lost = server._device_disconnected.is_set()
+        except Exception as exc:
+            lost = server is not None and server._device_disconnected.is_set()
+            if not lost and not stop.is_set():
+                # Cable chatter can interrupt tunnel establishment itself.
+                # Only a successful enumeration is evidence of absence.
+                try:
+                    serials = await scan_usb_serials()
+                    lost = normalize_usb_serial(udid) not in {normalize_usb_serial(s) for s in serials}
+                except Exception:
+                    pass
+            if not lost:
+                LOG.warning('Warm session failed (%s); use cold recovery', type(exc).__name__)
+        finally:
+            try:
+                await asyncio.wait_for(tunnel.aclose(), timeout=4)
+            except Exception as exc:
+                LOG.warning('Warm tunnel cleanup failed (%s); use cold recovery', type(exc).__name__)
+                lost = False
+            remaining = asyncio.all_tasks() - before
+            for task in remaining:
+                task.cancel()
+            if remaining:
+                _, pending = await asyncio.wait(remaining, timeout=1)
+                if pending:
+                    LOG.warning('Warm session still has pending tasks; use cold recovery')
+                    lost = False
+        if stop.is_set():
+            return 0
+        if not lost:
+            return WARM_FALLBACK
+        setup_status(args.status_file, 'usb-lost', 'USB connection lost. Reconnecting automatically...', session=epoch)
+        if not await wait_resume_permission(args, epoch, stop):
+            return 0
+        # Publish even when the same phone is already present; the viewer can
+        # distinguish completed teardown from a wedged previous tunnel.
+        setup_status(args.status_file, 'waiting', 'Waiting for the previously connected USB iPhone.')
+        selected = await until_stopped(select_usb(args.status_file, expected=udid), stop)
+        if selected is None:
+            return 0
+        udid = selected
+        LOG.info('USB available; opening a fresh tunnel without remounting DDI')
+    return 0
+
+
+async def warm_main(args, server_class, expected):
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop.set)
+    async def monitor():
+        while not stop.is_set():
+            if args.parent > 1:
+                try:
+                    os.kill(args.parent, 0)
+                except ProcessLookupError:
+                    stop.set()
+                    return
+            await asyncio.sleep(.5)
+    task = asyncio.create_task(monitor())
+    try:
+        setup_status(args.status_file, 'waiting', 'Waiting for one unlocked, trusted USB iPhone.')
+        udid = await until_stopped(prepare_usb(args, expected=expected), stop)
+        if stop.is_set():
+            return 0
+        if udid is None:
+            return SETUP_BLOCKED
+        return await run_warm_sessions(args, server_class, udid, stop)
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.remove_signal_handler(sig)
 
 
 def main():
@@ -1070,6 +1309,7 @@ def main():
     ap.add_argument('--parent',type=int,default=0)
     ap.add_argument('--status-file')
     ap.add_argument('--kernel',action='store_true',help='existing USB tunnel helper on port 49151')
+    ap.add_argument('--warm-reconnect',action='store_true',help='reuse runtime after a verified USB detach')
     ap.add_argument('--rctl',action='store_true',help='compare receiver feedback')
     args=ap.parse_args()
     if importlib.metadata.version('pymobiledevice3') != VERSION:
@@ -1080,12 +1320,15 @@ def main():
     token = os.environ.pop('MIRROR_TOKEN','')
     if not args.check and len(token)<32:
         raise SystemExit('Start through the native app.')
-    install_patch(screen_stream, token or 'preflight-only', args.port, args.parent, args.status_file)
+    warm = not args.kernel and (args.warm_reconnect or args.check)
+    install_patch(screen_stream, token or 'preflight-only', args.port, args.parent, args.status_file, warm=warm)
     if args.check:
         # Import the same CLI and USB discovery entrypoints used at runtime.
         # No device is accessed and no service is started by this preflight.
         from pymobiledevice3.__main__ import main as pmd_main
-        from pymobiledevice3.usbmux import list_devices
+        from pymobiledevice3.usbmux import list_devices, create_mux
+        from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel, TunnelProvider
+        from pymobiledevice3.remote.tunnel_service import CoreDeviceTunnelProxy
         from pymobiledevice3.services.mobile_image_mounter import auto_mount
         from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
         from pymobiledevice3.services.dvt.instruments.screenshot import Screenshot
@@ -1093,14 +1336,17 @@ def main():
         from pymobiledevice3.services.dvt.instruments.sysmontap import Sysmontap
         from pymobiledevice3.lockdown import create_using_usbmux
         from pymobiledevice3.services.diagnostics import DiagnosticsService
-        if not all(callable(x) for x in (pmd_main, list_devices, auto_mount, DvtProvider, Screenshot.get_screenshot, AppServiceService.launch_application,Sysmontap.create,Sysmontap.iter_processes,create_using_usbmux,DiagnosticsService.restart)):
+        if not all(callable(x) for x in (pmd_main, list_devices, create_mux, UserspaceRsdTunnel.aopen, UserspaceRsdTunnel.aclose, TunnelProvider, CoreDeviceTunnelProxy.create, auto_mount, DvtProvider, Screenshot.get_screenshot, AppServiceService.launch_application,Sysmontap.create,Sysmontap.iter_processes,create_using_usbmux,DiagnosticsService.restart)):
             raise SystemExit('Missing USB/CLI entrypoints')
         print('Native bridge source and CLI compatibility PASS'); return 0
     for k in tuple(os.environ):
         if k.startswith('PYMOBILEDEVICE3_'):
             os.environ.pop(k,None)
+    expected = os.environ.pop('MIRROR_EXPECTED_DEVICE', '') or None
+    if warm:
+        return asyncio.run(warm_main(args, screen_stream.ScreenStreamServer, expected))
     async def wait_usb():
-        task = asyncio.create_task(prepare_usb(args))
+        task = asyncio.create_task(prepare_usb(args, expected=expected))
         try:
             while not task.done():
                 if args.parent > 1:

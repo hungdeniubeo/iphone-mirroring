@@ -1,3 +1,10 @@
+# 2.1.28
+
+- Recover a verified USB detach with a fresh tunnel, fresh private loopback port/session token and new HEVC/HID state inside the same Python process. Avoid redundant DDI preparation on that path; fall back to the existing cold setup when the tunnel cannot be recovered safely. Keep the previously selected iPhone across automatic recovery; manual Reconnect can select another phone.
+- Listen to USBMux attach/detach notifications with 150 ms debounced enumeration fallback and 100 ms stable discovery checks. Fence stale requests and callbacks, retain the last rendered frame with non-live connection status, preserve the window and wait for active device operations before reattaching. Require a fresh keyframe and release-all acknowledgement before re-enabling input.
+- Add last warm reconnect duration to Stream Diagnostics (tunnel start through live control acknowledgement). Increase App Manager's height from 650 to up to 750 points where the display allows, with the extra room for the installed-app table; keep the original width, card sizes, controls and IPA Installer.
+- Add deterministic tests for USB notification handling, repeated same-device reconnect, cleanup failure, per-session authentication and resume fencing. Actual reconnect latency, frozen-frame behavior and macOS layout still require physical-device/native testing.
+
 # 2.1.27
 
 - Reduce redundant App Manager table reloads, stat-card redraws and button restyling without changing the layout or device operations.
