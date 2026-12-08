@@ -211,10 +211,35 @@ private enum MirrorDockGlyph:String,CaseIterable {
 private final class MirrorToolButton: MirrorFrameButton {
     private var tracking: NSTrackingArea?
     private var hovering = false, pressing = false
-    var accent = false
-    var primary = false
-    var circular = false
+    var accent = false {didSet{if oldValue != accent {needsDisplay=true}}}
+    var primary = false {didSet{if oldValue != primary {needsDisplay=true}}}
+    var circular = false {didSet{if oldValue != circular {needsDisplay=true}}}
     var headerTile = false {didSet{needsDisplay=true}}
+    var dockTile = false {didSet{needsDisplay=true;updateTrackingAreas()}}
+    private var dockFeedback:DockFeedback {
+        DockFeedback.make(enabled:isEnabled,hovered:hovering,pressed:pressing,selected:accent || primary,primary:circular)
+    }
+    override var isEnabled:Bool {
+        didSet {
+            if oldValue != isEnabled {
+                if !isEnabled {pressing=false;layer?.removeAnimation(forKey:"dockPress");layer?.removeAnimation(forKey:"chromeFeedback")}
+                needsDisplay=true
+                window?.invalidateCursorRects(for:self)
+            }
+        }
+    }
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if dockTile && isEnabled {addCursorRect(bounds,cursor:.pointingHand)}
+    }
+    #if MIRROR_UI_TESTS
+    func testDockFeedback(hovered:Bool,pressed:Bool)->DockFeedback {
+        let previous=(hovering,pressing)
+        hovering=hovered;pressing=pressed
+        defer {hovering=previous.0;pressing=previous.1;needsDisplay=true}
+        return dockFeedback
+    }
+    #endif
     private func feedback(from opacity:Float) {
         guard isEnabled,!NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,let layer=layer else{return}
         let fade=CABasicAnimation(keyPath:"opacity");fade.fromValue=opacity;fade.toValue=1;fade.duration=0.14
@@ -224,24 +249,43 @@ private final class MirrorToolButton: MirrorFrameButton {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let area = tracking { removeTrackingArea(area) }
-        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        let activity:NSTrackingArea.Options=dockTile ? .activeInActiveApp:.activeInKeyWindow
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, activity, .inVisibleRect], owner: self, userInfo: nil)
         addTrackingArea(area); tracking = area
+        if dockTile,let window=window {
+            hovering=window.isKeyWindow && bounds.contains(convert(window.mouseLocationOutsideOfEventStream,from:nil))
+            needsDisplay=true
+        }
     }
-    override func mouseEntered(with event: NSEvent) { hovering = true; needsDisplay = true;feedback(from:0.84) }
+    override func mouseEntered(with event: NSEvent) { hovering = true; needsDisplay = true;if isEnabled {feedback(from:dockTile ? 0.93:0.84)} }
     override func mouseExited(with event: NSEvent) { hovering = false; needsDisplay = true }
     override func mouseDown(with event:NSEvent) {
         guard isEnabled else{return}
         pressing=true;needsDisplay=true;displayIfNeeded()
         super.mouseDown(with:event)
-        pressing=false;needsDisplay=true;feedback(from:0.78)
-        if circular,isEnabled,!NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,let layer=layer {
+        pressing=false
+        if dockTile,let window=window {
+            hovering=window.isKeyWindow && bounds.contains(convert(window.mouseLocationOutsideOfEventStream,from:nil))
+        }
+        needsDisplay=true;feedback(from:dockTile ? 0.90:0.78)
+        if (dockTile || circular),isEnabled,!NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,let layer=layer {
             let bounce=CAKeyframeAnimation(keyPath:"transform.scale")
-            bounce.values=[0.92,1.035,1.0];bounce.keyTimes=[0,0.55,1];bounce.duration=0.20
-            layer.add(bounce,forKey:"homePress")
+            bounce.values=[0.92,1.015,1.0];bounce.keyTimes=[0,0.55,1];bounce.duration=0.17
+            layer.add(bounce,forKey:"dockPress")
         }
     }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
     override func draw(_ dirtyRect: NSRect) {
+        if dockTile {
+            let state=dockFeedback,tint=accent ? NSColor.controlAccentColor:NSColor.labelColor
+            let rect=bounds.insetBy(dx:1,dy:1)
+            if state.fill>0 && rect.width>0 && rect.height>0 {
+                let path=circular ? NSBezierPath(ovalIn:rect):NSBezierPath(roundedRect:rect,xRadius:9,yRadius:9)
+                tint.withAlphaComponent(state.fill).setFill();path.fill()
+                tint.withAlphaComponent(state.outline).setStroke();path.lineWidth=1;path.stroke()
+            }
+            super.draw(dirtyRect);return
+        }
         // Neutral header controls stay unfilled until hovered or pressed.
         // Only meaningful active states and Update keep an accent background.
         if accent || (!headerTile && primary) || (isEnabled && (hovering || pressing)) {
@@ -265,6 +309,42 @@ private final class MirrorToolButton: MirrorFrameButton {
             }
         }
         super.draw(dirtyRect)
+    }
+}
+
+// Own both dock rows in the same adaptive panel. A manual layout prevents
+// title/intrinsic size from expanding the existing minimum window.
+private final class MirrorDockPanel:MirrorSurface {
+    private let buttons:[NSButton],quick:[NSButton]
+    init(buttons:[NSButton],quick:[NSButton]){
+        self.buttons=buttons;self.quick=quick
+        super.init(frame:.zero)
+        radius=13;outlined=true;fill=NSColor.controlBackgroundColor.withAlphaComponent(0.72)
+        for button in buttons+quick {
+            button.translatesAutoresizingMaskIntoConstraints=true;button.autoresizingMask=[]
+            (button as? MirrorToolButton)?.dockTile=true
+            addSubview(button)
+        }
+    }
+    required init?(coder:NSCoder){fatalError("init(coder:) not supported")}
+    override func setFrameSize(_ newSize:NSSize){
+        let changed=frame.size != newSize
+        super.setFrameSize(newSize)
+        if changed {needsLayout=true;needsDisplay=true}
+    }
+    override func layout(){
+        super.layout()
+        guard let frames=MirrorWindowLayout.lowerChromeFrames(in:bounds),frames.buttons.count==buttons.count,frames.quick.count==quick.count else{return}
+        for (button,rect) in zip(buttons,frames.buttons) {if button.frame != rect {button.frame=rect}}
+        for (button,rect) in zip(quick,frames.quick) {if button.frame != rect {button.frame=rect}}
+        let title=frames.fullNotificationTitle ? "Notifications":"Alerts"
+        if quick[0].title != title {quick[0].title=title;quick[0].setAccessibilityLabel("Notifications")}
+    }
+    override func draw(_ dirtyRect:NSRect){
+        super.draw(dirtyRect)
+        if let frame=MirrorWindowLayout.lowerChromeFrames(in:bounds)?.divider {
+            NSColor.separatorColor.withAlphaComponent(0.65).setFill();NSBezierPath(rect:frame).fill()
+        }
     }
 }
 
@@ -507,16 +587,15 @@ private final class MirrorPhoneStage:NSView {
         let b=MirrorToolButton(title:title,target:self,action:action)
         b.isBordered=false;b.bezelStyle = .regularSquare;b.controlSize = .small;b.wantsLayer=true
         b.refusesFirstResponder=true;b.setButtonType(.momentaryChange)
-        b.font = .systemFont(ofSize:10,weight:.medium);b.contentTintColor = .labelColor
+        b.font = .systemFont(ofSize:11,weight:.medium);b.contentTintColor = .labelColor
         b.image=toolImage(symbol,title,fallback:"gearshape");b.imagePosition = .imageLeading
         b.imageHugsTitle=true;b.alignment = .center
         b.identifier=NSUserInterfaceItemIdentifier(id);b.toolTip=tip;b.setAccessibilityLabel(title)
-        b.translatesAutoresizingMaskIntoConstraints=false
-        NSLayoutConstraint.activate([b.widthAnchor.constraint(equalToConstant:MirrorWindowLayout.quickButtonWidth),b.heightAnchor.constraint(equalToConstant:26)])
+        b.translatesAutoresizingMaskIntoConstraints=true
         return b
     }
     private func control(_ title:String,_ id:String,_ symbol:String)->NSButton {
-        let b=iconButton(title,symbol,#selector(hardware(_:)),id,size:MirrorWindowLayout.dockButtonSize);controlButtons.append(b);return b
+        let b=iconButton(title,symbol,#selector(hardware(_:)),id,size:MirrorWindowLayout.dockMaximumButtonSize,glyphSize:MirrorWindowLayout.dockGlyphSize,manualLayout:true);controlButtons.append(b);return b
     }
     private func dockSeparator()->NSView {
         let line=NSBox();line.boxType = .separator;line.translatesAutoresizingMaskIntoConstraints=false
@@ -607,54 +686,39 @@ private final class MirrorPhoneStage:NSView {
         header.translatesAutoresizingMaskIntoConstraints=false
         header.heightAnchor.constraint(equalToConstant:28).isActive=true
 
-        let home=iconButton("Home","house.fill",#selector(hardware(_:)),"home",size:MirrorWindowLayout.homeButtonSize,fallback:"house")
+        let home=iconButton("Home","house.fill",#selector(hardware(_:)),"home",size:MirrorWindowLayout.dockMaximumButtonSize,fallback:"house",glyphSize:MirrorWindowLayout.dockGlyphSize,manualLayout:true)
         home.circular=true;home.primary=true;home.contentTintColor = .labelColor
         controlButtons.append(home)
         let lock=control("Lock","lock","lock.fill")
-        appSwitcherButton=iconButton("App Switcher · swipe app cards up to close","rectangle.on.rectangle",#selector(openAppSwitcher(_:)),"app-switcher",size:MirrorWindowLayout.dockButtonSize,fallback:"square.stack")
+        appSwitcherButton=iconButton("App Switcher · swipe app cards up to close","rectangle.on.rectangle",#selector(openAppSwitcher(_:)),"app-switcher",size:MirrorWindowLayout.dockMaximumButtonSize,fallback:"square.stack",glyphSize:MirrorWindowLayout.dockGlyphSize,manualLayout:true)
         controlButtons.append(appSwitcherButton)
-        rotateButton=iconButton("Rotate right","iphone.landscape",#selector(rotateRight(_:)),"rotate",size:MirrorWindowLayout.dockButtonSize,fallback:"rotate.right")
-        clipboardButton=iconButton("Clipboard and Unicode text","doc.on.clipboard",#selector(showClipboardMenu(_:)),"clipboard",size:MirrorWindowLayout.dockButtonSize,fallback:"clipboard")
-         let audio=iconButton("Sound controls","speaker.wave.2.fill",#selector(showAudioMenu(_:)),"audio",size:MirrorWindowLayout.dockButtonSize,fallback:"speaker.wave.2")
-        let more=iconButton("More controls and settings","ellipsis",#selector(showMoreMenu(_:)),"more",size:MirrorWindowLayout.dockButtonSize,fallback:"ellipsis.circle")
-        ramButton=iconButton("Smart Performance","gauge",#selector(toggleSmartPerformance(_:)),"smart-performance",size:MirrorWindowLayout.dockButtonSize,fallback:"speedometer")
+        rotateButton=iconButton("Rotate right","iphone.landscape",#selector(rotateRight(_:)),"rotate",size:MirrorWindowLayout.dockMaximumButtonSize,fallback:"rotate.right",glyphSize:MirrorWindowLayout.dockGlyphSize,manualLayout:true)
+        clipboardButton=iconButton("Clipboard and Unicode text","doc.on.clipboard",#selector(showClipboardMenu(_:)),"clipboard",size:MirrorWindowLayout.dockMaximumButtonSize,fallback:"clipboard",glyphSize:MirrorWindowLayout.dockGlyphSize,manualLayout:true)
+        let audio=iconButton("Sound controls","speaker.wave.2.fill",#selector(showAudioMenu(_:)),"audio",size:MirrorWindowLayout.dockMaximumButtonSize,fallback:"speaker.wave.2",glyphSize:MirrorWindowLayout.dockGlyphSize,manualLayout:true)
+        let more=iconButton("More controls and settings","ellipsis",#selector(showMoreMenu(_:)),"more",size:MirrorWindowLayout.dockMaximumButtonSize,fallback:"ellipsis.circle",glyphSize:MirrorWindowLayout.dockGlyphSize,manualLayout:true)
+        ramButton=iconButton("Smart Performance","gauge",#selector(toggleSmartPerformance(_:)),"smart-performance",size:MirrorWindowLayout.dockMaximumButtonSize,fallback:"speedometer",glyphSize:MirrorWindowLayout.dockGlyphSize,manualLayout:true)
         controlButtons += [rotateButton,clipboardButton,audio,ramButton]
         dockButtons=[lock,appSwitcherButton,rotateButton,home,clipboardButton,audio,ramButton,more]
-        // Center directly against the root, like the quick shortcut row.
-        // The even-width control row avoids nested half-point rounding.
-        let dock=NSView();dock.translatesAutoresizingMaskIntoConstraints=false
-        for button in dockButtons {dock.addSubview(button)}
-        NSLayoutConstraint.activate(zip(dockButtons,MirrorWindowLayout.dockOffsets).flatMap { button,offset in
-            [button.centerXAnchor.constraint(equalTo:dock.centerXAnchor,constant:offset),
-             button.centerYAnchor.constraint(equalTo:dock.centerYAnchor)]
-        })
         chromeButtons=dockButtons+[retry,capture,pinButton!,ipaButton!,managerButton!,updateButton!]
-        let dockPanel=MirrorSurface();dockPanel.radius=11;dockPanel.outlined=false
-        dockPanel.fill=NSColor.controlBackgroundColor.withAlphaComponent(0.55)
-        dockPanel.translatesAutoresizingMaskIntoConstraints=false
-        // Keep all existing actions plus App Switcher in a narrower dock.
-        // The second row fits the same narrow window without overlap.
         let notifications=quickButton("Notifications","bell",#selector(openNotifications(_:)),"notifications","Open iPhone Notification Center")
         let settings=quickButton("Settings","gearshape",#selector(openPhoneSettings(_:)),"settings","Open the iPhone Settings app (not Mac Settings)")
         let network=quickButton("Network","wifi",#selector(openNetwork(_:)),"network","Open Control Center to switch Wi-Fi networks or cellular data")
         quickButtons=[notifications,settings,network];controlButtons += quickButtons;chromeButtons += quickButtons
-        // Center the even-width shortcut row in the root, not in the odd-width
-        // dock background: rounding a half-point at both levels shifts it by 1pt.
-        let quickRow=NSView();quickRow.translatesAutoresizingMaskIntoConstraints=false
-        for button in quickButtons {quickRow.addSubview(button)}
-        root.addSubview(header);root.addSubview(phoneStage);root.addSubview(dockPanel);root.addSubview(quickRow);root.addSubview(dock)
-        let line=NSBox();line.boxType = .separator;line.translatesAutoresizingMaskIntoConstraints=false;dockPanel.addSubview(line)
+        let dockPanel=MirrorDockPanel(buttons:dockButtons,quick:quickButtons)
+        dockPanel.translatesAutoresizingMaskIntoConstraints=false
+        root.addSubview(header);root.addSubview(phoneStage);root.addSubview(dockPanel)
+        // Prefer nearly the full window width, capped on large/landscape windows.
+        // Allow six points of vertical compression for the existing landscape minimum.
+        let dockWidth=dockPanel.widthAnchor.constraint(equalTo:root.widthAnchor,constant:-2*MirrorWindowLayout.dockSidePadding)
+        dockWidth.priority = .defaultHigh
+        let dockHeight=dockPanel.heightAnchor.constraint(equalToConstant:MirrorWindowLayout.dockPreferredHeight)
+        dockHeight.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            dockPanel.widthAnchor.constraint(equalToConstant:MirrorWindowLayout.dockWidth),dockPanel.heightAnchor.constraint(equalToConstant:64),
-            quickRow.centerXAnchor.constraint(equalTo:root.centerXAnchor),quickRow.widthAnchor.constraint(equalToConstant:3*MirrorWindowLayout.quickButtonWidth+8),
-            quickRow.topAnchor.constraint(equalTo:dockPanel.topAnchor,constant:2),quickRow.heightAnchor.constraint(equalToConstant:26),
-            settings.centerXAnchor.constraint(equalTo:quickRow.centerXAnchor),settings.centerYAnchor.constraint(equalTo:quickRow.centerYAnchor),
-            notifications.trailingAnchor.constraint(equalTo:settings.leadingAnchor,constant:-4),notifications.centerYAnchor.constraint(equalTo:quickRow.centerYAnchor),
-            network.leadingAnchor.constraint(equalTo:settings.trailingAnchor,constant:4),network.centerYAnchor.constraint(equalTo:quickRow.centerYAnchor),
-            line.topAnchor.constraint(equalTo:quickRow.bottomAnchor,constant:1),line.heightAnchor.constraint(equalToConstant:1),
-            line.leadingAnchor.constraint(equalTo:dockPanel.leadingAnchor,constant:6),line.trailingAnchor.constraint(equalTo:dockPanel.trailingAnchor,constant:-6),
-            dock.centerXAnchor.constraint(equalTo:root.centerXAnchor),dock.widthAnchor.constraint(equalToConstant:MirrorWindowLayout.dockContentWidth),
-            dock.topAnchor.constraint(equalTo:line.bottomAnchor,constant:2),dock.bottomAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:-2)
+            dockWidth,dockHeight,
+            dockPanel.widthAnchor.constraint(greaterThanOrEqualToConstant:MirrorWindowLayout.dockMinimumWidth),
+            dockPanel.widthAnchor.constraint(lessThanOrEqualToConstant:MirrorWindowLayout.dockMaximumWidth),
+            dockPanel.heightAnchor.constraint(greaterThanOrEqualToConstant:MirrorWindowLayout.dockMinimumHeight),
+            dockPanel.heightAnchor.constraint(lessThanOrEqualToConstant:MirrorWindowLayout.dockPreferredHeight)
         ])
         clipLabel=label("⌘C / ⌘V · Text sync off",size:10);clipLabel.alignment = .center
         clipLabel.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
@@ -662,7 +726,7 @@ private final class MirrorPhoneStage:NSView {
         // Keep full telemetry in Diagnostics instead of constantly displaying debug numbers.
         statsLabel=label("Waiting for stream…",size:10,mono:true)
         root.addSubview(clipLabel)
-        chromeViews=[header,dockPanel,quickRow,dock,clipLabel]
+        chromeViews=[header,dockPanel,clipLabel]
         normalStageConstraints=[
             phoneStage.topAnchor.constraint(equalTo:header.bottomAnchor,constant:1),
             dockPanel.topAnchor.constraint(equalTo:phoneStage.bottomAnchor,constant:1)
@@ -671,7 +735,7 @@ private final class MirrorPhoneStage:NSView {
         NSLayoutConstraint.activate(normalStageConstraints+[
             header.topAnchor.constraint(equalTo:contentTop,constant:2),header.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:MirrorWindowLayout.headerSidePadding),header.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-MirrorWindowLayout.headerSidePadding),
             phoneStage.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:MirrorWindowLayout.stageSidePadding),phoneStage.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-MirrorWindowLayout.stageSidePadding),
-            dockPanel.centerXAnchor.constraint(equalTo:root.centerXAnchor),dockPanel.leadingAnchor.constraint(greaterThanOrEqualTo:root.leadingAnchor,constant:8),dockPanel.trailingAnchor.constraint(lessThanOrEqualTo:root.trailingAnchor,constant:-8),
+            dockPanel.centerXAnchor.constraint(equalTo:root.centerXAnchor),dockPanel.leadingAnchor.constraint(greaterThanOrEqualTo:root.leadingAnchor,constant:MirrorWindowLayout.dockSidePadding),dockPanel.trailingAnchor.constraint(lessThanOrEqualTo:root.trailingAnchor,constant:-MirrorWindowLayout.dockSidePadding),
             clipLabel.topAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:1),clipLabel.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:6),clipLabel.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-6),clipLabel.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-2),
             phoneStage.heightAnchor.constraint(greaterThanOrEqualToConstant:150)
         ])
@@ -1560,7 +1624,7 @@ private final class MirrorPhoneStage:NSView {
         test("dock-order",dockButtons.compactMap{$0.identifier?.rawValue} == ["lock","app-switcher","rotate","home","clipboard","audio","smart-performance","more"])
         test("dock-outline-artwork",dockButtons.allSatisfy{button in
             guard let id=button.identifier?.rawValue,MirrorDockGlyph(rawValue:id) != nil,let image=button.image else{return false}
-            return image.isTemplate && image.size == NSSize(width:18,height:18)
+            return image.isTemplate && image.size == NSSize(width:MirrorWindowLayout.dockGlyphSize,height:MirrorWindowLayout.dockGlyphSize) && (button as? MirrorToolButton)?.dockTile==true
         })
         test("home-round-primary",(dockButtons[3] as? MirrorToolButton)?.circular == true && (dockButtons[3] as? MirrorToolButton)?.primary == true && dockButtons[3].action == #selector(hardware(_:)))
         test("capture-outside-dock",!dockButtons.contains{$0 === captureButton} && captureButton.superview !== dockButtons[3].superview)
@@ -1588,6 +1652,15 @@ private final class MirrorPhoneStage:NSView {
         test("connected-device-controls",controlButtons.allSatisfy{$0.isEnabled})
         test("connected-camera-enabled",captureButton.isEnabled)
         test("connected-performance-enabled",ramButton.isEnabled)
+        test("dock-hover-press-feedback",(dockButtons+quickButtons).compactMap{$0 as? MirrorToolButton}.count==11 && (dockButtons+quickButtons).allSatisfy{button in
+            guard let b=button as? MirrorToolButton else{return false}
+            let wasEnabled=b.isEnabled;b.isEnabled=true
+            let idle=b.testDockFeedback(hovered:false,pressed:false),hover=b.testDockFeedback(hovered:true,pressed:false),press=b.testDockFeedback(hovered:true,pressed:true)
+            b.isEnabled=false
+            let disabled=b.testDockFeedback(hovered:true,pressed:true)
+            b.isEnabled=wasEnabled
+            return b.dockTile && hover.fill>idle.fill && press.fill>hover.fill && disabled.fill<hover.fill
+        })
         connected=true
         test("connected-hardware-menu-enabled",(audioMenuItems()+[siriMenuItem()]).allSatisfy{$0.isEnabled && validateMenuItem($0)})
         test("connected-system-menu-enabled",systemMenuItems().allSatisfy{$0.isEnabled && validateMenuItem($0)})
@@ -1652,27 +1725,27 @@ private final class MirrorPhoneStage:NSView {
                 test("\(label)-header-icons-aligned",headerRects.count==5 && headerRects.allSatisfy{rect in
                     abs(rect.width-MirrorWindowLayout.headerButtonSize)<0.5 && abs(rect.height-MirrorWindowLayout.headerButtonSize)<0.5 && abs(rect.midY-headerRects[0].midY)<0.5
                 } && zip(headerRects,headerRects.dropFirst()).allSatisfy{abs($0.1.minX-$0.0.maxX-MirrorWindowLayout.headerSpacing)<1})
+                let panel=dockButtons[0].superview!
+                panel.layoutSubtreeIfNeeded()
+                let panelRect=panel.convert(panel.bounds,to:root)
                 let dockRects=dockButtons.map{$0.convert($0.bounds,to:root)}
-                let ordered=zip(dockRects,dockRects.dropFirst()).allSatisfy{$0.0.maxX <= $0.1.minX+0.5}
-                test("\(label)-dock-spacing",ordered && dockRects.enumerated().allSatisfy{index,rect in
-                    let expected=index==3 ? MirrorWindowLayout.homeButtonSize:MirrorWindowLayout.dockButtonSize
-                    return abs(rect.width-expected)<0.5 && abs(rect.height-expected)<0.5
-                })
-                let homeRect=dockRects[3],cameraRect=captureButton.convert(captureButton.bounds,to:root)
-                test("\(label)-home-centered",abs(homeRect.midX-root.bounds.midX)<1)
+                let quickRects=quickButtons.map{$0.convert($0.bounds,to:root)}
+                let pitch=(panelRect.width-12)/8
+                let cameraRect=captureButton.convert(captureButton.bounds,to:root)
+                test("\(label)-dock-responsive-width",abs(panelRect.width-MirrorWindowLayout.dockPanelWidth(windowWidth:root.bounds.width))<1 && abs(panelRect.midX-root.bounds.midX)<1)
+                test("\(label)-dock-spacing",dockRects.count==8 && dockRects.allSatisfy{rect in
+                    abs(rect.width-dockRects[0].width)<0.5 && abs(rect.height-dockRects[0].height)<0.5 && abs(rect.midY-dockRects[0].midY)<0.5 && panelRect.insetBy(dx:-0.5,dy:-0.5).contains(rect)
+                } && zip(dockRects,dockRects.dropFirst()).allSatisfy{abs($0.1.midX-$0.0.midX-pitch)<1 && $0.1.minX-$0.0.maxX>=2})
+                test("\(label)-dock-symmetric",abs((dockRects.first!.midX+dockRects.last!.midX)/2-root.bounds.midX)<1)
                 test("\(label)-camera-outside-dock",dockRects.allSatisfy{!$0.intersects(cameraRect)} && cameraRect.minY>=videoRect.maxY-0.5)
-                test("\(label)-compact-dock",abs(dockRects.last!.maxX-dockRects.first!.minX-MirrorWindowLayout.dockContentWidth)<0.5)
                 let allRects=buttons.map{$0.convert($0.bounds,to:root)}
                 test("\(label)-chrome-no-overlap",allRects.enumerated().allSatisfy{index,rect in allRects.dropFirst(index+1).allSatisfy{!rect.intersects($0)}})
-                let quickRects=quickButtons.map{$0.convert($0.bounds,to:root)}
-                let quickOrdered=zip(quickRects,quickRects.dropFirst()).allSatisfy{$0.0.maxX<=$0.1.minX+0.5}
-                test("\(label)-quick-row-fit",quickOrdered && quickRects.allSatisfy{abs($0.width-MirrorWindowLayout.quickButtonWidth)<0.5 && abs($0.height-26)<0.5 && allowed.contains($0)})
+                let quickPitch=(panelRect.width-12)/3
+                test("\(label)-quick-row-fit",quickRects.count==3 && quickRects.allSatisfy{abs($0.width-(quickPitch-3))<1 && abs($0.height-MirrorWindowLayout.quickRowHeight)<0.5 && panelRect.insetBy(dx:-0.5,dy:-0.5).contains($0)})
                 test("\(label)-quick-row-separated",quickRects.allSatisfy{q in dockRects.allSatisfy{!q.intersects($0)}})
-                test("\(label)-quick-row-spacing",zip(quickRects,quickRects.dropFirst()).allSatisfy{abs($0.1.minX-$0.0.maxX-4)<1})
-                if abs(quickRects[1].midX-root.bounds.midX)>=1 {
-                    print("DETAIL ui/\(label) quick-row=\(quickRects.map{NSStringFromRect($0)}) root=\(NSStringFromRect(root.bounds))")
-                }
+                test("\(label)-quick-row-spacing",zip(quickRects,quickRects.dropFirst()).allSatisfy{abs($0.1.midX-$0.0.midX-quickPitch)<1 && $0.1.minX-$0.0.maxX>=2})
                 test("\(label)-quick-row-centered",abs(quickRects[1].midX-root.bounds.midX)<1)
+                test("\(label)-quick-title-fits",quickButtons[0].title==(quickRects[0].width>=MirrorWindowLayout.quickFullTitleWidth ? "Notifications":"Alerts"))
             }
         }
         for r in [0,90,180,270] {

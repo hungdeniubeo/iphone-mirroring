@@ -77,22 +77,59 @@ struct HEVCConfig {
     }
 }
 func normalizedRotation(_ degrees: Int) -> Int { let d = (degrees%360+360)%360; return [0,90,180,270].contains(d) ? d : 0 }
+// Dock feedback is independent of input dispatch and can be tested without AppKit.
+struct DockFeedback:Equatable {
+    let fill:CGFloat,outline:CGFloat
+    static func make(enabled:Bool,hovered:Bool,pressed:Bool,selected:Bool,primary:Bool)->DockFeedback {
+        if !enabled {return DockFeedback(fill:primary ? 0.035:0,outline:primary ? 0.10:0)}
+        if pressed {return DockFeedback(fill:0.23,outline:0.22)}
+        if hovered {return DockFeedback(fill:selected ? 0.20:0.15,outline:0.15)}
+        if selected {return DockFeedback(fill:0.095,outline:primary ? 0.23:0.10)}
+        return DockFeedback(fill:0,outline:0)
+    }
+}
 // Fit a compact portrait window while reserving enough width for every control.
 struct MirrorWindowLayout {
     static let defaultSize=CGSize(width:350,height:700)
     static let minimumSize=CGSize(width:265,height:440)
     static let landscapeMinimumSize=CGSize(width:265,height:290)
     static let stageSidePadding:CGFloat=1
-    static let dockButtonSize:CGFloat=24
-    static let dockSpacing:CGFloat=2
-    static let homeButtonSize:CGFloat=30
-    static let dockInnerOffset:CGFloat=homeButtonSize/2+dockButtonSize/2+4
-    static let dockOuterOffset:CGFloat=dockInnerOffset+3*(dockButtonSize+dockSpacing)
-    // Three controls left of Home, four right. Equal outer margins and a fixed
-    // center independent of stack fitting and the odd-width panel background.
-    static let dockOffsets:[CGFloat]=[-dockOuterOffset,-(dockOuterOffset+dockInnerOffset)/2,-dockInnerOffset,0,dockInnerOffset,dockInnerOffset+dockButtonSize+dockSpacing,dockInnerOffset+2*(dockButtonSize+dockSpacing),dockOuterOffset]
-    static let dockContentWidth:CGFloat=2*dockOuterOffset+dockButtonSize
-    static let dockWidth:CGFloat=dockContentWidth+7
+    static let dockSidePadding:CGFloat=8
+    static let dockMinimumWidth:CGFloat=249
+    static let dockMaximumWidth:CGFloat=420
+    static let dockMinimumHeight:CGFloat=64
+    static let dockPreferredHeight:CGFloat=70
+    static let dockGlyphSize:CGFloat=22
+    static let dockMaximumButtonSize:CGFloat=36
+    static let quickRowHeight:CGFloat=26
+    static let quickFullTitleWidth:CGFloat=100
+    struct LowerChromeFrames {
+        let buttons:[CGRect], quick:[CGRect], divider:CGRect
+        var fullNotificationTitle:Bool {quick[0].width>=MirrorWindowLayout.quickFullTitleWidth}
+    }
+    static func dockPanelWidth(windowWidth:CGFloat)->CGFloat {
+        min(dockMaximumWidth,max(dockMinimumWidth,windowWidth-2*dockSidePadding))
+    }
+    // Eight equal cells preserve bilateral symmetry; Home has the same center
+    // pitch as its neighbors, and is distinguished by its circular treatment.
+    // All controls are laid out in assigned bounds, not intrinsic button widths.
+    static func lowerChromeFrames(in bounds:CGRect)->LowerChromeFrames? {
+        guard bounds.origin.x.isFinite,bounds.origin.y.isFinite,bounds.width.isFinite,bounds.height.isFinite,
+              bounds.width>=dockMinimumWidth-0.5,bounds.height>=dockMinimumHeight-0.5 else{return nil}
+        let padding:CGFloat=6,inner=bounds.width-2*padding
+        let quickY=bounds.maxY-3-quickRowHeight,dividerY=quickY-2
+        let bottomY=bounds.minY+2,bottomHeight=dividerY-bottomY-2
+        let pitch=inner/8,edge=min(dockMaximumButtonSize,min(pitch-3,bottomHeight))
+        let icons=(0..<8).map { i in
+            CGRect(x:bounds.minX+padding+(CGFloat(i)+0.5)*pitch-edge/2,
+                   y:bottomY+(bottomHeight-edge)/2,width:edge,height:edge)
+        }
+        let quickPitch=inner/3
+        let quick=(0..<3).map { i in
+            CGRect(x:bounds.minX+padding+CGFloat(i)*quickPitch+1.5,y:quickY,width:quickPitch-3,height:quickRowHeight)
+        }
+        return LowerChromeFrames(buttons:icons,quick:quick,divider:CGRect(x:bounds.minX+padding,y:dividerY,width:inner,height:1))
+    }
     static let headerButtonSize:CGFloat=22
     static let headerGlyphSize:CGFloat=16
     static let headerSpacing:CGFloat=6
@@ -104,7 +141,6 @@ struct MirrorWindowLayout {
     static let headerUpdateWidth:CGFloat=70
     static let headerActionsWidth:CGFloat=5*headerButtonSize+headerUpdateWidth+5*headerSpacing
     static let headerMinimumWidth:CGFloat=2*headerSidePadding+headerStatusMinimum+headerStatusGap+headerActionsWidth
-    static let quickButtonWidth:CGFloat=78
     // Layout the header inside an already assigned rectangle. No preferred
     // status width or child intrinsic size may enlarge the outer window.
     static func headerFrames(in bounds:CGRect)->(status:CGRect,actions:[CGRect])? {
