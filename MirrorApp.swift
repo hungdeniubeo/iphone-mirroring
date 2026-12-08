@@ -348,6 +348,31 @@ private final class MirrorDockPanel:MirrorSurface {
     }
 }
 
+// The host occupies the full window width, with only its height participating
+// in dock sizing constraints. The 420pt panel cap is an internal layout
+// decision, never a constraint relating the panel to the window's root width.
+private final class MirrorDockHost:NSView {
+    private let panel:MirrorDockPanel
+    init(panel:MirrorDockPanel){
+        self.panel=panel
+        super.init(frame:.zero)
+        panel.translatesAutoresizingMaskIntoConstraints=true
+        panel.autoresizingMask=[]
+        addSubview(panel)
+    }
+    required init?(coder:NSCoder){fatalError("init(coder:) not supported")}
+    override func setFrameSize(_ newSize:NSSize){
+        let changed=frame.size != newSize
+        super.setFrameSize(newSize)
+        if changed {needsLayout=true}
+    }
+    override func layout(){
+        super.layout()
+        guard let frame=MirrorWindowLayout.dockPanelFrame(in:bounds) else{return}
+        if panel.frame != frame {panel.frame=frame}
+    }
+}
+
 // Standby is a separate native view: its rounded corners never mask the video.
 private final class MirrorStandbyView:NSView {
     private let symbol=NSImageView()
@@ -705,20 +730,17 @@ private final class MirrorPhoneStage:NSView {
         let network=quickButton("Network","wifi",#selector(openNetwork(_:)),"network","Open Control Center to switch Wi-Fi networks or cellular data")
         quickButtons=[notifications,settings,network];controlButtons += quickButtons;chromeButtons += quickButtons
         let dockPanel=MirrorDockPanel(buttons:dockButtons,quick:quickButtons)
-        dockPanel.translatesAutoresizingMaskIntoConstraints=false
-        root.addSubview(header);root.addSubview(phoneStage);root.addSubview(dockPanel)
-        // Prefer nearly the full window width, capped on large/landscape windows.
-        // Allow six points of vertical compression for the existing landscape minimum.
-        let dockWidth=dockPanel.widthAnchor.constraint(equalTo:root.widthAnchor,constant:-2*MirrorWindowLayout.dockSidePadding)
-        dockWidth.priority = .defaultHigh
-        let dockHeight=dockPanel.heightAnchor.constraint(equalToConstant:MirrorWindowLayout.dockPreferredHeight)
+        let dockHost=MirrorDockHost(panel:dockPanel)
+        dockHost.translatesAutoresizingMaskIntoConstraints=false
+        root.addSubview(header);root.addSubview(phoneStage);root.addSubview(dockHost)
+        // Reserve vertical space as before. The host's width follows the root;
+        // its manually placed panel cannot pull the root back to 420+16 points.
+        let dockHeight=dockHost.heightAnchor.constraint(equalToConstant:MirrorWindowLayout.dockPreferredHeight)
         dockHeight.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            dockWidth,dockHeight,
-            dockPanel.widthAnchor.constraint(greaterThanOrEqualToConstant:MirrorWindowLayout.dockMinimumWidth),
-            dockPanel.widthAnchor.constraint(lessThanOrEqualToConstant:MirrorWindowLayout.dockMaximumWidth),
-            dockPanel.heightAnchor.constraint(greaterThanOrEqualToConstant:MirrorWindowLayout.dockMinimumHeight),
-            dockPanel.heightAnchor.constraint(lessThanOrEqualToConstant:MirrorWindowLayout.dockPreferredHeight)
+            dockHeight,
+            dockHost.heightAnchor.constraint(greaterThanOrEqualToConstant:MirrorWindowLayout.dockMinimumHeight),
+            dockHost.heightAnchor.constraint(lessThanOrEqualToConstant:MirrorWindowLayout.dockPreferredHeight)
         ])
         clipLabel=label("⌘C / ⌘V · Text sync off",size:10);clipLabel.alignment = .center
         clipLabel.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
@@ -726,17 +748,17 @@ private final class MirrorPhoneStage:NSView {
         // Keep full telemetry in Diagnostics instead of constantly displaying debug numbers.
         statsLabel=label("Waiting for stream…",size:10,mono:true)
         root.addSubview(clipLabel)
-        chromeViews=[header,dockPanel,clipLabel]
+        chromeViews=[header,dockHost,clipLabel]
         normalStageConstraints=[
             phoneStage.topAnchor.constraint(equalTo:header.bottomAnchor,constant:1),
-            dockPanel.topAnchor.constraint(equalTo:phoneStage.bottomAnchor,constant:1)
+            dockHost.topAnchor.constraint(equalTo:phoneStage.bottomAnchor,constant:1)
         ]
         miniStageConstraints=[phoneStage.topAnchor.constraint(equalTo:contentTop,constant:1),phoneStage.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-2)]
         NSLayoutConstraint.activate(normalStageConstraints+[
             header.topAnchor.constraint(equalTo:contentTop,constant:2),header.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:MirrorWindowLayout.headerSidePadding),header.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-MirrorWindowLayout.headerSidePadding),
             phoneStage.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:MirrorWindowLayout.stageSidePadding),phoneStage.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-MirrorWindowLayout.stageSidePadding),
-            dockPanel.centerXAnchor.constraint(equalTo:root.centerXAnchor),dockPanel.leadingAnchor.constraint(greaterThanOrEqualTo:root.leadingAnchor,constant:MirrorWindowLayout.dockSidePadding),dockPanel.trailingAnchor.constraint(lessThanOrEqualTo:root.trailingAnchor,constant:-MirrorWindowLayout.dockSidePadding),
-            clipLabel.topAnchor.constraint(equalTo:dockPanel.bottomAnchor,constant:1),clipLabel.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:6),clipLabel.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-6),clipLabel.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-2),
+            dockHost.leadingAnchor.constraint(equalTo:root.leadingAnchor),dockHost.trailingAnchor.constraint(equalTo:root.trailingAnchor),
+            clipLabel.topAnchor.constraint(equalTo:dockHost.bottomAnchor,constant:1),clipLabel.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:6),clipLabel.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-6),clipLabel.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-2),
             phoneStage.heightAnchor.constraint(greaterThanOrEqualToConstant:150)
         ])
         setControls(false);setStatus("Starting USB bridge…");window.center()
@@ -1674,8 +1696,9 @@ private final class MirrorPhoneStage:NSView {
         test("recovering-shows-standby",!phoneStage.standby.isHidden && !phone.showsVideo && phone.displayLayer.superlayer?.isHidden==true)
         test("recovering-disables-device-controls",controlButtons.allSatisfy{!$0.isEnabled})
         test("recovering-cancels-capture",!captureButton.isEnabled && !captureBusy && captureTask==nil)
-        // Shrink, cross the status threshold in both directions, then grow.
-        let sizes=[MirrorWindowLayout.minimumSize,NSSize(width:266,height:440),NSSize(width:287,height:480),NSSize(width:288,height:480),MirrorWindowLayout.defaultSize,NSSize(width:420,height:740),NSSize(width:800,height:600),MirrorWindowLayout.minimumSize]
+        // Cross the header and dock-width thresholds in both directions.
+        // Keep the original 800x600 regression and shrink after wide windows.
+        let sizes=[MirrorWindowLayout.minimumSize,NSSize(width:266,height:440),NSSize(width:287,height:480),NSSize(width:288,height:480),MirrorWindowLayout.defaultSize,NSSize(width:420,height:740),NSSize(width:435,height:600),NSSize(width:436,height:600),NSSize(width:437,height:600),NSSize(width:800,height:600),NSSize(width:900,height:600),NSSize(width:437,height:480),NSSize(width:435,height:480),MirrorWindowLayout.minimumSize]
         for appearance in [NSAppearance.Name.aqua,.darkAqua] {
             root.appearance=NSAppearance(named:appearance)
             for size in sizes {
@@ -1684,7 +1707,7 @@ private final class MirrorPhoneStage:NSView {
                 let label="\(appearance.rawValue)-\(Int(size.width))x\(Int(size.height))"
                 let allowed=root.convert(window.contentLayoutRect,from:nil).insetBy(dx:-1,dy:-1)
                 let actual=window.contentRect(forFrameRect:window.frame).size
-                let actualFits=abs(actual.width-size.width)<1 && abs(actual.height-size.height)<1 && abs(root.bounds.width-actual.width)<1
+                let actualFits=abs(actual.width-size.width)<1 && abs(actual.height-size.height)<1 && abs(root.bounds.width-actual.width)<1 && abs(root.bounds.height-actual.height)<1
                 if !actualFits {
                     print("DETAIL ui/\(label) requested=\(NSStringFromSize(size)) actual=\(NSStringFromSize(actual)) root=\(NSStringFromRect(root.bounds)) allowed=\(NSStringFromRect(allowed))")
                 }
@@ -1732,7 +1755,12 @@ private final class MirrorPhoneStage:NSView {
                 let quickRects=quickButtons.map{$0.convert($0.bounds,to:root)}
                 let pitch=(panelRect.width-12)/8
                 let cameraRect=captureButton.convert(captureButton.bounds,to:root)
-                test("\(label)-dock-responsive-width",abs(panelRect.width-MirrorWindowLayout.dockPanelWidth(windowWidth:root.bounds.width))<1 && abs(panelRect.midX-root.bounds.midX)<1)
+                let host=panel.superview!
+                let hostRect=host.convert(host.bounds,to:root)
+                let expectedDockWidth=MirrorWindowLayout.dockPanelWidth(windowWidth:size.width)
+                test("\(label)-dock-host-spans-window",host.superview === root && abs(hostRect.width-size.width)<1 && abs(hostRect.minX-root.bounds.minX)<0.5 && panel.translatesAutoresizingMaskIntoConstraints)
+                test("\(label)-dock-responsive-width",abs(panelRect.width-expectedDockWidth)<1 && abs(panelRect.midX-(root.bounds.minX+size.width/2))<1)
+                test("\(label)-dock-within-host",hostRect.insetBy(dx:-0.5,dy:-0.5).contains(panelRect) && panelRect.minX-hostRect.minX>=MirrorWindowLayout.dockSidePadding-0.5 && hostRect.maxX-panelRect.maxX>=MirrorWindowLayout.dockSidePadding-0.5 && abs(panelRect.height-hostRect.height)<0.5)
                 test("\(label)-dock-spacing",dockRects.count==8 && dockRects.allSatisfy{rect in
                     abs(rect.width-dockRects[0].width)<0.5 && abs(rect.height-dockRects[0].height)<0.5 && abs(rect.midY-dockRects[0].midY)<0.5 && panelRect.insetBy(dx:-0.5,dy:-0.5).contains(rect)
                 } && zip(dockRects,dockRects.dropFirst()).allSatisfy{abs($0.1.midX-$0.0.midX-pitch)<1 && $0.1.minX-$0.0.maxX>=2})

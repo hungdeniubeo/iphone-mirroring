@@ -110,6 +110,14 @@ struct MirrorWindowLayout {
     static func dockPanelWidth(windowWidth:CGFloat)->CGFloat {
         min(dockMaximumWidth,max(dockMinimumWidth,windowWidth-2*dockSidePadding))
     }
+    // The host spans the actual window. Clamp only the visible panel, not
+    // the host or root; no maximum-width constraint escapes into Auto Layout.
+    static func dockPanelFrame(in host:CGRect)->CGRect? {
+        guard host.origin.x.isFinite,host.origin.y.isFinite,host.width.isFinite,host.height.isFinite,
+              host.width>=minimumSize.width-0.5,host.height>=dockMinimumHeight-0.5 else{return nil}
+        let width=min(max(0,host.width-2*dockSidePadding),dockPanelWidth(windowWidth:host.width))
+        return CGRect(x:host.midX-width/2,y:host.minY,width:width,height:host.height)
+    }
     // Eight equal cells preserve bilateral symmetry; Home has the same center
     // pitch as its neighbors, and is distinguished by its circular treatment.
     // All controls are laid out in assigned bounds, not intrinsic button widths.
