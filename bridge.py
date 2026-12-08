@@ -547,14 +547,18 @@ async def scan_usb_serials():
     return {d.serial for d in devices if d.is_usb}
 
 
+def normalize_usb_serial(serial):
+    return serial.replace('-', '').casefold()
+
+
 class USBPresence:
     """Two consecutive successful enumerations; errors are not detach evidence."""
     def __init__(self, serial):
-        self.serial = serial.casefold()
+        self.serial = normalize_usb_serial(serial)
         self.misses = 0
 
     def absent(self, serials):
-        if serials is None or self.serial in {s.casefold() for s in serials}:
+        if serials is None or self.serial in {normalize_usb_serial(s) for s in serials}:
             self.misses = 0
         else:
             self.misses = min(2, self.misses + 1)
@@ -566,14 +570,14 @@ async def listen_usb_detach(serial, on_detach, create=None):
     if create is None:
         from pymobiledevice3.usbmux import create_mux
         create = create_mux
-    target = serial.replace('-', '').casefold()
+    target = normalize_usb_serial(serial)
     mux = await asyncio.wait_for(create(), 2)
     try:
         await asyncio.wait_for(mux.listen(), 2)
         seen = False
         while True:
             await mux.receive_device_state_update()
-            present = any(d.is_usb and d.serial.replace('-', '').casefold() == target
+            present = any(d.is_usb and normalize_usb_serial(d.serial) == target
                           for d in mux.devices)
             if seen and not present:
                 on_detach()
@@ -623,7 +627,9 @@ async def poll_usb_presence(server, presence, status_file, scan, interval):
             await asyncio.wait_for(server._device_disconnected.wait(), timeout=interval)
         except TimeoutError:
             pass
-    # Upstream can also signal a dead tunnel before USB enumeration changes.
+    # Upstream may set the event without going through our loss handler.
+    setup_status(status_file, 'usb-lost', 'USB connection lost. Reconnecting automatically...',
+                 session=getattr(server, '_native_epoch', None))
     LOG.info('USB session lost; automatic recovery requested')
 
 
@@ -779,6 +785,12 @@ def install_patch(module, token, port, parent=0, status_file=None, warm=False):
             '        ssl=ssl_ctx,\n    )\n    _native_http_ready(self, http_server)\n    watchdog =')
         if warm:
             # A single supervisor owns SIGINT/SIGTERM across all sessions.
+            # Once USB is gone, do not spend the healthy-device timeout on
+            # each best-effort RPC cleanup. The tunnel and all tasks still
+            # have to close before the supervisor may open another one.
+            serve_source = replace_once(serve_source,
+                '            await asyncio.wait_for(coro, timeout=timeout)',
+                '            await asyncio.wait_for(coro, timeout=min(timeout, .75) if self._device_disconnected.is_set() else timeout)')
             serve_source = replace_once(serve_source, '    stop_event = asyncio.Event()',
                                         '    stop_event = self._native_stop_event')
             serve_source = replace_once(serve_source,
@@ -1065,7 +1077,7 @@ async def classify_mount_result(udid, output):
         serials = await scan_usb_serials()
     except Exception:
         return 'retry'
-    if udid.casefold() not in {s.casefold() for s in serials}:
+    if normalize_usb_serial(udid) not in {normalize_usb_serial(s) for s in serials}:
         return 'detached'
     return 'retry'
 
@@ -1077,7 +1089,7 @@ async def select_usb(status_file=None, expected=None, scan=None, interval=USB_DI
     while True:
         try:
             serials = sorted(await scan())
-            if len(serials) == 1 and (expected is None or serials[0].casefold() == expected.casefold()):
+            if len(serials) == 1 and (expected is None or normalize_usb_serial(serials[0]) == normalize_usb_serial(expected)):
                 if candidate == serials[0]:
                     return candidate
                 candidate = serials[0]
@@ -1205,7 +1217,7 @@ async def run_warm_sessions(args, server_class, udid, stop, make_tunnel=usb_tunn
         try:
             rsd = await asyncio.wait_for(tunnel.aopen(), timeout=12)
             actual = getattr(rsd, 'udid', None)
-            if not actual or actual.replace('-', '').casefold() != udid.replace('-', '').casefold():
+            if not actual or normalize_usb_serial(actual) != normalize_usb_serial(udid):
                 raise RuntimeError('USB tunnel device identity mismatch')
             if stop.is_set():
                 return 0
@@ -1217,6 +1229,14 @@ async def run_warm_sessions(args, server_class, udid, stop, make_tunnel=usb_tunn
             lost = server._device_disconnected.is_set()
         except Exception as exc:
             lost = server is not None and server._device_disconnected.is_set()
+            if not lost and not stop.is_set():
+                # Cable chatter can interrupt tunnel establishment itself.
+                # Only a successful enumeration is evidence of absence.
+                try:
+                    serials = await scan_usb_serials()
+                    lost = normalize_usb_serial(udid) not in {normalize_usb_serial(s) for s in serials}
+                except Exception:
+                    pass
             if not lost:
                 LOG.warning('Warm session failed (%s); use cold recovery', type(exc).__name__)
         finally:

@@ -397,7 +397,8 @@ private final class MirrorPhoneStage:NSView {
     private var bridgeRecovery=USBRecoveryBudget(),restartWork:DispatchWorkItem?
     private var bridgeEmbedded=false,bridgeWarmMode=false,legacyFallback=false,restartManual=false
     private var expectedUSBTarget:String?,activeSession:String?,warmLossSession:String?
-    private var warmLossAt:TimeInterval?,warmAckAt:TimeInterval?,clientGeneration=0,holdLastFrame=false
+    private var warmLossAt:TimeInterval?,warmAckAt:TimeInterval?,warmStartAt:TimeInterval?,clientGeneration=0,holdLastFrame=false
+    private var reconnectStartAt:TimeInterval?,lastReconnectMs:Double?
     private var streamRecoveryCount=0,bridgeRestartCount=0,lastRecoveryReason="None"
     private var liveActivity:NSObjectProtocol?
     private var inputHandshakeTask:URLSessionDataTask?,inputHandshakeEpoch=0
@@ -1118,6 +1119,7 @@ private final class MirrorPhoneStage:NSView {
     @objc private func showDiagnostics(_ sender:Any?) {
         let alert=NSAlert();alert.messageText="Stream diagnostics"
         alert.informativeText=(statsLabel.toolTip ?? statsLabel.stringValue)+"\n\nStream recovery requests: \(streamRecoveryCount)\nBridge restarts: \(bridgeRestartCount)\nLast recovery: \(lastRecoveryReason)"
+        if let ms=lastReconnectMs {alert.informativeText += String(format:"\nLast warm reconnect (tunnel start to live controls): %.0f ms",ms)}
         alert.addButton(withTitle:"Done");alert.addButton(withTitle:"Open Log")
         alert.beginSheetModal(for:window){[weak self] result in if result == .alertSecondButtonReturn{self?.showLog(nil)}}
     }
@@ -1150,7 +1152,7 @@ private final class MirrorPhoneStage:NSView {
     private func clearSetup() {
         setupTimer?.invalidate();setupTimer=nil
         if let dir=setupDirectory {try? FileManager.default.removeItem(at:dir)}
-        setupDirectory=nil;lastSetup=nil;activeSession=nil;warmLossSession=nil;warmLossAt=nil;warmAckAt=nil
+        setupDirectory=nil;lastSetup=nil;activeSession=nil;warmLossSession=nil;warmLossAt=nil;warmAckAt=nil;warmStartAt=nil
     }
     private func rememberUSBTarget() {
         guard let path=setupDirectory?.appendingPathComponent("target"),
@@ -1173,7 +1175,7 @@ private final class MirrorPhoneStage:NSView {
     }
     private func beginWarmLoss(_ session:String) {
         guard warmLossSession != session else{return}
-        warmLossSession=session;warmLossAt=ProcessInfo.processInfo.systemUptime;warmAckAt=nil
+        warmLossSession=session;warmLossAt=ProcessInfo.processInfo.systemUptime;warmAckAt=nil;warmStartAt=nil;reconnectStartAt=nil
         lastRecoveryReason="USB device or tunnel disconnected";streamRecoveryCount+=1
         holdLastFrame=holdLastFrame || connected
         rememberUSBTarget()
@@ -1206,13 +1208,18 @@ private final class MirrorPhoneStage:NSView {
         if !changed {
             // A wire-level disconnect can arrive before the status file. If
             // the bridge never acknowledges it, fall back to a full restart.
-            if warmAckAt==nil,let since=warmLossAt,ProcessInfo.processInfo.systemUptime-since>=10,
+            if next.state=="starting",let since=warmStartAt,ProcessInfo.processInfo.systemUptime-since>=45,
+               deviceManager?.isDeviceOperationRunning != true {
+                requestBridgeRestart("USB tunnel startup timed out",confirmedLoss:true)
+            }else if warmAckAt==nil,let since=warmLossAt,ProcessInfo.processInfo.systemUptime-since>=10,
                deviceManager?.isDeviceOperationRunning != true {
                 requestBridgeRestart("USB loss status timed out",confirmedLoss:true)
             }
             return
         }
         warmLossSession=nil;warmLossAt=nil;warmAckAt=nil
+        warmStartAt=bridgeWarmMode && next.state=="starting" ? ProcessInfo.processInfo.systemUptime:nil
+        if let start=warmStartAt,holdLastFrame {reconnectStartAt=start}
         setStatus(next.message)
         if next.state=="stream",let port=next.port,(1024...65535).contains(port) {
             if bridgeWarmMode {
@@ -1237,6 +1244,7 @@ private final class MirrorPhoneStage:NSView {
     private func recoverInputConnection(_ reason:String) {
         cancelInputHandshake()
         setLiveActivity(false);bridgeRecovery.unavailable(at:ProcessInfo.processInfo.systemUptime)
+        holdLastFrame=holdLastFrame || connected
         pump?.reset();phone.stopInputLocally();clipboard?.setConnected(false);connected=false;setControls(false)
         lastRecoveryReason=reason;setStatus("Recovering input…")
         stream?.recoverInput(reason)
@@ -1256,6 +1264,7 @@ private final class MirrorPhoneStage:NSView {
                 switch result {
                 case .success:
                     self.connected=true;self.bridgeRecovery.ready(at:ProcessInfo.processInfo.systemUptime)
+                    if let start=self.reconnectStartAt {self.lastReconnectMs=(ProcessInfo.processInfo.systemUptime-start)*1000;self.reconnectStartAt=nil}
                     self.pump.ready=true;self.setStatus(text,ready:true);self.setControls(true);self.clipboard.setConnected(true)
                     if self.window.attachedSheet==nil {self.window.makeFirstResponder(self.phone)}
                     self.pollExpiryAlerts()
@@ -1307,6 +1316,7 @@ private final class MirrorPhoneStage:NSView {
         guard !closing,!restartRequested else{return}
         lastRecoveryReason=reason;bridgeRestartCount+=1
         restartManual=manual
+        reconnectStartAt=nil
         if manual {bridgeRecovery=USBRecoveryBudget();legacyFallback=false;expectedUSBTarget=nil;holdLastFrame=false}
         else {rememberUSBTarget();if bridgeWarmMode {legacyFallback=true};holdLastFrame=holdLastFrame || connected}
         restartWork?.cancel();restartWork=nil
@@ -1416,6 +1426,8 @@ private final class MirrorPhoneStage:NSView {
             if ready {self.establishInput(text,generation:g)}
             else{
                 let hadInput=self.connected || self.inputHandshakeTask != nil
+                if text.lowercased().contains("paused") {self.holdLastFrame=false}
+                else if self.connected {self.holdLastFrame=true}
                 self.cancelInputHandshake()
                 self.bridgeRecovery.unavailable(at:ProcessInfo.processInfo.systemUptime);self.setLiveActivity(false)
                 self.connected=false
