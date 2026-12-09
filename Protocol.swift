@@ -430,8 +430,10 @@ struct USBRecoveryBudget {
         if firstFailure==nil {firstFailure=now}
         failures=min(failures+1,16)
     }
-    func shouldRestartBridge(at now:TimeInterval)->Bool {
-        failures>=3 && firstFailure.map{now-$0>=18}==true
+    func shouldRestartBridge(at now:TimeInterval,previouslyLive:Bool=false)->Bool {
+        // Previously working media is not a cold developer-service startup.
+        // Allow one local retry, then replace a stale session sooner.
+        failures >= (previouslyLive ? 2:3) && firstFailure.map{now-$0 >= (previouslyLive ? 5:18)}==true
     }
     var streamDelay:TimeInterval {min(3,0.25*pow(1.6,Double(max(0,failures-1))))}
     var bridgeDelay:TimeInterval {min(6,0.4*pow(1.8,Double(max(0,failures-1))))}

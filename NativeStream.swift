@@ -413,7 +413,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
     private var configTask: URLSessionDataTask?
     private var parser=RecordParser(), format: CMVideoFormatDescription?
     private var display: DisplayInfo?, rotation=0
-    private var waitingKey=true, running=false, hasSample=false
+    private var waitingKey=true, running=false, hasSample=false, previouslyLive=false
     private var generation=0, recovery=USBRecoveryBudget()
     private var lastRecordAt:TimeInterval?,pausedSince:TimeInterval?
     private var keyRequests=0,escalated=false
@@ -455,7 +455,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
         DispatchQueue.main.async { [weak self] in self?.onStatus?(text,ready) }
     }
     func start() { queue.async { [weak self] in
-        guard let self=self,!self.running else {return};self.running=true;self.recovery=USBRecoveryBudget();self.escalated=false;self.connect();self.startStats()
+        guard let self=self,!self.running else {return};self.running=true;self.recovery=USBRecoveryBudget();self.escalated=false;self.previouslyLive=false;self.connect();self.startStats()
     } }
     func recoverInput(_ reason:String) { queue.async { [weak self] in
         guard let self=self,self.running,!self.escalated,self.hasSample else{return}
@@ -548,7 +548,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
         parser.reset();pending.removeAll();resetPerformance();format=nil;display=nil;rotation=0;waitingKey=true;flushedForKey=false;hasSample=false;recoverySince=nil;lastGeometry=nil
         lastRecordAt=nil;pausedSince=nil;keyRequests=0;lastPLI = -100
         layer.flush();status("Connecting to USB iPhone…",false)
-        configTask=api.send("/codec",timeout:12) { [weak self] result in
+        configTask=api.send("/codec",timeout:previouslyLive ? 8:12) { [weak self] result in
             guard let self=self else {return};self.queue.async {
                 guard self.running,self.generation==g else {return}
                 do {
@@ -557,7 +557,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
                     let task=self.session.dataTask(with:r);self.task=task;self.lastRecordAt=ProcessInfo.processInfo.systemUptime;task.resume()
                     let deadline=DispatchWorkItem { [weak self] in
                         guard let self=self,self.running,self.generation==g,!self.hasSample else {return};self.retry("Waiting for a keyframe")
-                    };self.firstDeadline=deadline;self.queue.asyncAfter(deadline:.now()+15,execute:deadline)
+                    };self.firstDeadline=deadline;self.queue.asyncAfter(deadline:.now()+(self.previouslyLive ? 8:15),execute:deadline)
                 } catch {self.retry("Waiting for USB stream: \(error.localizedDescription)")}
             }
         }
@@ -571,7 +571,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
         recovery.failed(at:now)
         DispatchQueue.main.async{[weak self] in self?.onRecovery?(reason)}
         // A confirmed dead device/tunnel cannot recover by retrying /codec.
-        if bridgeLost || recovery.shouldRestartBridge(at:now) {
+        if bridgeLost || recovery.shouldRestartBridge(at:now,previouslyLive:previouslyLive) {
             escalated=true;status("Reconnecting USB bridge…",false)
             DispatchQueue.main.async{[weak self] in self?.onBridgeRecovery?(reason)}
             return
@@ -715,7 +715,7 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
             do {try enqueue(rec)} catch {waitingKey=true;flushedForKey=false;skipped+=pending.count+1;pending.removeAll();requestKey();return}
             waitingKey=false;flushedForKey=false
             if rec.type != 1 {recoverySince=nil;keyRequests=0}
-            if !hasSample {hasSample=true;recovery.ready(at:ProcessInfo.processInfo.systemUptime);firstDeadline?.cancel();firstDeadline=nil;status("Connected · native HEVC",true)}
+            if !hasSample {hasSample=true;previouslyLive=true;recovery.ready(at:ProcessInfo.processInfo.systemUptime);firstDeadline?.cancel();firstDeadline=nil;status("Connected · native HEVC",true)}
         }
         if !pending.isEmpty && !drainScheduled {
             drainScheduled=true;queue.asyncAfter(deadline:.now() + .milliseconds(4)) { [weak self] in
