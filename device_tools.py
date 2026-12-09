@@ -1492,7 +1492,7 @@ async def device_info(lockdown, serial):
                 free=free if type(free) is int and free >= 0 else None)
 
 
-async def verified_install(lockdown, path, candidate, developer, serial, list_devices, progress):
+async def verified_install(lockdown, path, candidate, developer, serial, list_devices, progress, *, before_install=None):
     """Stage the original IPA via AFC, read it back, then request installation.
 
     A successful hash comparison proves the staged archive matches the bytes
@@ -1551,6 +1551,8 @@ async def verified_install(lockdown, path, candidate, developer, serial, list_de
             if remote_hash.digest() != local_hash.digest() or (await afc.stat(remote)).get('st_size') != expected:
                 raise DeviceError('USB transfer verification failed: staged IPA differs from the original. No install was requested.')
             choose_usb(await asyncio.wait_for(list_devices(), 5), serial)
+            if before_install is not None:
+                await before_install()
             emit('progress', text='USB verified · iOS checking signature and installing…', percent=90)
             options = {'PackageType': 'Developer'} if developer else {}
             try:
@@ -1582,13 +1584,29 @@ def file_digest(path):
     return digest.hexdigest()
 
 
-def library_entry(serial, bundle):
+UPDATE_PENDING = 'update.pending.json'
+
+
+def has_pending_update(serial,bundle):
+    return os.path.lexists(library_folder(serial,bundle)/UPDATE_PENDING)
+
+
+def library_entry(serial, bundle, *, include_pending=False):
     folder = library_folder(serial, bundle)
     try:
         manifest = folder / 'entry.json'
         if folder.is_symlink() or manifest.is_symlink() or manifest.stat().st_size > 16384:
             return None
+        if not include_pending and has_pending_update(serial,bundle):
+            return None
         record = json.loads(manifest.read_text(encoding='utf-8'))
+        return validate_library_record(record,folder,bundle)
+    except (OSError, ValueError, TypeError, KeyError, DeviceError):
+        return None
+
+
+def validate_library_record(record,folder,bundle):
+    try:
         if not isinstance(record, dict) or record.get('bundle') != bundle:
             return None
         original, team = record['original'], record['team']
@@ -1641,6 +1659,8 @@ async def copy_library_source(source, destination):
 
 async def install_and_remember(args, serial, list_devices, connect, progress):
     target = quick_requested_bundle(args)
+    if has_pending_update(serial,target):
+        raise DeviceError('A previous update has an unverified result. Refresh App Manager to reconcile it before changing this app.')
     version=validated_version(getattr(args,'version_override',None))
     build=validated_version(getattr(args,'build_override',None))
     if not getattr(args, 'remember', False):
@@ -1709,9 +1729,23 @@ async def install_and_remember(args, serial, list_devices, connect, progress):
             archive.unlink(missing_ok=True)
 
 
-def annotate_library(rows, serial):
+def annotate_library(rows, serial, raw=None):
     for row in rows:
-        saved = library_entry(serial, row['bundleID'])
+        bundle=row['bundleID']
+        pending=has_pending_update(serial,bundle)
+        saved = library_entry(serial,bundle,include_pending=True) if pending else library_entry(serial,bundle)
+        if saved:
+            row['updateOriginal']=saved[0]['original']
+            if raw is not None:
+                row['updateBuild']=text_value(raw.get(bundle,{}).get('CFBundleVersion'),'Unknown')
+            row['updatePending']=pending
+            row['updateReady']=not pending and saved[0]['version']==row['version'] and 'profileExpiry' in row and row.get('updateBuild','Unknown')!='Unknown'
+        if pending:
+            row['updatePending']=True
+            # Direct profile refresh can remain available; never reinstall an
+            # old archive while an interrupted installation is ambiguous.
+            row['renewalReason']='Previous update not yet verified. Refresh; if still pending, right-click this app and choose Review Interrupted Update. Cached IPA actions are paused.'
+            continue
         if saved and saved[0]['version'] == row['version']:
             row['librarySaved'] = True
             if not row.get('profileRenewable'):
@@ -1962,6 +1996,348 @@ async def rename_installed_app(args, serial, list_devices, connect, proxy_type, 
         expected_identifier=record['identifier'],expected_digest=record['sha256'],
         rename_base=current,rename_profile_data=blobs.get(current.get('UUID')))
     await rename_saved_install(rename,record,archive,serial,list_devices,connect,progress)
+
+
+def update_version_key(value):
+    value=validated_version(value)
+    if value is None:
+        raise DeviceError('A numeric IPA version and build are required for managed update.')
+    parts=tuple(int(part) for part in value.split('.'))
+    return parts+(0,)*(3-len(parts))
+
+
+def update_is_newer(version,build,old_version,old_build):
+    # Do not infer that different bytes with identical metadata were installed.
+    # Distinct version/build also lets a read-only refresh reconcile an
+    # interrupted update without reinstalling either archive.
+    return (update_version_key(version),update_version_key(build))>(update_version_key(old_version),update_version_key(old_build))
+
+
+def parse_update_targets(values):
+    if not values or len(values)>32:
+        raise DeviceError('Choose one to 32 installed apps to update.')
+    targets=[]
+    for value in values:
+        try:
+            item=json.loads(value)
+            if not isinstance(item,dict) or set(item)!={'bundle','version','build'}:
+                raise ValueError('Invalid target')
+            validate_bundle_id(item['bundle'])
+            update_version_key(item['version']);update_version_key(item['build'])
+        except (ValueError,TypeError,KeyError,DeviceError) as exc:
+            raise DeviceError('Invalid update target. Refresh App Manager.') from exc
+        targets.append(item)
+    if len({item['bundle'] for item in targets})!=len(targets):
+        raise DeviceError('An installed app was selected twice. Nothing was installed.')
+    return targets
+
+
+def write_private_json(path,record):
+    with path.open('x',encoding='utf-8') as stream:
+        os.chmod(path,0o600)
+        json.dump(record,stream,ensure_ascii=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def record_build(record,archive):
+    source=inspect_ipa(archive)
+    if source['bundleID']!=record['original'] or (record.get('versionOverride') or source['version'])!=record['version']:
+        raise DeviceError('Saved IPA metadata does not match its installation record.')
+    return record.get('buildOverride') or source['buildVersion']
+
+
+def check_update_target(target,record,raw,profiles,serial):
+    bundle=target['bundle']
+    existing=raw.get(bundle)
+    if not isinstance(existing,dict) or text_value(existing.get('CFBundleShortVersionString'),'Unknown')!=target['version'] or text_value(existing.get('CFBundleVersion'),'Unknown')!=target['build']:
+        raise DeviceError('Selected app, version or build changed. Refresh App Manager.')
+    return ensure_managed_rename_identity(bundle,existing,profiles,serial,record['team'],
+            dict(signingIdentity=record['identity'],signingIdentifier=record['identifier']))
+
+
+async def read_update_state(lockdown,proxy_type):
+    async with proxy_type(lockdown=lockdown) as proxy:
+        raw=await asyncio.wait_for(proxy.get_apps(application_type='User'),15)
+    return raw,await read_device_profiles(lockdown)
+
+
+async def prepare_managed_update(target,source,serial,list_devices,connect,proxy_type):
+    bundle=target['bundle']
+    saved=library_entry(serial,bundle)
+    if not saved:
+        raise DeviceError('No verified saved IPA record for this exact installed app. Refresh App Manager.')
+    record,archive=saved
+    if record['original']!=source['bundleID'] or record['version']!=target['version']:
+        raise DeviceError('The selected app is not a matching managed installation.')
+    if file_digest(archive)!=record['sha256'] or record_build(record,archive)!=target['build']:
+        raise DeviceError('Saved IPA integrity or installed build differs. Nothing was installed.')
+    if not update_is_newer(source['version'],source['buildVersion'],target['version'],target['build']):
+        raise DeviceError('Managed update requires a newer version or build for every selected app. Nothing was installed.')
+    blobs={}
+    row,metadata,profiles=await read_renewal_target(serial,bundle,list_devices,connect,proxy_type,profile_blobs=blobs)
+    base=check_update_target(target,record,{bundle:metadata},profiles,serial)
+    if not any(r['id']==record['team'] and r['identity']==record['identity'] for r in await signing_teams(record['identity'])):
+        raise DeviceError('The original Apple Development private key is unavailable. Nothing was installed.')
+    # Preserve each installed display name, even for different clones. Use
+    # the version/build from the incoming IPA, not old manual overrides.
+    name=validated_display_name(row['name'])
+    return dict(target=target,old=record,old_archive=archive,base=base,profile_data=blobs.get(base.get('UUID')),
+                display=name,pending=False,committed=False)
+
+
+async def stage_managed_update(plan,snapshot,source,digest,serial,allow_reduced,work):
+    old=plan['old'];bundle=plan['target']['bundle'];folder=plan['old_archive'].parent
+    archive=folder/(uuid.uuid4().hex+'.ipa')
+    staged=folder/(uuid.uuid4().hex+'.update.tmp')
+    plan.update(archive=archive,staged=staged)
+    if await copy_library_source(snapshot,archive)!=digest:
+        raise DeviceError('New IPA changed while staging. Nothing was installed.')
+    profile_args=argparse.Namespace(rename_base=plan['base'],team=old['team'],
+        preferred_identity=old['identity'],expected_identifier=old['identifier'],rename_profile_data=plan['profile_data'])
+    # Reuse the installed profile only if its complete authorization, exact
+    # application identifier, signing key and expiry remain compatible.
+    profile_path=await prepare_rename_profile(work,profile_args,bundle,serial)
+    signed=work/'signed.ipa'
+    signing=argparse.Namespace(path=str(archive),output=str(signed),profile=None,bundle=source['bundleID'],
+        new_bundle=bundle,allow_reduced=allow_reduced,display_name=plan['display'],
+        rename_base=plan['base'],rename_identifier=old['identifier'])
+    async def provide_profile(_):
+        return profile_path
+    candidate=await sign_ipa(signing,serial,profile_provider=provide_profile,required_team=old['team'],
+                             report=False,preferred_identity=old['identity'])
+    if (not candidate or candidate.get('bundleID')!=bundle or candidate.get('version')!=source['version']
+            or candidate.get('buildVersion')!=source['buildVersion'] or candidate.get('name')!=plan['display']
+            or not candidate.get('profile') or not candidate.get('resources')
+            or candidate.get('signingIdentity')!=old['identity'] or candidate.get('signingIdentifier')!=old['identifier']
+            or not rename_profile_compatible(candidate.get('renameProfile'),plan['base'],bundle,serial,
+                                              old['team'],old['identity'],old['identifier'])):
+        raise DeviceError('Signed update did not preserve the selected app identity or requested version. Nothing was installed.')
+    new=dict(old,file=archive.name,sha256=digest,version=source['version'],name=source['name'],
+             allowReduced=allow_reduced,installedAt=datetime.now(timezone.utc).isoformat())
+    new.pop('versionOverride',None);new.pop('buildOverride',None)
+    if plan['display']!=source['name']:
+        new['displayName']=plan['display']
+    else:
+        new.pop('displayName',None)
+    if not validate_library_record(new,folder,bundle):
+        raise DeviceError('New renewal record failed validation. Nothing was installed.')
+    write_private_json(staged,new)
+    plan.update(new=new,candidate=candidate,signed=signed)
+
+
+async def apply_managed_update(plan,serial,list_devices,connect,proxy_type,progress):
+    old=plan['old'];new=plan['new'];target=plan['target'];bundle=target['bundle']
+    folder=plan['old_archive'].parent;marker=folder/UPDATE_PENDING
+    choose_usb(await asyncio.wait_for(list_devices(),5),serial)
+    async with await asyncio.wait_for(connect(serial=serial,connection_type='USB',pair_timeout=20),30) as lockdown:
+        if lockdown.udid!=serial:
+            raise DeviceError('Device changed. No update was requested.')
+        if lockdown.has_developer_mode and not await asyncio.wait_for(lockdown.get_developer_mode_status(),5):
+            raise DeviceError('Enable Developer Mode before updating.')
+        async def confirm_before_install():
+            if library_entry(serial,bundle)!=(old,plan['old_archive']):
+                raise DeviceError('Saved installation changed during preparation. Nothing was installed.')
+            raw,profiles=await read_update_state(lockdown,proxy_type)
+            current=check_update_target(target,old,raw,profiles,serial)
+            if not rename_profile_compatible(plan['candidate']['renameProfile'],current,bundle,serial,
+                                              old['team'],old['identity'],old['identifier']):
+                raise DeviceError('Installed profile changed during preparation. Nothing was installed.')
+            choose_usb(await asyncio.wait_for(list_devices(),5),serial)
+            # Publish a durable journal immediately before the one allowed
+            # Install request. Keep both originals if the outcome is unknown.
+            journal=dict(owner=os.getpid(),old=old,new=new,oldBuild=target['build'],newBuild=plan['candidate']['buildVersion'])
+            try:
+                write_private_json(marker,journal)
+            except FileExistsError as exc:
+                raise DeviceError('Another update is already pending for this app.') from exc
+            except OSError:
+                # A partial journal must never permit a stale cached install.
+                plan['pending']=has_pending_update(serial,bundle)
+                raise
+            plan['pending']=True
+        # Fail before uploading when the target changed; repeat the check
+        # immediately before the verified transfer is sent to iOS to install.
+        raw,profiles=await read_update_state(lockdown,proxy_type)
+        check_update_target(target,old,raw,profiles,serial)
+        await verified_install(lockdown,plan['signed'],plan['candidate'],True,serial,list_devices,progress,
+                               before_install=confirm_before_install)
+        if not plan['pending']:
+            raise DeviceError('Update acknowledgement did not include the pre-install check. Refresh before retrying.')
+        expected=dict(bundle=bundle,version=new['version'],build=plan['candidate']['buildVersion'])
+        last=None
+        for delay in (0,.3,.7):
+            if delay:await asyncio.sleep(delay)
+            try:
+                raw,profiles=await read_update_state(lockdown,proxy_type)
+                check_update_target(expected,new,raw,profiles,serial)
+                last=None
+                break
+            except (DeviceError,OSError,TimeoutError) as exc:
+                last=exc
+        if last is not None:
+            raise DeviceError('iOS acknowledged the update, but the new version/build could not be verified. Refresh App Manager; do not reinstall automatically.') from last
+    # Atomic local publication only after readback. No deletion of the old
+    # archive before this point, and no uninstall/rollback on any failure.
+    if library_entry(serial,bundle,include_pending=True)!=(old,plan['old_archive']):
+        raise DeviceError('Updated app verified, but its local record changed. Refresh App Manager.')
+    os.replace(plan['staged'],folder/'entry.json')
+    marker.unlink()
+    plan['committed']=True
+    plan['pending']=False
+    with contextlib.suppress(OSError):
+        plan['old_archive'].unlink()
+
+
+async def managed_update_apps(args,serial,list_devices,connect,proxy_type,progress):
+    if not args.approve_provisioning or not args.device or args.device!=serial:
+        raise DeviceError('Confirm the selected apps and iPhone before updating.')
+    targets=parse_update_targets(args.update_target)
+    expected=dict(bundleID=args.bundle,version=args.app_version,buildVersion=args.source_build)
+    update_version_key(expected['version']);update_version_key(expected['buildVersion'])
+    plans=[];completed=[]
+    try:
+        with tempfile.TemporaryDirectory(prefix='iphonemirror-update-') as tmp:
+            root=Path(tmp);snapshot=root/'incoming.ipa'
+            digest=await copy_library_source(args.path,snapshot)
+            source=inspect_ipa(snapshot)
+            if any(source.get(k)!=v for k,v in expected.items()):
+                raise DeviceError('The incoming IPA changed after selection. Choose it again.')
+            for target in targets:
+                emit('progress',text='Checking existing app '+target['bundle']+'…')
+                plans.append(await prepare_managed_update(target,source,serial,list_devices,connect,proxy_type))
+            # Every selected copy must pass signing and local archive staging
+            # before the first installation can change any device app.
+            for index,plan in enumerate(plans):
+                work=root/str(index);work.mkdir(mode=0o700)
+                emit('progress',text=f'Preparing update {index+1}/{len(plans)}…')
+                await stage_managed_update(plan,snapshot,source,digest,serial,bool(args.allow_reduced),work)
+            for index,plan in enumerate(plans):
+                emit('progress',text=f'Updating {index+1}/{len(plans)}: {plan["display"]}…')
+                await apply_managed_update(plan,serial,list_devices,connect,proxy_type,progress)
+                completed.append(plan['target']['bundle'])
+        emit('progress',text=f'Updated and verified {len(completed)} app(s).')
+    except Exception as exc:
+        prefix=f'Updated and verified {len(completed)} of {len(targets)} apps. Stopped without automatic retry or uninstall.'
+        if completed:prefix+='\nCompleted: '+', '.join(completed)
+        if any(p['pending'] for p in plans):prefix+='\nOne installation has an unverified result. Both IPA originals were retained. Refresh App Manager to reconcile before retrying.'
+        kind=type(exc) if isinstance(exc,PROVISIONING_BLOCKERS+(ProfileFolderRepairRequired,ProfileNotExtended)) else DeviceError
+        raise kind(prefix+'\n\n'+describe_error(exc,'install')) from exc
+    finally:
+        for plan in plans:
+            if not plan['committed'] and not plan['pending'] and 'archive' in plan:
+                for path in (plan['archive'],plan['staged']):
+                    with contextlib.suppress(OSError):path.unlink(missing_ok=True)
+            elif plan['pending'] and 'staged' in plan:
+                # The journal contains the new manifest; keep both archives.
+                with contextlib.suppress(OSError):plan['staged'].unlink(missing_ok=True)
+
+
+def abandoned_update_journal(serial,bundle):
+    """Capture the journal only after its writer has exited."""
+    folder=library_folder(serial,bundle);marker=folder/UPDATE_PENDING
+    try:
+        if folder.is_symlink() or marker.is_symlink() or not 0<marker.stat().st_size<=65536:
+            return None
+        data=marker.read_bytes()
+        if not 0<len(data)<=65536:return None
+        owner=json.loads(data)['owner']
+        if type(owner) is not int or owner<=1:return None
+        try:
+            os.kill(owner,0)
+        except ProcessLookupError:
+            return data
+    except (OSError,ValueError,TypeError,KeyError):
+        pass
+    return None
+
+
+def reconcile_update_record(serial,bundle,raw,profiles,*,journal_data,allow_old=False):
+    """Read-only device reconciliation after the journal writer exited.
+    Automatic refresh only accepts the new version: the old version may still
+    be visible while iOS is finishing an interrupted installation. Clearing
+    an unresolved old version requires a separate explicit user decision.
+    """
+    folder=library_folder(serial,bundle);marker=folder/UPDATE_PENDING
+    try:
+        if not journal_data or abandoned_update_journal(serial,bundle)!=journal_data:
+            return False
+        journal=json.loads(journal_data)
+        old=journal['old'];new=journal['new']
+        old_saved=validate_library_record(old,folder,bundle);new_saved=validate_library_record(new,folder,bundle)
+        if not old_saved or not new_saved or old_saved[1]==new_saved[1]:
+            return False
+        if any(old.get(k)!=new.get(k) for k in ('bundle','original','team','identity','identifier','clone','customBundle')):
+            return False
+        if not update_is_newer(new['version'],journal['newBuild'],old['version'],journal['oldBuild']):
+            return False
+        current=library_entry(serial,bundle,include_pending=True)
+        if current!=old_saved and current!=new_saved:return False
+        actual=raw.get(bundle,{})
+        version=text_value(actual.get('CFBundleShortVersionString'),'Unknown')
+        build=text_value(actual.get('CFBundleVersion'),'Unknown')
+        if (version,build)==(new['version'],journal['newBuild']):
+            chosen,unused=new_saved,old_saved
+        elif allow_old and (version,build)==(old['version'],journal['oldBuild']) and current==old_saved:
+            chosen,unused=old_saved,new_saved
+        else:
+            return False
+        check_update_target(dict(bundle=bundle,version=version,build=build),chosen[0],raw,profiles,serial)
+        if record_build(*chosen)!=build or file_digest(chosen[1])!=chosen[0]['sha256']:
+            return False
+        if current!=chosen:
+            temp=folder/(uuid.uuid4().hex+'.update.tmp')
+            try:
+                write_private_json(temp,chosen[0]);os.replace(temp,folder/'entry.json')
+            finally:
+                temp.unlink(missing_ok=True)
+        marker.unlink()
+        with contextlib.suppress(OSError):unused[1].unlink()
+        return True
+    except (OSError,ValueError,TypeError,KeyError,DeviceError,AttributeError):
+        return False
+
+
+async def reconcile_pending_updates(lockdown,rows,serial,proxy_type):
+    pending={}
+    for row in rows:
+        bundle=row['bundleID']
+        if has_pending_update(serial,bundle):
+            data=abandoned_update_journal(serial,bundle)
+            if data:pending[bundle]=data
+    if not pending:return None
+    try:
+        # The snapshot used for the list may predate the writer's exit.
+        # Query again *after* obtaining the abandoned journal.
+        raw,profiles=await read_update_state(lockdown,proxy_type)
+    except Exception:
+        return None
+    for bundle,data in pending.items():
+        reconcile_update_record(serial,bundle,raw,profiles,journal_data=data)
+    return raw
+
+
+async def review_pending_update(args,serial,list_devices,connect,proxy_type):
+    if not args.approve_provisioning or args.device!=serial:
+        raise DeviceError('Confirm the interrupted update review first.')
+    bundle=validate_bundle_id(args.bundle)
+    data=abandoned_update_journal(serial,bundle)
+    if not data:
+        raise DeviceError('No readable interrupted update journal, or its writer is still active. Nothing was changed.')
+    choose_usb(await asyncio.wait_for(list_devices(),5),serial)
+    async with await asyncio.wait_for(connect(serial=serial,connection_type='USB',pair_timeout=20),30) as lockdown:
+        if lockdown.udid!=serial:
+            raise DeviceError('Device changed. Nothing was changed.')
+        # Require two matching observations; never re-install either copy.
+        first,profiles=await read_update_state(lockdown,proxy_type)
+        await asyncio.sleep(1)
+        raw,profiles=await read_update_state(lockdown,proxy_type)
+        if first.get(bundle)!=raw.get(bundle):
+            raise DeviceError('The selected app is still changing. Wait until iOS has finished and refresh.')
+        choose_usb(await asyncio.wait_for(list_devices(),5),serial)
+        if not reconcile_update_record(serial,bundle,raw,profiles,journal_data=data,allow_old=True):
+            raise DeviceError('Cannot verify the installed version/build, signing identity and saved IPA. Both archives were kept. Nothing was installed.')
+    emit('progress',text='Interrupted update reviewed · current installed IPA record verified. No app was installed or removed.')
 
 
 async def duplicate_app(args, serial, list_devices, connect, proxy_type, progress):
@@ -2397,7 +2773,7 @@ async def run_action(args):
     from pymobiledevice3.lockdown import create_using_usbmux
     from pymobiledevice3.services.installation_proxy import InstallationProxyService
     from pymobiledevice3.services.streaming_zip_conduit import StreamingZipConduitService
-    if args.action in ('install', 'uninstall', 'sign', 'quick-install', 'renew', 'renew-all', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'rename-app', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export') and not args.device:
+    if args.action in ('install', 'uninstall', 'sign', 'quick-install', 'renew', 'renew-all', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'rename-app', 'update-apps', 'review-update', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export') and not args.device:
         raise DeviceError('Refresh device information before changing installed apps.')
     serial = choose_usb(await asyncio.wait_for(list_devices(), 5), args.device)
     candidate = inspect_ipa(args.path) if args.action in ('install', 'quick-install') else None
@@ -2406,6 +2782,12 @@ async def run_action(args):
     if args.action == 'uninstall':
         validate_bundle_id(args.bundle)
     emit('progress', text='Connecting to the selected iPhone…')
+    if args.action=='review-update':
+        await review_pending_update(args,serial,list_devices,create_using_usbmux,InstallationProxyService)
+        return
+    if args.action=='update-apps':
+        await managed_update_apps(args,serial,list_devices,create_using_usbmux,InstallationProxyService,lambda percent: None)
+        return
     if args.action=='rename-app':
         await rename_installed_app(args,serial,list_devices,create_using_usbmux,InstallationProxyService,lambda percent: None)
         return
@@ -2463,10 +2845,13 @@ async def run_action(args):
             async with InstallationProxyService(lockdown=lockdown) as proxy:
                 raw = await proxy.get_apps(application_type='User')
                 apps = normalize_apps(raw)
+            fresh=await reconcile_pending_updates(lockdown,apps,serial,InstallationProxyService)
+            if fresh is not None:
+                raw=fresh;apps=normalize_apps(raw)
             apps = await device_profile_expiry(lockdown, apps, raw, serial)
             if getattr(args, 'icons', False):
                 apps = await device_icons(lockdown, apps)
-            emit('snapshot', device=info, apps=annotate_library(apps, serial))
+            emit('snapshot', device=info, apps=annotate_library(apps,serial,raw))
             return
         choose_usb(await asyncio.wait_for(list_devices(), 5), serial)
         def progress(percent):
@@ -2496,7 +2881,7 @@ async def run_action(args):
 
 async def with_parent(args):
     task = asyncio.create_task(run_action(args))
-    limit = 2400 * min(32, max(1, len(getattr(args, 'renew_bundle', []) or []))) if args.action == 'renew-all' else (2400 if args.action in ('quick-install', 'renew','duplicate','rename-app') else (1800 if args.action in ('install', 'sign','file-download','file-upload','backup','restore','crash-list','crash-export') else 120))
+    limit = 2400 * min(32, max(1, len(getattr(args, 'renew_bundle', []) or []))) if args.action == 'renew-all' else (2400 * min(32,max(1,len(getattr(args,'update_target',[]) or []))) if args.action=='update-apps' else 2400 if args.action in ('quick-install', 'renew','duplicate','rename-app') else (1800 if args.action in ('install', 'sign','file-download','file-upload','backup','restore','crash-list','crash-export') else 120))
     deadline = asyncio.get_running_loop().time() + limit
     try:
         while not task.done():
@@ -2564,7 +2949,7 @@ def describe_error(exc, action):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'quick-install', 'authorize-signing', 'renew', 'renew-all', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'rename-app', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export'])
+    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'quick-install', 'authorize-signing', 'renew', 'renew-all', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'rename-app', 'update-apps', 'review-update', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export'])
     parser.add_argument('--path')
     parser.add_argument('--device')
     parser.add_argument('--bundle')
@@ -2583,6 +2968,8 @@ def main(argv=None):
     parser.add_argument('--auto-renew', action='store_true')
     parser.add_argument('--repair-profile-folder',action='store_true')
     parser.add_argument('--app-version')
+    parser.add_argument('--source-build')
+    parser.add_argument('--update-target',action='append',default=[])
     parser.add_argument('--approve-restore',action='store_true')
     parser.add_argument('--icons', action='store_true')
     parser.add_argument('--scope',choices=['photos','documents'])
@@ -2613,9 +3000,9 @@ def main(argv=None):
                                             AfcService.stat, AfcService.rm_single)):
                 raise DeviceError('Missing device-manager library entrypoints.')
         else:
-            if args.action in ('inspect', 'install', 'sign', 'quick-install') and not args.path:
+            if args.action in ('inspect', 'install', 'sign', 'quick-install','update-apps') and not args.path:
                 raise DeviceError('Choose an IPA file.')
-            if args.action in ('install', 'uninstall', 'sign', 'quick-install', 'renew','duplicate','rename-app','backup','restore') and not args.bundle:
+            if args.action in ('install', 'uninstall', 'sign', 'quick-install', 'renew','duplicate','rename-app','update-apps','review-update','backup','restore') and not args.bundle:
                 raise DeviceError('Missing application identifier.')
             if args.action == 'sign' and not (args.profile and args.output and args.new_bundle):
                 raise DeviceError('Choose a profile, new IPA output and matching bundle identifier.')
@@ -2630,6 +3017,13 @@ def main(argv=None):
                 raise DeviceError('Moving misplaced IPA files requires an explicitly approved manual renewal.')
             if args.action == 'rename-app' and (not args.display_name or not args.app_version or not args.approve_provisioning):
                 raise DeviceError('Confirm the new display name and target app.')
+            if args.action=='review-update' and (not args.device or not args.approve_provisioning):
+                raise DeviceError('Confirm the interrupted update review first.')
+            if args.action=='update-apps':
+                if not args.device or not args.approve_provisioning or args.team or args.new_bundle or args.preferred_identity:
+                    raise DeviceError('Confirm the device and existing apps; updates use their saved signing identities.')
+                update_version_key(args.app_version);update_version_key(args.source_build)
+                parse_update_targets(args.update_target)
             if args.action == 'quick-install':
                 quick_requested_bundle(args)
                 if not args.device or not args.approve_provisioning:
