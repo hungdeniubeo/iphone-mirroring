@@ -40,6 +40,35 @@ let managerApps=[
     ManagerApp(bundleID:"com.example.grocery",name:"Bách Hóa Xanh",version:"3.0.9"),
     ManagerApp(bundleID:"com.example.notes",name:"Notes",version:"1.0")
 ]
+test("managed-update/exact-origin-and-distinct-copies") {
+    let original="com.example.demo"
+    let first=ManagerApp(bundleID:"test.copy.a",name:"Demo",version:"6.34.0",updateOriginal:original,updateBuild:"1282.0.215",updateReady:true)
+    let second=ManagerApp(bundleID:"test.copy.b",name:"Demo",version:"6.34.0",updateOriginal:original,updateBuild:"1282.0.215",updateReady:true)
+    let other=ManagerApp(bundleID:"test.copy.c",name:"Demo",version:"6.34.0",updateOriginal:"com.example.other",updateBuild:"1282.0.215",updateReady:true)
+    let unmatched=ManagerApp(bundleID:"test.copy.d",name:"Demo",version:"6.34.0")
+    let matches=ManagerApp.managedUpdateMatches([other,second,unmatched,first],original:original)
+    try expect(matches.map(\.bundleID)==["test.copy.a","test.copy.b"],"only proven origin matches")
+    let targets=matches.compactMap{ManagedIPAUpdate.target($0,original:original,version:"6.34.1",build:"1283")}
+    try expect(targets.count==2 && targets[1].bundle==second.bundleID && targets[1].build=="1282.0.215","each copy retains exact identity")
+    let encoded=try JSONEncoder().encode(targets[1])
+    try expect(try JSONDecoder().decode(ManagedIPAUpdate.Target.self,from:encoded)==targets[1],"exact target JSON")
+}
+test("managed-update/numeric-version-and-build-policy") {
+    try expect(ManagedIPAUpdate.newer(version:"6.10",build:"1",than:"6.9",oldBuild:"99"),"numeric comparison")
+    try expect(ManagedIPAUpdate.newer(version:"6.34.0",build:"1282.0.216",than:"6.34",oldBuild:"1282.0.215"),"same version newer build")
+    for (v,b) in [("6.33","9999"),("6.34","1282.0.215"),("6.34.0","1282.0.214"),("Unknown","9999"),("6.34.0","invalid")] {
+        try expect(!ManagedIPAUpdate.newer(version:v,build:b,than:"6.34.0",oldBuild:"1282.0.215"),"reject old/equal/invalid \(v) \(b)")
+    }
+}
+test("managed-update/blocked-copies-never-targeted") {
+    var app=ManagerApp(bundleID:"test.copy",name:"Demo",version:"1",updateOriginal:"test.demo",updateBuild:"1",updateReady:true)
+    app.updatePending=true
+    try expect(ManagedIPAUpdate.target(app,original:"test.demo",version:"2",build:"2")==nil,"pending update fenced")
+    app.updatePending=false;app.updateReady=false
+    try expect(ManagedIPAUpdate.target(app,original:"test.demo",version:"2",build:"2")==nil,"unverified record fenced")
+    app.updateReady=true;app.updateBuild=nil
+    try expect(ManagedIPAUpdate.target(app,original:"test.demo",version:"2",build:"2")==nil,"unknown build fenced")
+}
 for (name,query,expected) in [
     ("blank","",managerApps.map(\.bundleID)),
     ("spaces","  \t  ",managerApps.map(\.bundleID)),
