@@ -900,7 +900,25 @@ private struct ManagerEvent: Decodable {
             item.image=NSImage(systemSymbolName:icon,accessibilityDescription:nil)
             menu.addItem(item)
         }
+        if resolvedBundle(target)?.updatePending==true {
+            menu.addItem(.separator())
+            let review=NSMenuItem(title:"Review Interrupted Update…",action:#selector(reviewInterruptedUpdate(_:)),keyEquivalent:"")
+            review.target=self;review.representedObject=target
+            review.image=NSImage(systemSymbolName:"exclamationmark.arrow.triangle.2.circlepath",accessibilityDescription:nil)
+            menu.addItem(review)
+        }
         return menu
+    }
+    @objc private func reviewInterruptedUpdate(_ sender:NSMenuItem){
+        guard !busy,let target=device,let key=sender.representedObject as? ManagerRenewalTarget,
+              let app=resolvedBundle(key),app.updatePending==true else{return}
+        let alert=NSAlert();alert.messageText="Review Interrupted Update"
+        alert.informativeText="\(app.name) · \(app.bundleID)\n\nEnsure the iPhone has finished installing and the app is stable. This checks the current installed version, build and signing identity and reconciles the saved IPA record only. It does not install, remove or downgrade anything. If the result is uncertain, both IPA archives remain saved."
+        alert.addButton(withTitle:"Verify Current App");alert.addButton(withTitle:"Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn,!busy,device?.id==target.id,resolvedBundle(key)?.updatePending==true else{return}
+        run("review-update",arguments:["--device",target.id,"--bundle",app.bundleID,"--approve-provisioning"]){[weak self] ok in
+            if ok {self?.refresh(note:"Interrupted update reviewed · no app changed")}
+        }
     }
     @objc private func copyMenuBundle(_ sender:NSMenuItem){
         guard let app=resolvedBundle(sender.representedObject as? ManagerRenewalTarget) else{return}
@@ -1669,8 +1687,12 @@ private struct ManagerEvent: Decodable {
             return (app,button)
         }
         scroll.documentView=content
-        if let clip=scroll.contentView as NSClipView? {clip.scroll(to:NSPoint(x:0,y:max(0,content.bounds.height-clip.bounds.height)));scroll.reflectScrolledClipView(clip)}
+        let clip=scroll.contentView
+        clip.scroll(to:NSPoint(x:0,y:max(0,content.bounds.height-clip.bounds.height)));scroll.reflectScrolledClipView(clip)
         alert.accessoryView=scroll
+        if candidates.contains(where:{$0.updatePending==true}) {
+            alert.informativeText += "\n\nInterrupted update? Refresh App Manager, then right-click the pending app and choose Review Interrupted Update."
+        }
         let ready=entries.contains{$0.1.isEnabled}
         let reduced=reducedOption.state == .on
         if reduced {alert.informativeText += "\n\nYou enabled reduced capabilities. Unsupported entitlements may be removed; some app features or data access may be affected."}
@@ -1882,6 +1904,7 @@ private struct ManagerEvent: Decodable {
         switch action {
         case "quick-install":return "Quick Install failed"
         case "update-apps":return "Update stopped · refresh App Manager"
+        case "review-update":return "Interrupted update could not be verified"
         case "renew","renew-all":return "IPA renewal stopped"
         case "library":return "IPA library unavailable"
         case "file-list","file-upload","file-download":return "File operation failed"
