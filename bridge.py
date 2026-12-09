@@ -1372,7 +1372,7 @@ def main():
     ap.add_argument('--parent',type=int,default=0)
     ap.add_argument('--status-file')
     ap.add_argument('--kernel',action='store_true',help='existing USB tunnel helper on port 49151')
-    ap.add_argument('--warm-reconnect',action='store_true',help='reuse runtime after a verified USB detach')
+    ap.add_argument('--warm-reconnect',action='store_true',help='reuse runtime after USB loss or native media recovery')
     ap.add_argument('--rctl',action='store_true',help='compare receiver feedback')
     args=ap.parse_args()
     if importlib.metadata.version('pymobiledevice3') != VERSION:

@@ -1277,7 +1277,7 @@ private final class MirrorPhoneStage:NSView {
         }
         let now=ProcessInfo.processInfo.systemUptime
         if let since=warmLossAt {
-            if now-since>=4 {requestBridgeRestart("Media recovery request not acknowledged",confirmedLoss:true)}
+            if WarmRecoveryGate.expired(since:since,now:now,limit:WarmRecoveryGate.requestTimeout) {requestBridgeRestart("Media recovery request not acknowledged",confirmedLoss:true)}
         }else if let path=setupDirectory?.appendingPathComponent("recover") {
             do {try Data(session.utf8).write(to:path,options:.atomic);warmLossAt=now;setStatus("Reconnecting iPhone media session…")}
             catch {requestBridgeRestart("Cannot request media recovery",confirmedLoss:true)}
@@ -1313,10 +1313,13 @@ private final class MirrorPhoneStage:NSView {
             }else if changed {requestBridgeRestart("USB device or tunnel disconnected",confirmedLoss:true)}
             return
         }
-        if let session=warmLossSession,warmAckAt==nil {
+        if let session=warmLossSession,WarmRecoveryGate.blocksStatus(lostSession:session,acknowledged:warmAckAt != nil,nextSession:next.session,nextState:next.state) {
             // A stale "stream" status must not reconnect the old client
-            // while the parent is waiting for the recovery acknowledgement.
-            sendWarmRecoveryRequest(session)
+            // before or after acknowledging the old session's teardown.
+            if warmAckAt==nil {sendWarmRecoveryRequest(session)}
+            else if WarmRecoveryGate.expired(since:warmAckAt,now:ProcessInfo.processInfo.systemUptime,limit:WarmRecoveryGate.cleanupTimeout),deviceManager?.isDeviceOperationRunning != true {
+                requestBridgeRestart("Old media session did not retire",confirmedLoss:true)
+            }
             return
         }
         if !changed {
