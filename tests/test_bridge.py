@@ -370,9 +370,19 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status.call_args.args[1],'usb-lost')
 
     async def test_usb_select_requires_two_stable_scans_and_same_device(self):
-        scan=AsyncMock(side_effect=[{'other'},{'phone'},{'phone','other'}, {'phone'},RuntimeError('mux busy'),{'phone'},{'phone'}])
+        scan=AsyncMock(side_effect=[{'other'},{'phone'},{'other'}, {'phone'},RuntimeError('mux busy'),{'phone'},{'phone'}])
         self.assertEqual(await bridge.select_usb(expected='phone',scan=scan,interval=0),'phone')
         self.assertEqual(scan.await_count,7)
+
+    async def test_usb_select_known_target_among_other_devices_and_aliases(self):
+        scan=AsyncMock(side_effect=[{'other'},{'AA-BB','other'},{'aabb','third'}])
+        self.assertEqual(await bridge.select_usb(expected='aa-bb',scan=scan,interval=0),'aabb')
+        self.assertEqual(scan.await_count,3)
+
+    async def test_usb_select_initial_connection_never_guesses_among_devices(self):
+        scan=AsyncMock(side_effect=[{'one','two'},{'one'},{'one','two'},{'AA-BB','aabb'},{'aabb'}])
+        self.assertEqual(await bridge.select_usb(scan=scan,interval=0),'aabb')
+        self.assertEqual(scan.await_count,5)
 
     async def test_usb_setup_recovers_after_detach_and_transient_failure(self):
         args=types.SimpleNamespace(status_file=None)

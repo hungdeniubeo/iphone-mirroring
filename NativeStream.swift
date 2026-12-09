@@ -454,8 +454,10 @@ final class NativeStream: NSObject, URLSessionDataDelegate {
     private func status(_ text:String,_ ready:Bool) {
         DispatchQueue.main.async { [weak self] in self?.onStatus?(text,ready) }
     }
-    func start() { queue.async { [weak self] in
-        guard let self=self,!self.running else {return};self.running=true;self.recovery=USBRecoveryBudget();self.escalated=false;self.previouslyLive=false;self.connect();self.startStats()
+    func start(recovering:Bool=false) { queue.async { [weak self] in
+        // A replacement NativeStream after a warm recovery is not a cold
+        // initial startup. Keep the fast recovery budget across that boundary.
+        guard let self=self,!self.running else {return};self.running=true;self.recovery=USBRecoveryBudget();self.escalated=false;self.previouslyLive=recovering;self.connect();self.startStats()
     } }
     func recoverInput(_ reason:String) { queue.async { [weak self] in
         guard let self=self,self.running,!self.escalated,self.hasSample else{return}

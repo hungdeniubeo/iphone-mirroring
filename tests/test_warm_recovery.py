@@ -1,6 +1,7 @@
 """Deterministic warm recovery tests; no USB hardware or third-party package required."""
 import asyncio
 import json
+import logging
 from pathlib import Path
 import tempfile
 import types
@@ -11,6 +12,92 @@ from test_bridge import FakeServer, bridge, _respond
 
 
 class WarmRecovery(unittest.IsolatedAsyncioTestCase):
+    async def test_tcp_transport_monitor_detects_either_worker_exit(self):
+        for direction in ('_tun_read_task','_sock_read_task'):
+            other = '_sock_read_task' if direction == '_tun_read_task' else '_tun_read_task'
+            client=types.SimpleNamespace()
+            for name in ('_tun_read_task','_sock_read_task'):
+                setattr(client,name,asyncio.get_running_loop().create_future())
+            original=AsyncMock()
+            monitor=asyncio.create_task(bridge.wait_tcp_tunnel_closed(client,original))
+            await asyncio.sleep(0)
+            self.assertFalse(monitor.done())
+            getattr(client,direction).set_result(None)
+            try:
+                await asyncio.wait_for(monitor,.2)
+                self.assertFalse(getattr(client,other).done(),'observer must not cancel peer')
+                original.assert_not_awaited()
+            finally:
+                getattr(client,other).cancel()
+
+    async def test_tcp_monitor_cancellation_leaves_transport_owned_by_teardown(self):
+        loop=asyncio.get_running_loop()
+        client=types.SimpleNamespace(_tun_read_task=loop.create_future(),_sock_read_task=loop.create_future())
+        monitor=asyncio.create_task(bridge.wait_tcp_tunnel_closed(client,AsyncMock()))
+        await asyncio.sleep(0)
+        monitor.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await monitor
+        for worker in (client._tun_read_task,client._sock_read_task):
+            self.assertFalse(worker.done())
+            worker.cancel()
+
+    async def test_tcp_monitor_preserves_fallback_and_reports_worker_exception(self):
+        class Client:
+            async def wait_closed(self):
+                self.fallback=True
+        bridge.install_tcp_tunnel_monitor(Client)
+        client=Client()
+        await client.wait_closed()
+        self.assertTrue(client.fallback)
+        client._tun_read_task=asyncio.get_running_loop().create_future()
+        client._sock_read_task=asyncio.get_running_loop().create_future()
+        client._tun_read_task.set_exception(ConnectionResetError())
+        try:
+            with self.assertRaises(ConnectionResetError):
+                await client.wait_closed()
+            self.assertFalse(client._sock_read_task.done())
+        finally:
+            client._sock_read_task.cancel()
+
+    async def test_tun_read_reset_recovers_same_usb_with_other_phone_present(self):
+        args=types.SimpleNamespace(status_file=None,parent=0,port=0,rctl=False)
+        stop=asyncio.Event();events=[];epochs=[]
+        logger='pymobiledevice3.remote.tunnel_service.RemotePairingTcpTunnel'
+        class Tunnel:
+            async def aopen(self):
+                events.append('open')
+                return types.SimpleNamespace(udid='phone')
+            async def aclose(self):
+                events.append('close')
+        class Server:
+            def __init__(self,*a,**kw):
+                self._device_disconnected=asyncio.Event()
+            def _broadcast_device_silent(self,value):pass
+            async def serve(self):
+                epochs.append(self._native_epoch)
+                if len(epochs)>1:
+                    stop.set();return
+                handler=bridge.TunnelLossHandler(asyncio.get_running_loop(),lambda:bridge.mark_tunnel_lost(self,None))
+                def emit(msg,name=logger):
+                    handler.emit(logging.LogRecord(name,logging.WARNING,'fixture',1,msg,(),None))
+                emit('got connection reset in tun-read-fd0c::2','unrelated')
+                emit('ordinary video stall')
+                await asyncio.sleep(0)
+                if self._device_disconnected.is_set():
+                    raise AssertionError('unrelated log incorrectly ended transport')
+                emit('got connection reset in tun-read-fd0c::2')
+                await asyncio.wait_for(self._device_disconnected.wait(),.2)
+        def make(serial):
+            self.assertEqual(serial,'phone')
+            return Tunnel()
+        with patch.object(bridge,'scan_usb_serials',new=AsyncMock(return_value={'phone','other'})), patch.object(bridge,'prepare_ddi',new=AsyncMock()) as mount:
+            result=await asyncio.wait_for(bridge.run_warm_sessions(args,Server,'phone',stop,make),2)
+            mount.assert_not_awaited()
+        self.assertEqual(result,0)
+        self.assertEqual(events,['open','close','open','close'])
+        self.assertEqual(len(set(epochs)),2)
+
     async def test_native_recovery_request_exact_epoch_without_usb_detach(self):
         with tempfile.TemporaryDirectory() as folder:
             status=str(Path(folder)/'status.json')
