@@ -18,6 +18,12 @@ struct ManagerApp: Decodable {
     var profileRenewable:Bool?
     var renewalMethod:String?
     var renewalReason:String?
+    // Only the helper's validated device-scoped library record can establish
+    // provenance. Display names and the generated ID prefix are not matches.
+    var updateOriginal:String?
+    var updateBuild:String?
+    var updateReady:Bool?
+    var updatePending:Bool?
     func expiryLabel(now:Date = Date())->String {
         guard let seconds=profileExpiry,seconds.isFinite,abs(seconds)<253402300800 else{return "Unknown"}
         let remaining=seconds-now.timeIntervalSince1970
@@ -33,6 +39,7 @@ struct ManagerApp: Decodable {
     // A device profile can be renewed even when no local IPA was saved.
     var canRenew:Bool {renewable==true && knownExpiry != nil && (profileRenewable==true || librarySaved==true)}
     var renewalLabel:String {
+        if updatePending==true && profileRenewable != true {return "Update needs verification"}
         if profileRenewable==true && canRenew {return "Profile renewal · no IPA needed"}
         if canRenew {return "Cached IPA renewal"}
         if librarySaved==true {return "Original IPA saved · check profile"}
@@ -57,6 +64,12 @@ struct ManagerApp: Decodable {
             let left=a.element.knownExpiry ?? Double.infinity,right=b.element.knownExpiry ?? Double.infinity
             return left==right ? a.offset<b.offset:left<right
         }.map{$0.element}
+    }
+    static func managedUpdateMatches(_ apps:[ManagerApp],original:String)->[ManagerApp] {
+        apps.filter{$0.updateOriginal==original}.sorted{
+            if $0.name != $1.name {return $0.name.localizedStandardCompare($1.name) == .orderedAscending}
+            return $0.bundleID<$1.bundleID
+        }
     }
     static func filtered(_ apps:[ManagerApp], query:String)->[ManagerApp] {
         let terms=query.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -198,6 +211,33 @@ struct InstallerEdits {
         if !version.isEmpty{args.append("--version-override="+version)}
         if !build.isEmpty{args.append("--build-override="+build)}
         return args
+    }
+}
+
+// Keep the comparison and exact target payload independent of AppKit.
+struct ManagedIPAUpdate {
+    struct Target:Codable,Equatable {
+        let bundle:String,version:String,build:String
+    }
+    static func versionKey(_ value:String)->[Int]? {
+        guard value.range(of:#"\A[0-9]{1,9}(?:\.[0-9]{1,9}){0,2}\z"#,options:.regularExpression) != nil else{return nil}
+        let parts=value.split(separator:".").compactMap{Int($0)}
+        return parts+Array(repeating:0,count:3-parts.count)
+    }
+    static func newer(version:String,build:String,than oldVersion:String,oldBuild:String)->Bool {
+        guard let v=versionKey(version),let b=versionKey(build),let ov=versionKey(oldVersion),let ob=versionKey(oldBuild) else{return false}
+        return v==ov ? ob.lexicographicallyPrecedes(b):ov.lexicographicallyPrecedes(v)
+    }
+    static func target(_ app:ManagerApp,original:String,version:String,build:String)->Target? {
+        guard app.updateOriginal==original,app.updateReady==true,app.updatePending != true,let oldBuild=app.updateBuild,
+              newer(version:version,build:build,than:app.version,oldBuild:oldBuild) else{return nil}
+        return Target(bundle:app.bundleID,version:app.version,build:oldBuild)
+    }
+    static func reason(_ app:ManagerApp,version:String,build:String)->String {
+        if app.updatePending==true {return "Previous update needs verification"}
+        if app.updateReady != true {return "Saved installation or profile cannot be verified"}
+        guard let oldBuild=app.updateBuild,versionKey(oldBuild) != nil,versionKey(app.version) != nil,versionKey(version) != nil,versionKey(build) != nil else{return "Version/build cannot be verified"}
+        return newer(version:version,build:build,than:app.version,oldBuild:oldBuild) ? "Ready to update":"Already current or newer · not selected"
     }
 }
 
@@ -606,6 +646,12 @@ private struct ManagerEvent: Decodable {
     private let installerDevice=NSTextField(labelWithString:"No iPhone connected"),installerTeam=NSTextField(labelWithString:"Set up Xcode signing")
     private let displayNameField=NSTextField(string:""),bundleField=NSTextField(string:""),versionField=NSTextField(string:""),buildField=NSTextField(string:"")
     private var accountButton:NSButton!, resetBundleButton:NSButton!
+    private let updateHint=NSTextField(labelWithString:"Blank fields keep defaults. Changes apply only to a newly signed copy.")
+    private var updateCandidates:[ManagerApp] {
+        guard !preparedForManualInstall,let package=ipa else{return []}
+        return ManagerApp.managedUpdateMatches(apps,original:package.bundleID)
+    }
+    private var managedUpdateMode:Bool {copyOption?.state != .on && !updateCandidates.isEmpty}
     private var installerEdits:InstallerEdits {
         let values=[displayNameField,bundleField,versionField,buildField].map{$0.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)}
         return InstallerEdits(name:values[0],bundle:copyOption?.state == .on ? "":values[1],version:values[2],build:values[3])
@@ -806,7 +852,8 @@ private struct ManagerEvent: Decodable {
         autoOption=NSButton(checkboxWithTitle:"Auto Renew before expiry",target:self,action:#selector(installerOptionsChanged(_:)));autoOption.frame=NSRect(x:288,y:25,width:260,height:23)
         autoOption.toolTip="Opt in for this exact installed app when its profile has 24 hours or less remaining"
         for v in [copyOption!,reducedOption!,rememberOption!,autoOption!] {options.addSubview(v)}
-        _ = caption("Blank fields keep defaults. Changes apply only to a newly signed copy.",NSRect(x:14,y:6,width:536,height:14),in:options)
+        label(updateHint,NSRect(x:14,y:6,width:536,height:14),11,weight:.medium,secondary:true)
+        options.addSubview(updateHint)
         label(activity,NSRect(x:18,y:68,width:564,height:16),11,secondary:true);root.addSubview(activity)
         label(installerStatus,NSRect(x:18,y:47,width:564,height:19),12,weight:.medium);root.addSubview(installerStatus)
         installerProgress.frame=NSRect(x:18,y:38,width:564,height:8);installerProgress.style = .bar;installerProgress.minValue=0;installerProgress.maxValue=100;installerProgress.isHidden=true;root.addSubview(installerProgress)
@@ -915,13 +962,31 @@ private struct ManagerEvent: Decodable {
         renameIPAButton.isEnabled = !busy && ipa != nil && ipaURL != nil && !protected
         renameIPAButton.toolTip=protected ? "Managed renewal archive · rename a separate copy":"Rename the selected local IPA file"
         let customize = !busy && ipa != nil && !preparedForManualInstall
-        for field in [displayNameField,versionField,buildField] where field.isEnabled != customize {field.isEnabled=customize}
-        let editBundle=customize && copyOption.state != .on
+        let update=managedUpdateMode
+        let editMetadata=customize && !update
+        for field in [displayNameField,versionField,buildField] where field.isEnabled != editMetadata {field.isEnabled=editMetadata}
+        let editBundle=customize && !update && copyOption.state != .on
         if bundleField.isEnabled != editBundle {bundleField.isEnabled=editBundle}
         resetBundleButton.isEnabled=editBundle
-        copyOption.isEnabled=customize;rememberOption.isEnabled=customize;reducedOption.isEnabled=customize
+        copyOption.isEnabled=customize;rememberOption.isEnabled=customize && !update;reducedOption.isEnabled=customize
+        if update {rememberOption.state = .on;autoOption.state = .off}
         if rememberOption.state != .on {autoOption.state = .off}
-        autoOption.isEnabled=customize && rememberOption.state == .on
+        autoOption.isEnabled=customize && !update && rememberOption.state == .on
+        bundleField.placeholderString=update ? "Choose installed apps…":"Automatic · stable per team"
+        if update,bundleField.stringValue==ipa?.bundleID {bundleField.stringValue=""}
+        if update,let package=ipa {
+            let count=updateCandidates.count
+            let ready=updateCandidates.filter{ManagedIPAUpdate.target($0,original:package.bundleID,version:package.version,build:package.buildVersion ?? "") != nil}.count
+            updateHint.stringValue="\(count) existing app(s) detected · \(ready) ready · choose update targets below."
+            updateHint.textColor=ready>0 ? .systemGreen:.secondaryLabelColor
+            updateHint.toolTip="Matches are based on saved original Bundle IDs for this iPhone. Each selected copy keeps its existing identity. Select Install as separate copy only to create a new app."
+            bundleField.toolTip="Existing Bundle IDs will be selected in the update dialog."
+        }else{
+            updateHint.stringValue="Blank fields keep defaults. Changes apply only to a newly signed copy."
+            updateHint.textColor = .secondaryLabelColor
+            updateHint.toolTip=nil
+            bundleField.toolTip="Leave blank for automatic signing, or enter an exact destination Bundle ID. Do not combine with separate copy."
+        }
         installerDevice.stringValue=device.map{"\($0.name) · iOS \($0.ios)"} ?? "Connect one trusted iPhone";installerDevice.toolTip=installerDevice.stringValue
         installerTeam.stringValue=UserDefaults.standard.string(forKey:teamPreference).map{ id in teams.first(where:{$0.id==id}).map{$0.name+" · "+id} ?? "Apple Development · "+id } ?? "Sign in to Xcode, then choose a team";installerTeam.toolTip=installerTeam.stringValue
         let selected=appsVisible ? selectedApp:nil
@@ -934,8 +999,8 @@ private struct ManagerEvent: Decodable {
         copyBundleButton.isEnabled = !busy && selected != nil
         deviceToolsButton.isEnabled = !busy && device != nil
         quickButton.isEnabled=canChangeIPA
-        quickButton.title=preparedForManualInstall ? "Install Signed":"Sign & Install"
-        quickButton.toolTip=preparedForManualInstall ? "Install the signed copy you just saved":"Automatically provision, sign and install the selected IPA on this iPhone"
+        quickButton.title=preparedForManualInstall ? "Install Signed":(update ? "Sign & Update…":"Sign & Install")
+        quickButton.toolTip=preparedForManualInstall ? "Install the signed copy you just saved":(update ? "Choose existing app copies to update; no new Bundle ID":"Automatically provision, sign and install the selected IPA on this iPhone")
         filter.isEnabled = !busy && appsVisible;libraryButton.isEnabled = !busy && appsVisible
         renewButton.isEnabled = !busy && appsVisible && device != nil && selectedApp?.canRenew==true
         renewButton.toolTip=selectedApp?.renewalHint ?? "Select an app with a compatible development profile or saved IPA"
@@ -1507,7 +1572,7 @@ private struct ManagerEvent: Decodable {
                 self.displayNameField.placeholderString=metadata.name
                 self.versionField.placeholderString=metadata.version
                 self.buildField.placeholderString=metadata.buildVersion ?? "Keep original build"
-                self.bundleField.stringValue=quick ? "":metadata.bundleID
+                self.bundleField.stringValue=quick || !self.updateCandidates.isEmpty ? "":metadata.bundleID
                 self.bundleField.toolTip="Original: "+metadata.bundleID+"\nClear to use an automatic signing ID, or enter an exact destination ID."
                 self.status.stringValue="IPA selected · signature not verified"
                 self.status.toolTip="Quick Install signs a temporary copy. Use Advanced to install an already-signed IPA or choose a profile manually."
@@ -1580,10 +1645,67 @@ private struct ManagerEvent: Decodable {
             completion(self.teams[picker.indexOfSelectedItem])
         }
     }
+    private func chooseManagedUpdate(target:ManagerDevice,package:ManagerIPA,url:URL){
+        let candidates=updateCandidates
+        guard !candidates.isEmpty else{return}
+        let build=package.buildVersion ?? ""
+        let alert=NSAlert();alert.messageText="Update existing apps"
+        alert.informativeText="\(package.name) · v\(package.version) · Build \(build)\n\(target.name)\n\nChoose the copies to update. Their Bundle IDs, display names and original signing identities are kept. Close the selected iPhone apps and back up important data first. iOS may close an app during its update; the app itself may migrate data."
+        let width:CGFloat=500,rowHeight:CGFloat=47
+        let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:width,height:min(CGFloat(candidates.count)*rowHeight,282)))
+        scroll.hasVerticalScroller=true;scroll.autohidesScrollers=true;scroll.borderType = .bezelBorder
+        let content=NSView(frame:NSRect(x:0,y:0,width:width-18,height:CGFloat(candidates.count)*rowHeight))
+        let entries=candidates.enumerated().map { index,app -> (ManagerApp,NSButton) in
+            let y=content.bounds.height-CGFloat(index+1)*rowHeight
+            let eligible=ManagedIPAUpdate.target(app,original:package.bundleID,version:package.version,build:build) != nil
+            let button=NSButton(checkboxWithTitle:"\(app.name) · v\(app.version) · Build \(app.updateBuild ?? "—")",target:nil,action:nil)
+            button.frame=NSRect(x:8,y:y+22,width:width-35,height:21);button.font = .systemFont(ofSize:12,weight:.medium)
+            button.isEnabled=eligible;button.state = .off;button.toolTip=app.bundleID
+            button.setAccessibilityLabel("Update \(app.name) · \(app.bundleID)")
+            content.addSubview(button)
+            let detail=NSTextField(labelWithString:"…\(app.bundleID.suffix(12)) · "+ManagedIPAUpdate.reason(app,version:package.version,build:build))
+            label(detail,NSRect(x:29,y:y+4,width:width-56,height:16),10,secondary:true);detail.toolTip=app.bundleID
+            content.addSubview(detail)
+            return (app,button)
+        }
+        scroll.documentView=content
+        if let clip=scroll.contentView as NSClipView? {clip.scroll(to:NSPoint(x:0,y:max(0,content.bounds.height-clip.bounds.height)));scroll.reflectScrolledClipView(clip)}
+        alert.accessoryView=scroll
+        let ready=entries.contains{$0.1.isEnabled}
+        let reduced=reducedOption.state == .on
+        if reduced {alert.informativeText += "\n\nYou enabled reduced capabilities. Unsupported entitlements may be removed; some app features or data access may be affected."}
+        if ready {alert.addButton(withTitle:"Sign & Update Selected")}
+        alert.addButton(withTitle:ready ? "Cancel":"Done")
+        let response=alert.runModal()
+        guard ready,response == .alertFirstButtonReturn else{return}
+        let selection=entries.filter{$0.1.isEnabled && $0.1.state == .on}.map(\.0)
+        guard !selection.isEmpty else{status.stringValue="No apps selected · nothing changed";return}
+        guard selection.count<=32 else{recordFailure("update-apps","Choose at most 32 copies per update.");return}
+        guard !busy,device?.id==target.id,ipaURL==url,ipa?.bundleID==package.bundleID,ipa?.version==package.version,ipa?.buildVersion==package.buildVersion else{return}
+        let selected=selection.compactMap{ManagedIPAUpdate.target($0,original:package.bundleID,version:package.version,build:build)}
+        guard selected.count==selection.count,Set(selected.map(\.bundle)).count==selected.count,
+              selected.allSatisfy({entry in
+                  apps.contains{ManagedIPAUpdate.target($0,original:package.bundleID,version:package.version,build:build)==entry}
+              }) else{recordFailure("update-apps","Installed apps changed. Refresh before updating.");return}
+        var arguments=["--path",url.path,"--device",target.id,"--bundle",package.bundleID,"--app-version",package.version,"--source-build",build,"--approve-provisioning"]
+        if reduced {arguments.append("--allow-reduced")}
+        for entry in selected {
+            guard let data=try? JSONEncoder().encode(entry),let encoded=String(data:data,encoding:.utf8) else{
+                recordFailure("update-apps","Could not prepare exact update targets.");return
+            }
+            arguments += ["--update-target",encoded]
+        }
+        run("update-apps",arguments:arguments){[weak self] ok in
+            guard let self=self else{return}
+            if ok {self.refresh(note:"Updated \(selected.count) apps · verified version/build")}
+            else {self.invalidateDevice()}
+        }
+    }
     @objc private func quickAction(_ sender:Any?){
         if preparedForManualInstall {install(nil);return}
         guard installerPanel.makeFirstResponder(nil) else{return}
         guard canChangeIPA,let target=device,let package=ipa,let url=ipaURL else{return}
+        if managedUpdateMode {chooseManagedUpdate(target:target,package:package,url:url);return}
         withSigningTeam{[weak self] team in
             guard let self=self,self.canChangeIPA,self.device?.id==target.id,self.ipaURL==url else{return}
             let edits=self.installerEdits,customName=edits.name
@@ -1759,6 +1881,7 @@ private struct ManagerEvent: Decodable {
     private func failureTitle(_ action:String)->String {
         switch action {
         case "quick-install":return "Quick Install failed"
+        case "update-apps":return "Update stopped · refresh App Manager"
         case "renew","renew-all":return "IPA renewal stopped"
         case "library":return "IPA library unavailable"
         case "file-list","file-upload","file-download":return "File operation failed"
@@ -2029,6 +2152,20 @@ private struct ManagerEvent: Decodable {
         checks.append(("installer-clear-bundle",installerEdits.bundle.isEmpty && installerEdits.error==nil))
         resetBundle(nil)
         checks.append(("installer-reset-original-bundle",bundleField.stringValue=="test.demo"))
+        let fixtureApps=apps
+        apps=[
+            ManagerApp(bundleID:"test.copy.a",name:"Demo A",version:"1",profileExpiry:Date().addingTimeInterval(86400).timeIntervalSince1970,librarySaved:true,updateOriginal:"test.demo",updateBuild:"1",updateReady:true),
+            ManagerApp(bundleID:"test.copy.b",name:"Demo B",version:"1",profileExpiry:Date().addingTimeInterval(86400).timeIntervalSince1970,librarySaved:true,updateOriginal:"test.demo",updateBuild:"1",updateReady:true),
+            ManagerApp(bundleID:"test.same.name",name:"Demo A",version:"1",updateOriginal:"test.other",updateBuild:"1",updateReady:true)]
+        ipa=ManagerIPA(name:"Demo",bundleID:"test.demo",version:"2",size:1024,profile:false,resources:false,buildVersion:"2")
+        syncControls()
+        checks.append(("installer-update-detects-two-copies",managedUpdateMode && updateCandidates.count==2 && quickButton.title=="Sign & Update…" && updateHint.stringValue.contains("2 ready")))
+        checks.append(("installer-update-protects-identity",!bundleField.isEnabled && !resetBundleButton.isEnabled && !displayNameField.isEnabled && !versionField.isEnabled && !buildField.isEnabled && !autoOption.isEnabled && rememberOption.state == .on && !rememberOption.isEnabled))
+        copyOption.state = .on;syncControls()
+        checks.append(("installer-explicit-separate-copy-keeps-install",!managedUpdateMode && quickButton.title=="Sign & Install" && !bundleField.isEnabled && versionField.isEnabled))
+        copyOption.state = .off;apps[0].updatePending=true;apps[1].updateReady=false;syncControls()
+        checks.append(("installer-update-blocked-never-falls-back",managedUpdateMode && updateHint.stringValue.contains("0 ready") && quickButton.title=="Sign & Update…"))
+        apps=fixtureApps;ipa=ManagerIPA(name:"Demo",bundleID:"test.demo",version:"1",size:1024,profile:false,resources:false);syncControls()
         let fixtureDevice=device;device=nil;syncControls()
         checks.append(("installer-offline-rename-and-edit",renameIPAButton.isEnabled && bundleField.isEnabled && versionField.isEnabled && !quickButton.isEnabled))
         device=fixtureDevice;syncControls()
