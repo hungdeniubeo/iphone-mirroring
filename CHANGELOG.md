@@ -1,3 +1,10 @@
+# 2.1.32
+
+- Detect termination of either direction of the pinned userspace TCP tunnel, including the reported `got connection reset in tun-read-…` failure. Retire the failed tunnel immediately instead of waiting for the opposite reader or the video heartbeat timeout. Observe both workers without cancelling the surviving worker; the existing upstream lifecycle lock still serializes cleanup and tunnel replacement. Ignore unrelated service errors and ordinary video stalls.
+- Rediscover the previously selected iPhone by its exact normalized USB identity, even if another USB device is connected. Require two consecutive successful observations of that identity, tolerate equivalent case/hyphen representations, and never switch to a different device automatically. Initial selection still requires one unambiguous device. Report whether the selected device is absent or the USB service is unavailable.
+- Preserve the shorter recovery timeout budget when replacing a previously live native stream. Keep existing warm-reconnect, epoch/token fencing, input release acknowledgement, bounded cold fallback and active IPA operation safeguards. No changes to IPA signing, installation, renewal, app data, or layout.
+- Add deterministic regression coverage for either tunnel worker exiting, observer cancellation, unrelated logs, recovery from the reported reset while the phone remains enumerated, and exact rediscovery with multiple USB devices. Real-world latency, cable stability and USB enumeration still require hardware verification; the software cannot recreate a physically unavailable connection.
+
 # 2.1.31
 
 - Recover failed media sessions even if the same iPhone remains connected over USB. After bounded local stream recovery, the native viewer requests retirement of the exact old bridge session through its private status directory. The bridge acknowledges, releases the old media observation when possible, closes the old tunnel and opens a fresh one without waiting for a physical USB detach. Fence stale requests, callbacks, status records and input; do not interrupt an active IPA/device operation.
