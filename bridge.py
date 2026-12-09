@@ -674,19 +674,49 @@ async def keyboard_report(server, body, original):
     return result
 
 
+async def wait_tcp_tunnel_closed(client, original):
+    """The pinned TCP tunnel has independent ingress and egress workers.
+    Either worker ending means the duplex transport is unusable. Observe
+    their completion without cancelling the other worker; the upstream
+    lifecycle lock/exit stack alone owns actual tunnel teardown.
+    """
+    current = asyncio.current_task()
+    workers = {t for t in (getattr(client, '_tun_read_task', None),
+                           getattr(client, '_sock_read_task', None)) if t is not None}
+    if current in workers:
+        return
+    if not workers:
+        return await original(client)
+    done, _ = await asyncio.wait(workers, return_when=asyncio.FIRST_COMPLETED)
+    for worker in done:
+        if not worker.cancelled():
+            worker.result()
+
+
+def install_tcp_tunnel_monitor(cls):
+    original = cls.wait_closed
+    async def wait_closed(self):
+        return await wait_tcp_tunnel_closed(self, original)
+    cls.wait_closed = wait_closed
+
+
 class TunnelLossHandler(logging.Handler):
-    # The pinned upstream watcher has already confirmed outer transport EOF.
-    # Do not confuse a video stall or an orderly cancellation with a dead tunnel.
+    # Exact pinned upstream transport signals only. tun-read terminates on
+    # connection reset/OSError even if the reverse sock-read is still parked.
+    # Ordinary video stalls and unrelated service errors are not tunnel loss.
     def __init__(self, loop, callback):
         super().__init__(logging.WARNING)
         self.loop = loop
         self.callback = callback
 
     def emit(self, record):
-        if (record.name == 'pymobiledevice3.remote.userspace_tunnel'
-                and record.getMessage().startswith('userspace tunnel transport closed (device disconnected?)')):
-            if not self.loop.is_closed():
-                self.loop.call_soon_threadsafe(self.callback)
+        message = record.getMessage()
+        closed = (record.name == 'pymobiledevice3.remote.userspace_tunnel'
+                  and message.startswith('userspace tunnel transport closed (device disconnected?)'))
+        reset = (record.name == 'pymobiledevice3.remote.tunnel_service.RemotePairingTcpTunnel'
+                 and message.startswith(('got connection reset in tun-read-', 'got oserror in tun-read-')))
+        if (closed or reset) and not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(self.callback)
 
 
 def mark_tunnel_lost(server, status_file):
@@ -979,10 +1009,13 @@ def install_patch(module, token, port, parent=0, status_file=None, warm=False):
             usb_task = asyncio.create_task(watch_usb_presence(self, serial, status_file))
         tunnel_logger = logging.getLogger('pymobiledevice3.remote.userspace_tunnel')
         tunnel_handler = TunnelLossHandler(asyncio.get_running_loop(), lambda: mark_tunnel_lost(self, status_file))
+        tcp_logger = logging.getLogger('pymobiledevice3.remote.tunnel_service.RemotePairingTcpTunnel')
         tunnel_logger.addHandler(tunnel_handler)
+        tcp_logger.addHandler(tunnel_handler)
         try:
             return await orig_serve(self,*args,**kwargs)
         finally:
+            tcp_logger.removeHandler(tunnel_handler)
             tunnel_logger.removeHandler(tunnel_handler)
             keyboard_task = getattr(self, '_native_keyboard_idle', None)
             if keyboard_task is not None:
@@ -1122,18 +1155,28 @@ async def select_usb(status_file=None, expected=None, scan=None, interval=USB_DI
     scan = scan or scan_usb_serials
     last = None
     candidate = None
+    expected_key = normalize_usb_serial(expected) if expected else None
     while True:
         try:
-            serials = sorted(await scan())
-            if len(serials) == 1 and (expected is None or normalize_usb_serial(serials[0]) == normalize_usb_serial(expected)):
-                if candidate == serials[0]:
-                    return candidate
-                candidate = serials[0]
+            # A known target is an exact device identity, not a requirement
+            # that all other USB devices be removed. Deduplicate serial aliases
+            # and compare two successful scans by normalized identity.
+            groups = {}
+            for serial in sorted(await scan()):
+                groups.setdefault(normalize_usb_serial(serial), []).append(serial)
+            key = (expected_key if expected_key in groups else None) if expected_key is not None else (
+                next(iter(groups)) if len(groups) == 1 else None)
+            if key is not None:
+                serial = expected if expected in groups[key] else groups[key][0]
+                if candidate == key:
+                    LOG.info('Selected USB iPhone confirmed in consecutive scans')
+                    return serial
+                candidate = key
                 message = 'USB detected; checking connection stability.'
             else:
                 candidate = None
-                message = ('Waiting for the previously selected USB iPhone.' if expected
-                           else 'Connect and trust exactly one USB iPhone; found %d.' % len(serials))
+                message = ('Waiting for the previously selected USB iPhone. USB devices visible: %d; target absent.' % len(groups) if expected
+                           else 'Connect and trust exactly one USB iPhone; found %d.' % len(groups))
         except Exception as exc:
             candidate = None
             message = 'Waiting for USB service (%s)' % type(exc).__name__
@@ -1384,6 +1427,11 @@ def main():
     if not args.check and len(token)<32:
         raise SystemExit('Start through the native app.')
     warm = not args.kernel and (args.warm_reconnect or args.check)
+    if not args.kernel:
+        # Private bridge process only; do not edit installed dependency files
+        # or change USB pairing, permissions or device selection.
+        from pymobiledevice3.remote.tunnel_service import RemotePairingTcpTunnel
+        install_tcp_tunnel_monitor(RemotePairingTcpTunnel)
     install_patch(screen_stream, token or 'preflight-only', args.port, args.parent, args.status_file, warm=warm)
     if args.check:
         # Import the same CLI and USB discovery entrypoints used at runtime.

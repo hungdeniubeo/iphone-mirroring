@@ -1552,7 +1552,7 @@ private final class MirrorPhoneStage:NSView {
             }
         }
         stream.onStats={[weak self] s in guard let self=self,self.bridgeGeneration==g,self.clientGeneration==c else{return};self.stats=s;self.renderStats()}
-        stream.start()
+        stream.start(recovering:holdLastFrame)
     }
     private func renderStats() {
         guard let s=stats else{return}
