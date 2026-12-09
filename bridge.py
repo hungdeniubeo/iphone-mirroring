@@ -31,6 +31,8 @@ SETUP_BLOCKED = 42
 WARM_FALLBACK = 43
 USB_SCAN_INTERVAL = .15
 USB_DISCOVERY_INTERVAL = .10
+RECOVERY_REQUEST_INTERVAL = .05
+WARM_OPEN_RETRY_LIMIT = 2
 
 
 
@@ -697,6 +699,33 @@ def mark_tunnel_lost(server, status_file):
         server._broadcast_device_silent(True)
 
 
+async def watch_native_recovery(server, status_file, interval=RECOVERY_REQUEST_INTERVAL):
+    """The private native parent can retire a stuck session even when USB
+    enumeration is unchanged. Match the exact epoch; never replay old requests.
+    This watcher is independent of USBMux calls and media/HTTP locks.
+    """
+    epoch = getattr(server, '_native_epoch', None)
+    if not status_file or not epoch:
+        return
+    request = Path(status_file).with_name('recover')
+    while not server._device_disconnected.is_set():
+        try:
+            requested = request.read_text(encoding='utf-8') == epoch
+        except (OSError, UnicodeError):
+            requested = False
+        if requested:
+            # A logical media failure is not proof of physical USB loss.
+            # Release the old device media observation during orderly cleanup.
+            server._native_recovery_requested = True
+            LOG.info('Native viewer requested fresh media/tunnel session')
+            mark_tunnel_lost(server, status_file)
+            return
+        try:
+            await asyncio.wait_for(server._device_disconnected.wait(), timeout=interval)
+        except TimeoutError:
+            pass
+
+
 def publish_http_listener(server, listener, status_file):
     sockets = listener.sockets or []
     if len(sockets) != 1 or sockets[0].getsockname()[0] != '127.0.0.1':
@@ -790,7 +819,13 @@ def install_patch(module, token, port, parent=0, status_file=None, warm=False):
             # have to close before the supervisor may open another one.
             serve_source = replace_once(serve_source,
                 '            await asyncio.wait_for(coro, timeout=timeout)',
-                '            await asyncio.wait_for(coro, timeout=min(timeout, .75) if self._device_disconnected.is_set() else timeout)')
+                '            await asyncio.wait_for(coro, timeout=min(timeout, 2.0 if label == "stop_all_streams" and getattr(self, "_native_recovery_requested", False) else .75) if self._device_disconnected.is_set() else timeout)')
+            serve_source = replace_once(serve_source,
+                '        await asyncio.wait_for(self._eager_stream_start(), timeout=25.0)',
+                '        await asyncio.wait_for(self._eager_stream_start(), timeout=10.0 if getattr(self, "_native_recovering", False) else 25.0)')
+            serve_source = replace_once(serve_source,
+                '        if not self._device_disconnected.is_set():\n            logger.debug("shutdown: releasing device media session")',
+                '        if not self._device_disconnected.is_set() or getattr(self, "_native_recovery_requested", False):\n            logger.debug("shutdown: releasing device media session")')
             serve_source = replace_once(serve_source, '    stop_event = asyncio.Event()',
                                         '    stop_event = self._native_stop_event')
             serve_source = replace_once(serve_source,
@@ -938,6 +973,7 @@ def install_patch(module, token, port, parent=0, status_file=None, warm=False):
                     return
         task = asyncio.create_task(monitor()) if parent > 1 and not warm else None
         usb_task = None
+        recovery_task = asyncio.create_task(watch_native_recovery(self, status_file)) if warm and status_file else None
         if status_file:
             serial = getattr(getattr(self, '_rsd', None), 'udid', None)
             usb_task = asyncio.create_task(watch_usb_presence(self, serial, status_file))
@@ -957,7 +993,7 @@ def install_patch(module, token, port, parent=0, status_file=None, warm=False):
             if status_file and self._device_disconnected.is_set():
                 setup_status(status_file, 'usb-lost', 'USB connection lost. Reconnecting automatically...',
                              session=getattr(self, '_native_epoch', None))
-            for worker in (task, usb_task):
+            for worker in (task, usb_task, recovery_task):
                 if worker:
                     worker.cancel()
                     with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -1199,19 +1235,34 @@ def usb_tunnel(udid):
     return UserspaceRsdTunnel(serial=udid, provider_factory=provider)
 
 
+def retryable_warm_open(exc):
+    if isinstance(exc, (ConnectionError, EOFError, TimeoutError)):
+        return True
+    # Only transport errors from the pinned library, not authorization,
+    # identity, Developer Mode, unsupported service or other setup errors.
+    return type(exc).__module__ == 'pymobiledevice3.exceptions' and type(exc).__name__ in {
+        'NotConnectedError', 'DeviceNotFoundError', 'NoDeviceConnectedError',
+        'ConnectionFailedError', 'ConnectionFailedToUsbmuxdError', 'BadDevError',
+        'ConnectionTerminatedError', 'StreamClosedError', 'RemoteXPCHandshakeTimeoutError',
+    }
+
+
 async def run_warm_sessions(args, server_class, udid, stop, make_tunnel=usb_tunnel):
     """One Python process, one physical device, one complete tunnel at a time.
 
-    A verified USB loss skips developer-image mounting and constructs a fresh
-    tunnel, HTTP listener, decoder state and input session. If anything else
-    fails, exit to the original cold recovery path rather than reuse bad state.
+    A verified USB loss or an explicit epoch-matched native recovery request
+    constructs a fresh tunnel without remounting the developer image. Retry
+    transient open failures with a bounded budget; otherwise use cold recovery.
     """
+    recovering = False
+    open_failures = 0
     while not stop.is_set():
         epoch = uuid.uuid4().hex
         setup_status(args.status_file, 'starting', 'Connecting USB iPhone...', session=epoch)
         tunnel = make_tunnel(udid)
         server = None
         lost = False
+        opened = False
         # No task from this session may survive into the next one.
         before = asyncio.all_tasks()
         try:
@@ -1219,12 +1270,16 @@ async def run_warm_sessions(args, server_class, udid, stop, make_tunnel=usb_tunn
             actual = getattr(rsd, 'udid', None)
             if not actual or normalize_usb_serial(actual) != normalize_usb_serial(udid):
                 raise RuntimeError('USB tunnel device identity mismatch')
+            opened = True
+            open_failures = 0
             if stop.is_set():
                 return 0
+            setup_status(args.status_file, 'starting', 'USB tunnel ready. Starting video...', session=epoch)
             server = server_class(rsd, bind='127.0.0.1', http_port=args.port or 8766,
                                   audio_default_on=False, motion_idr=False, rctl_enabled=args.rctl)
             server._native_epoch = epoch
             server._native_stop_event = stop
+            server._native_recovering = recovering
             await server.serve()
             lost = server._device_disconnected.is_set()
         except Exception as exc:
@@ -1237,6 +1292,13 @@ async def run_warm_sessions(args, server_class, udid, stop, make_tunnel=usb_tunn
                     lost = normalize_usb_serial(udid) not in {normalize_usb_serial(s) for s in serials}
                 except Exception:
                     pass
+            if not lost and not opened and not stop.is_set() and retryable_warm_open(exc):
+                open_failures += 1
+                if open_failures <= WARM_OPEN_RETRY_LIMIT:
+                    # USB may already be present while lockdown/remoted is
+                    # still reinitializing. Retry without requiring detach.
+                    lost = True
+                    LOG.info('Transient USB tunnel opening failure; retry %d/%d', open_failures, WARM_OPEN_RETRY_LIMIT)
             if not lost:
                 LOG.warning('Warm session failed (%s); use cold recovery', type(exc).__name__)
         finally:
@@ -1267,6 +1329,7 @@ async def run_warm_sessions(args, server_class, udid, stop, make_tunnel=usb_tunn
         if selected is None:
             return 0
         udid = selected
+        recovering = True
         LOG.info('USB available; opening a fresh tunnel without remounting DDI')
     return 0
 
@@ -1309,7 +1372,7 @@ def main():
     ap.add_argument('--parent',type=int,default=0)
     ap.add_argument('--status-file')
     ap.add_argument('--kernel',action='store_true',help='existing USB tunnel helper on port 49151')
-    ap.add_argument('--warm-reconnect',action='store_true',help='reuse runtime after a verified USB detach')
+    ap.add_argument('--warm-reconnect',action='store_true',help='reuse runtime after USB loss or native media recovery')
     ap.add_argument('--rctl',action='store_true',help='compare receiver feedback')
     args=ap.parse_args()
     if importlib.metadata.version('pymobiledevice3') != VERSION:

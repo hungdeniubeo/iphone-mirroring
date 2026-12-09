@@ -414,6 +414,21 @@ struct RecordingAudioTimeline {
 
 // Recovery is based on complete wire records (including idle heartbeats),
 // not FPS. A short-lived reconnection does not erase the failure budget.
+// The parent must not attach to a stale HTTP endpoint while waiting for the
+// old session's recovery handshake, even when its status is rewritten.
+struct WarmRecoveryGate {
+    static let requestTimeout:TimeInterval=4
+    static let cleanupTimeout:TimeInterval=10
+    static func expired(since:TimeInterval?,now:TimeInterval,limit:TimeInterval)->Bool {
+        since.map{now-$0>=limit} ?? false
+    }
+    static func blocksStatus(lostSession:String?,acknowledged:Bool,nextSession:String?,nextState:String)->Bool {
+        guard let lost=lostSession else{return false}
+        if !acknowledged{return true}
+        return nextSession==lost || (nextSession==nil && nextState != "waiting" && nextState != "blocked")
+    }
+}
+
 struct USBRecoveryBudget {
     private(set) var failures=0
     private(set) var firstFailure:TimeInterval?
@@ -430,8 +445,10 @@ struct USBRecoveryBudget {
         if firstFailure==nil {firstFailure=now}
         failures=min(failures+1,16)
     }
-    func shouldRestartBridge(at now:TimeInterval)->Bool {
-        failures>=3 && firstFailure.map{now-$0>=18}==true
+    func shouldRestartBridge(at now:TimeInterval,previouslyLive:Bool=false)->Bool {
+        // Previously working media is not a cold developer-service startup.
+        // Allow one local retry, then replace a stale session sooner.
+        failures >= (previouslyLive ? 2:3) && firstFailure.map{now-$0 >= (previouslyLive ? 5:18)}==true
     }
     var streamDelay:TimeInterval {min(3,0.25*pow(1.6,Double(max(0,failures-1))))}
     var bridgeDelay:TimeInterval {min(6,0.4*pow(1.8,Double(max(0,failures-1))))}

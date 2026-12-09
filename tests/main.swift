@@ -714,6 +714,30 @@ test("ipa-rename/preserves-bytes-and-library") {
     catch IPARename.Failure.managedArchive {}
     try expect((try? Data(contentsOf:managed))==data,"managed bytes unchanged")
 }
+test("usb-recovery/stale-session-status-fence") {
+    let old="old",new="new"
+    try expect(WarmRecoveryGate.blocksStatus(lostSession:old,acknowledged:false,nextSession:old,nextState:"stream"),"never reattach during requested recovery")
+    try expect(WarmRecoveryGate.blocksStatus(lostSession:old,acknowledged:true,nextSession:old,nextState:"stream"),"old endpoint remains fenced after ack")
+    try expect(WarmRecoveryGate.blocksStatus(lostSession:old,acknowledged:false,nextSession:new,nextState:"stream"),"ack is required before new stream")
+    try expect(!WarmRecoveryGate.blocksStatus(lostSession:old,acknowledged:true,nextSession:new,nextState:"stream"),"accept new session after ack")
+    try expect(!WarmRecoveryGate.blocksStatus(lostSession:old,acknowledged:true,nextSession:nil,nextState:"waiting"),"accept completed cleanup while waiting")
+    try expect(WarmRecoveryGate.blocksStatus(lostSession:old,acknowledged:true,nextSession:nil,nextState:"stream"),"reject unversioned stream")
+    try expect(!WarmRecoveryGate.expired(since:nil,now:1000,limit:WarmRecoveryGate.requestTimeout),"no timeout before request")
+    try expect(!WarmRecoveryGate.expired(since:10,now:13.99,limit:WarmRecoveryGate.requestTimeout),"allow ack")
+    try expect(WarmRecoveryGate.expired(since:10,now:14,limit:WarmRecoveryGate.requestTimeout),"bounded no-ack fallback")
+    try expect(WarmRecoveryGate.expired(since:10,now:20,limit:WarmRecoveryGate.cleanupTimeout),"bounded cleanup")
+}
+test("usb-recovery/previously-live-recovery-budget") {
+    var r=USBRecoveryBudget()
+    r.failed(at:0)
+    try expect(!r.shouldRestartBridge(at:20,previouslyLive:true),"one local retry")
+    r.failed(at:4)
+    try expect(!r.shouldRestartBridge(at:4.99,previouslyLive:true),"allow brief transient failure")
+    try expect(r.shouldRestartBridge(at:5,previouslyLive:true),"stale live session escalates earlier")
+    try expect(!r.shouldRestartBridge(at:5),"cold start retains original grace")
+    r.ready(at:6);r.failed(at:66)
+    try expect(!r.shouldRestartBridge(at:70,previouslyLive:true),"healthy connection resets budget")
+}
 test("usb-recovery/idle-heartbeats") {
     try expect(!USBRecoveryBudget.transportExpired(lastRecord:nil,now:1000),"no active subscription")
     try expect(!USBRecoveryBudget.transportExpired(lastRecord:100,now:111.99),"allow idle heartbeats")

@@ -1259,17 +1259,39 @@ private final class MirrorPhoneStage:NSView {
         stream?.stop(preserveImage:preserveImage);api?.stop()
         phone.pump=nil;phone.clipboard=nil;stream=nil;api=nil;pump=nil;clipboard=nil;activeSession=nil
     }
-    private func beginWarmLoss(_ session:String) {
+    private func beginWarmLoss(_ session:String,reason:String="USB device or tunnel disconnected") {
         guard warmLossSession != session else{return}
-        warmLossSession=session;warmLossAt=ProcessInfo.processInfo.systemUptime;warmAckAt=nil;warmStartAt=nil;reconnectStartAt=nil
-        lastRecoveryReason="USB device or tunnel disconnected";streamRecoveryCount+=1
+        warmLossSession=session;warmLossAt=nil;warmAckAt=nil;warmStartAt=nil;reconnectStartAt=nil
+        lastRecoveryReason=reason;streamRecoveryCount+=1
         holdLastFrame=holdLastFrame || connected
         rememberUSBTarget()
         dropBridgeClient(preserveImage:holdLastFrame)
-        setStatus("Reconnecting USB iPhone…")
+        setLiveActivity(true);setStatus("Reconnecting USB iPhone…")
+    }
+    private func sendWarmRecoveryRequest(_ session:String) {
+        // Use the private status directory, not HTTP: the old listener or
+        // stream lock may be wedged. No physical USB detach is required.
+        guard warmAckAt==nil else{return}
+        if deviceManager?.isDeviceOperationRunning==true {
+            warmLossAt=nil;setStatus("Waiting for the device operation before reconnecting…");return
+        }
+        let now=ProcessInfo.processInfo.systemUptime
+        if let since=warmLossAt {
+            if WarmRecoveryGate.expired(since:since,now:now,limit:WarmRecoveryGate.requestTimeout) {requestBridgeRestart("Media recovery request not acknowledged",confirmedLoss:true)}
+        }else if let path=setupDirectory?.appendingPathComponent("recover") {
+            do {try Data(session.utf8).write(to:path,options:.atomic);warmLossAt=now;setStatus("Reconnecting iPhone media session…")}
+            catch {requestBridgeRestart("Cannot request media recovery",confirmedLoss:true)}
+        }else{requestBridgeRestart("Missing media recovery channel",confirmedLoss:true)}
     }
     private func pollSetup(_ generation:Int) {
-        guard !closing,!restartRequested,bridgeGeneration==generation,let next=readSetup() else{return}
+        guard !closing,!restartRequested,bridgeGeneration==generation else{return}
+        guard let next=readSetup() else {
+            if let session=warmLossSession,warmAckAt==nil {sendWarmRecoveryRequest(session)}
+            else if let since=warmAckAt,ProcessInfo.processInfo.systemUptime-since>=10,deviceManager?.isDeviceOperationRunning != true {
+                requestBridgeRestart("USB recovery status unavailable",confirmedLoss:true)
+            }
+            return
+        }
         let changed=lastSetup?.state != next.state || lastSetup?.message != next.message || lastSetup?.port != next.port || lastSetup?.session != next.session
         lastSetup=next
         if next.state=="usb-lost" {
@@ -1291,21 +1313,27 @@ private final class MirrorPhoneStage:NSView {
             }else if changed {requestBridgeRestart("USB device or tunnel disconnected",confirmedLoss:true)}
             return
         }
+        if let session=warmLossSession,WarmRecoveryGate.blocksStatus(lostSession:session,acknowledged:warmAckAt != nil,nextSession:next.session,nextState:next.state) {
+            // A stale "stream" status must not reconnect the old client
+            // before or after acknowledging the old session's teardown.
+            if warmAckAt==nil {sendWarmRecoveryRequest(session)}
+            else if WarmRecoveryGate.expired(since:warmAckAt,now:ProcessInfo.processInfo.systemUptime,limit:WarmRecoveryGate.cleanupTimeout),deviceManager?.isDeviceOperationRunning != true {
+                requestBridgeRestart("Old media session did not retire",confirmedLoss:true)
+            }
+            return
+        }
         if !changed {
-            // A wire-level disconnect can arrive before the status file. If
-            // the bridge never acknowledges it, fall back to a full restart.
-            if next.state=="starting",let since=warmStartAt,ProcessInfo.processInfo.systemUptime-since>=45,
+            if next.state=="starting",let since=warmStartAt,ProcessInfo.processInfo.systemUptime-since>=(holdLastFrame ? 20:45),
                deviceManager?.isDeviceOperationRunning != true {
-                requestBridgeRestart("USB tunnel startup timed out",confirmedLoss:true)
-            }else if warmAckAt==nil,let since=warmLossAt,ProcessInfo.processInfo.systemUptime-since>=10,
-               deviceManager?.isDeviceOperationRunning != true {
-                requestBridgeRestart("USB loss status timed out",confirmedLoss:true)
+                requestBridgeRestart("USB tunnel or media startup timed out",confirmedLoss:true)
             }
             return
         }
         warmLossSession=nil;warmLossAt=nil;warmAckAt=nil
         warmStartAt=bridgeWarmMode && next.state=="starting" ? ProcessInfo.processInfo.systemUptime:nil
-        if let start=warmStartAt,holdLastFrame {reconnectStartAt=start}
+        if let start=warmStartAt,holdLastFrame,reconnectStartAt==nil {reconnectStartAt=start}
+        if next.state=="waiting" || next.state=="blocked" {setLiveActivity(false)}
+        else if holdLastFrame {setLiveActivity(true)}
         setStatus(next.message)
         if next.state=="stream",let port=next.port,(1024...65535).contains(port) {
             if bridgeWarmMode {
@@ -1503,9 +1531,11 @@ private final class MirrorPhoneStage:NSView {
         }
         stream.onBridgeRecovery={[weak self] reason in
             guard let self=self,self.bridgeGeneration==g,self.clientGeneration==c,!self.closing,!self.restartRequested else{return}
-            if reason=="iPhone disconnected",self.bridgeWarmMode,let session=self.activeSession {
-                self.beginWarmLoss(session);self.pollSetup(g)
-            }else{self.requestBridgeRestart(reason,confirmedLoss:reason=="iPhone disconnected")}
+            if self.bridgeWarmMode,let session=self.activeSession,self.validSession(session) {
+                // A dead media session needs a fresh tunnel even if the cable
+                // never moved. The bridge will acknowledge the same epoch.
+                self.beginWarmLoss(session,reason:reason);self.pollSetup(g)
+            }else{self.requestBridgeRestart(reason,confirmedLoss:true)}
         }
         stream.onStatus={[weak self] text,ready in
             guard let self=self,self.bridgeGeneration==g,self.clientGeneration==c,!self.closing,!self.restartRequested else{return}
