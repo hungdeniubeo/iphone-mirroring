@@ -51,7 +51,8 @@ test("managed-update/exact-origin-and-distinct-copies") {
     let targets=matches.compactMap{ManagedIPAUpdate.target($0,original:original,version:"6.34.1",build:"1283")}
     try expect(targets.count==2 && targets[1].bundle==second.bundleID && targets[1].build=="1282.0.215","each copy retains exact identity")
     let encoded=try JSONEncoder().encode(targets[1])
-    try expect(try JSONDecoder().decode(ManagedIPAUpdate.Target.self,from:encoded)==targets[1],"exact target JSON")
+    let decoded=try JSONDecoder().decode(ManagedIPAUpdate.Target.self,from:encoded)
+    try expect(decoded==targets[1],"exact target JSON")
 }
 test("managed-update/numeric-version-and-build-policy") {
     try expect(ManagedIPAUpdate.newer(version:"6.10",build:"1",than:"6.9",oldBuild:"99"),"numeric comparison")
