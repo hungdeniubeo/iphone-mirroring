@@ -241,3 +241,25 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         row=dt.annotate_profile_expiry(dt.normalize_apps(RAW),RAW,[old,new],SERIAL,IDENTITIES)[0]
         self.assertEqual(row['profileExpiry'],new['ExpirationDate'].timestamp())
         self.assertTrue(row['profileRenewable'])
+
+
+    async def test_profile_readback_failure_is_uncertain(self):
+        old=profile();new=replacement()
+        lock=types.SimpleNamespace(udid=SERIAL,has_developer_mode=False)
+        @contextlib.asynccontextmanager
+        async def connection():yield lock
+        connect=AsyncMock(side_effect=lambda **kw:connection())
+        @contextlib.asynccontextmanager
+        async def proxy(lockdown):yield types.SimpleNamespace(get_apps=AsyncMock(return_value=RAW))
+        listing=AsyncMock(return_value=[types.SimpleNamespace(serial=SERIAL,is_usb=True)])
+        for ack_error in (False,True):
+            install=AsyncMock(side_effect=ConnectionError('USB lost') if ack_error else None)
+            remove=AsyncMock()
+            @contextlib.asynccontextmanager
+            async def misagent(lockdown):yield types.SimpleNamespace(install=install,remove=remove)
+            module=types.SimpleNamespace(MisagentService=misagent)
+            with patch.dict(sys.modules,{'pymobiledevice3.services.misagent':module}),patch.object(dt,'read_device_profiles',AsyncMock(side_effect=[[old],ConnectionError('USB lost')])),patch.object(dt,'local_renewal_identities',AsyncMock(return_value=IDENTITIES)),patch.object(dt,'emit'):
+                with self.assertRaisesRegex(dt.InstallReadbackUnverified,'Refresh App Manager'):
+                    await dt.install_profile_refresh(SERIAL,BUNDLE,'1',old,b'new-profile',new,listing,connect,proxy)
+            install.assert_awaited_once()
+            remove.assert_not_awaited()

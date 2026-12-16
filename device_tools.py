@@ -2146,14 +2146,20 @@ async def install_profile_refresh(serial,bundle,version,old,data,new,list_device
         # From this point on there is NO automatic reinstall/fallback: an
         # interrupted ACK may mean the profile was already installed.
         async with MisagentService(lockdown) as service:
-            await asyncio.wait_for(service.install(io.BytesIO(data)),30)
-        readback=await read_device_profiles(lockdown)
-        installed=next((p for p in readback if isinstance(p,dict) and p.get('UUID')==new['UUID']),None)
-        if installed is None:
-            raise DeviceError('iOS accepted the profile but its readback could not be verified. Refresh before trying again.')
-        validate_profile_replacement(old,installed,bundle,serial,raw[bundle])
-        if not same_profile_family(new,installed,bundle,serial) or profile_date(installed)!=profile_date(new):
-            raise DeviceError('Replacement profile differs on the device. Refresh before retrying.')
+            try:
+                await asyncio.wait_for(service.install(io.BytesIO(data)),30)
+            except Exception as exc:
+                raise InstallReadbackUnverified('Profile installation was requested, but its acknowledgement is uncertain. Refresh App Manager and check the expiry before retrying. Do not uninstall the app.') from exc
+        try:
+            readback=await read_device_profiles(lockdown)
+            installed=next((p for p in readback if isinstance(p,dict) and p.get('UUID')==new['UUID']),None)
+            if installed is None:
+                raise DeviceError('Replacement profile not found on iPhone.')
+            validate_profile_replacement(old,installed,bundle,serial,raw[bundle])
+            if not same_profile_family(new,installed,bundle,serial) or profile_date(installed)!=profile_date(new):
+                raise DeviceError('Replacement profile differs on the device.')
+        except Exception as exc:
+            raise InstallReadbackUnverified('iOS acknowledged the profile installation, but verification failed. Refresh App Manager and check the expiry before retrying. Do not uninstall the app.') from exc
         # Old profiles are deliberately not removed. Matching equivalent
         # profiles display the latest authorization; actual launch is iOS's decision.
         emit('progress',text='New profile verified on iPhone · app was not reinstalled.')
