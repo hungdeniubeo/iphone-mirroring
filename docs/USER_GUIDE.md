@@ -6,8 +6,8 @@ A compact macOS app for viewing and controlling a connected iPhone over USB. Nat
 
 ## Install
 
-1. Download `iPhoneMirror-macos-arm64.zip` from a successful GitHub Release and extract it.
-2. Move `iPhoneMirror Unified.app` to Applications (or a writable `~/Applications` folder), then open it.
+1. Download `Unimirror-macos-arm64.zip` from a successful GitHub Release and extract it.
+2. Move `Unimirror.app` to Applications (or a writable `~/Applications` folder), then open it.
 3. Connect one unlocked iPhone using a USB data cable. Accept **Trust This Computer** and any developer-service setup prompts on your own device. The app waits for a USB device, prepares the required Developer Disk Image (DDI), and attempts to connect automatically. If Developer Mode is disabled, follow the on-device instructions, reboot, confirm the setting, and choose Reconnect.
 
 The packaged app includes its Python runtime and USB bridge. Mirroring and installing already-signed IPAs do not require `uv`, Homebrew, Xcode or a Terminal. Quick Install needs Xcode with iOS support and a locally usable Apple Development signing identity; source builds are a separate developer workflow.
@@ -174,3 +174,8 @@ These tests do not establish device compatibility, actual visual fidelity, hardw
 ## License
 
 GPL-3.0. See [LICENSE](../LICENSE) and [THIRD_PARTY.md](../THIRD_PARTY.md). Independent software, not an Apple product.
+
+
+## Signing Doctor and troubleshooting (Unimirror)
+
+In App Manager → More → Signing Doctor, check the selected USB iPhone, Apple Development key availability, Xcode first-launch setup, iPhoneOS SDK and exact device destination. The check does not issue a profile or install an app. If CoreDevice is unavailable, open Xcode, complete setup, install iOS support and prepare the device in Window → Devices and Simulators. Use a compatible Xcode/macOS version; repair damaged Apple components using Xcode or Apple’s documented tools. Existing renewals may request a generic iOS profile for an already registered phone only; Unimirror still validates device, app identifier, certificate and capabilities. Operation Diagnostics copies a session-only report without private identifiers. If installation readback is uncertain, reconnect and inspect the app before retrying.

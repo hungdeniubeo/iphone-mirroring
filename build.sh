@@ -12,15 +12,15 @@ if [[ -z "$uv_path" ]]; then
   done
 fi
 [[ -n "$uv_path" && -x "$uv_path" ]] || { echo 'Source builds require uv (https://docs.astral.sh/uv/getting-started/installation/).' >&2; exit 1; }
-app="$PWD/iPhoneMirror Unified.app"
-if pgrep -x iPhoneMirrorUnified >/dev/null 2>&1; then echo 'Quit iPhoneMirror Unified (Cmd+Q) first.' >&2; exit 1; fi
+app="$PWD/Unimirror.app"
+if pgrep -x iPhoneMirrorUnified >/dev/null 2>&1; then echo 'Quit Unimirror (Cmd+Q) first.' >&2; exit 1; fi
 build_only=0; dev=0; kernel=0
 for arg in "$@"; do
   case "$arg" in --build-only) build_only=1;; --dev) dev=1;; --kernel) kernel=1;; *) echo "Unknown build option: $arg" >&2; exit 1;; esac
 done
 stage="$(mktemp -d "$PWD/.unified-build.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
-bundle="$stage/iPhoneMirror Unified.app"
+bundle="$stage/Unimirror.app"
 res="$bundle/Contents/Resources"
 mkdir -p "$bundle/Contents/MacOS" "$res"
 cp Info.plist "$bundle/Contents/Info.plist"
@@ -54,14 +54,9 @@ else
   # Sign native extensions/executables first, then the outer app. No administrator permission.
   "$py" scripts/sign_runtime.py "$runtime" "${CODESIGN_IDENTITY:--}"
 fi
-# Build the original icon at all standard Retina sizes.
-"$uv_path" run --no-project --managed-python --python 3.13 python scripts/make_icon.py "$stage/icon.png"
-mkdir "$stage/AppIcon.iconset"
-for n in 16 32 128 256 512; do
-  /usr/bin/sips -z "$n" "$n" "$stage/icon.png" --out "$stage/AppIcon.iconset/icon_${n}x${n}.png" >/dev/null
-  d=$((n*2)); /usr/bin/sips -z "$d" "$d" "$stage/icon.png" --out "$stage/AppIcon.iconset/icon_${n}x${n}@2x.png" >/dev/null
-done
-/usr/bin/iconutil -c icns "$stage/AppIcon.iconset" -o "$res/AppIcon.icns"
+# Exact user-supplied ICNS, verified before packaging.
+/usr/bin/base64 -D -i assets/AppIcon.icns.b64 -o "$res/AppIcon.icns"
+[[ "$(shasum -a 256 "$res/AppIcon.icns" | cut -d' ' -f1)" == fa9e78593004fd5b73774f60d914046e9547cbc578a6ae21db0ce124021416a0 ]] || { echo 'Icon checksum mismatch.' >&2; exit 1; }
 /usr/bin/codesign --force --sign "${CODESIGN_IDENTITY:--}" "$bundle"
 /usr/bin/codesign --verify --deep --strict "$bundle"
 if [[ -e "$app" ]]; then mv "$app" "$stage/previous.app"; fi

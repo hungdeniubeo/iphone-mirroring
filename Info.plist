@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleName</key><string>iPhoneMirror Unified</string>
-<key>CFBundleDisplayName</key><string>iPhoneMirror Unified</string>
+<key>CFBundleName</key><string>Unimirror</string>
+<key>CFBundleDisplayName</key><string>Unimirror</string>
 <key>CFBundleExecutable</key><string>iPhoneMirrorUnified</string>
 <key>CFBundleIdentifier</key><string>local.iphonemirror.unified</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>2.1.34</string>
-<key>CFBundleVersion</key><string>244</string>
+<key>CFBundleShortVersionString</key><string>2.2.0</string>
+<key>CFBundleVersion</key><string>245</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>

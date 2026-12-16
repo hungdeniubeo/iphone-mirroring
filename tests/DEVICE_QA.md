@@ -262,3 +262,11 @@ A release is not considered hardware-validated until these results are recorded.
 - With the previously selected iPhone still attached and trusted, reproduce a tunnel egress reset (`got connection reset in tun-read-…`); verify that either worker ending retires the old tunnel, without waiting for the opposite read worker or 12-second video heartbeat. Confirm no overlapping tunnels, stale input or duplicate commands. Measure recovery on a real iPhone and retain the bridge log if it fails.
 - Connect a second trusted USB device after the original has been selected. Interrupt and restore the original connection; verify only the original normalized device identity is selected. With only the other device visible, confirm the viewer remains waiting and does not switch. With neither selected yet and multiple USB devices, confirm the initial ambiguous selection is blocked. If macOS does not enumerate the original, verify the status says the target is absent rather than pretending recovery succeeded.
 - Repeat orderly Quit, manual reconnect, locked phone, idle screen, rapid unplug/replug, and USB reset during IPA signing/install. Confirm the existing active-operation guard, one-tunnel lifecycle and release-all acknowledgement remain in place. Verify installed apps, IPA Library, update and renewal are unchanged. Run native and AppKit gates before publishing.
+
+
+## v2.2.0 — Unimirror and signing environment
+
+- Verify v2.1.34 in-app Update and a fresh Unimirror ZIP, icon, original bundle identifier, saved library and preferences.
+- Test healthy Xcode, Command Line Tools only, missing SDK, first launch incomplete, CoreDevice plug-in error, wrong UDID, My Mac-only destination and two phones. Confirm no generic registration or wrong-device install; verify the original profile's UDID and signer.
+- Test known/unknown renew, interrupted verified upload and managed upgrade on disposable apps with test data; confirm actual launch and profile expiry after Apple provisioning. Verify Auto Renew pauses and the operation diagnostics exclude device IDs and account details.
+- Test ten physical reconnect cycles, 10-minute motion, latency and CPU/RAM; record measurements, not assumptions.

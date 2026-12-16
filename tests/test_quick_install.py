@@ -144,7 +144,7 @@ class QuickIdentity(unittest.TestCase):
             self.assertIn('UIApplicationMain',(root/'main.m').read_text())
     def test_provision_command(self):
         args=dt.provision_command(Path('/tmp/work'),Path('/tmp/work/QuickProvision.xcodeproj'),TARGET,TEAM,SERIAL)
-        self.assertIn('id='+SERIAL,args);self.assertIn('DEVELOPMENT_TEAM='+TEAM,args);self.assertIn('PRODUCT_BUNDLE_IDENTIFIER='+TARGET,args)
+        self.assertIn('platform=iOS,id='+SERIAL,args);self.assertIn('DEVELOPMENT_TEAM='+TEAM,args);self.assertIn('PRODUCT_BUNDLE_IDENTIFIER='+TARGET,args)
         self.assertIn('-allowProvisioningUpdates',args);self.assertIn('-allowProvisioningDeviceRegistration',args)
         self.assertEqual(args[-1],'build');self.assertNotIn('run',args);self.assertNotIn('install',args);self.assertNotIn('test',args)
     def test_provision_injection_rejected(self):
@@ -267,7 +267,14 @@ class QuickFlow(unittest.IsolatedAsyncioTestCase):
         self.connect=AsyncMock(return_value=Lock())
         self.verify=AsyncMock();self.sign=AsyncMock(side_effect=self.fake_sign)
         self.out=None
-        for name,value in [('sign_ipa',self.sign),('verified_install',self.verify),('emit',lambda *a,**kw:None)]:
+        class EmptyProxy:
+            def __init__(self,**kw):pass
+            async def __aenter__(self):return self
+            async def __aexit__(self,*args):pass
+            async def get_apps(self,**kw):return {}
+        module=patch.dict(sys.modules,{'pymobiledevice3.services.installation_proxy':types.SimpleNamespace(InstallationProxyService=EmptyProxy)})
+        module.start();self.addCleanup(module.stop)
+        for name,value in [('sign_ipa',self.sign),('verified_install',self.verify),('verify_installed_candidate',AsyncMock()),('emit',lambda *a,**kw:None)]:
             context=patch.object(dt,name,value);context.start();self.addCleanup(context.stop)
         context=patch.object(dt.sys,'platform','darwin');context.start();self.addCleanup(context.stop)
     async def fake_sign(self,args,serial,**kwargs):

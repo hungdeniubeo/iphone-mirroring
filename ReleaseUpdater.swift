@@ -21,6 +21,7 @@ private struct ReleaseInfo: Decodable {
     private weak var window: NSWindow?
     private var busy = false
     var onState: ((String, Bool) -> Void)?
+    var canInstall: () -> Bool = {true}
     private static let repository = "hungdeniubeo/iphone-mirroring"
     init(window: NSWindow) { self.window = window }
 
@@ -52,13 +53,13 @@ private struct ReleaseInfo: Decodable {
         guard !release.draft, !release.prerelease, let latest = stableVersion(release.tag_name), let installed = stableVersion(current) else {
             throw APIError(message: "Invalid stable release version.")
         }
-        guard installed.lexicographicallyPrecedes(latest) else { notice("You're up to date", "iPhoneMirror \(current) is the latest available version."); return }
+        guard installed.lexicographicallyPrecedes(latest) else { notice("You're up to date", "Unimirror \(current) is the latest available version."); return }
         #if arch(arm64)
         let arch = "arm64"
         #else
         let arch = "x86_64"
         #endif
-        let name = "iPhoneMirror-macos-\(arch).zip"
+        let name = "Unimirror-macos-\(arch).zip"
         guard let asset = release.assets.first(where: { $0.name == name }), let digest = asset.digest,
               digest.hasPrefix("sha256:"), digest.count == 71, digest.dropFirst(7).allSatisfy({ $0.isHexDigit }),
               asset.size > 0, asset.size < 1_500_000_000,
@@ -68,7 +69,7 @@ private struct ReleaseInfo: Decodable {
         let app = Bundle.main.bundleURL.standardizedFileURL
         let parent = app.deletingLastPathComponent()
         guard app.pathExtension == "app", FileManager.default.isWritableFile(atPath: parent.path), !app.path.contains("/AppTranslocation/") else {
-            throw APIError(message: "Move iPhoneMirror to a writable Applications folder, reopen it, then try Update again.")
+            throw APIError(message: "Move Unimirror to a writable Applications folder, reopen it, then try Update again.")
         }
         let answer = NSAlert(); answer.messageText = "Update to \(release.tag_name)?"
         answer.informativeText = "Download the official GitHub release (\(asset.size / 1_000_000) MB), verify its integrity, replace the app and relaunch. USB mirroring will briefly disconnect. Releases are ad-hoc signed unless a Developer ID is configured."
@@ -91,6 +92,7 @@ private struct ReleaseInfo: Decodable {
         let prepared = try await Task.detached(priority: .utility) {
             try Self.prepare(archive: archive, stage: stage, digest: String(digest.dropFirst(7)).lowercased(), size: asset.size, version: expectedVersion, arch: arch)
         }.value
+        guard canInstall() else {throw APIError(message:"Finish the active device operation or recording before updating.")}
         guard let installer = Bundle.main.url(forResource: "install-update", withExtension: "sh") else { throw APIError(message: "Missing update installer.") }
         let log = stage.appendingPathComponent("install.log")
         try Data().write(to: log)
@@ -117,7 +119,13 @@ private struct ReleaseInfo: Decodable {
     nonisolated private static func command(_ tool: String, _ arguments: [String]) throws {
         let p = Process(); p.executableURL = URL(fileURLWithPath: tool); p.arguments = arguments
         let sink = FileHandle.nullDevice; p.standardOutput = sink; p.standardError = sink
-        try p.run(); p.waitUntilExit()
+        let finished=DispatchSemaphore(value:0)
+        p.terminationHandler={_ in finished.signal()}
+        try p.run()
+        guard finished.wait(timeout:.now()+60) == .success else {
+            if p.isRunning {p.terminate()}
+            throw APIError(message:"Update preflight timed out. Nothing was installed.")
+        }
         guard p.terminationStatus == 0 else { throw APIError(message: "Update verification failed (\(URL(fileURLWithPath: tool).lastPathComponent)).") }
     }
     nonisolated private static func prepare(archive: URL, stage: URL, digest: String, size: Int64, version: String, arch: String) throws -> URL {
@@ -132,7 +140,7 @@ private struct ReleaseInfo: Decodable {
         let extracted = stage.appendingPathComponent("extracted", isDirectory: true)
         try fm.createDirectory(at: extracted, withIntermediateDirectories: false)
         try command("/usr/bin/ditto", ["-x", "-k", archive.path, extracted.path])
-        let bundleURL = extracted.appendingPathComponent("iPhoneMirror Unified.app", isDirectory: true)
+        let bundleURL = extracted.appendingPathComponent("Unimirror.app", isDirectory: true)
         guard let b = Bundle(url: bundleURL), b.bundleIdentifier == "local.iphonemirror.unified",
               b.infoDictionary?["CFBundleShortVersionString"] as? String == version, let exe = b.executableURL else {
             throw APIError(message: "The release contains the wrong app or version.")
@@ -150,6 +158,11 @@ private struct ReleaseInfo: Decodable {
         guard exe.resolvingSymlinksInPath().path.hasPrefix(prefix) else { throw APIError(message: "Invalid executable path.") }
         try command("/usr/bin/codesign", ["--verify", "--deep", "--strict", bundleURL.path])
         guard b.infoDictionary?["MirrorBuildArchitecture"] as? String == arch else { throw APIError(message: "The app is built for a different architecture.") }
+        let resources=bundleURL.appendingPathComponent("Contents/Resources",isDirectory:true)
+        let python=resources.appendingPathComponent("runtime/bin/python3.13")
+        for (script,flag) in [("bridge.py","--check"),("device_tools.py","check")] {
+            try command(python.path,["-I","-B",resources.appendingPathComponent(script).path,flag])
+        }
         return bundleURL
     }
 }

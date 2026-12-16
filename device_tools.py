@@ -58,9 +58,26 @@ class AppIDLimitReached(DeviceError):
     code = 'app_id_limit_reached'
 
 
+class XcodeSetupRequired(DeviceError):
+    code = 'xcode_setup_required'
+
+
+class XcodeCoreDeviceUnavailable(DeviceError):
+    code = 'xcode_coredevice_unavailable'
+
+
+class XcodeDestinationUnavailable(DeviceError):
+    code = 'xcode_destination_unavailable'
+
+
+class XcodeSDKUnavailable(DeviceError):
+    code = 'xcode_sdk_unavailable'
+
+
 # These errors describe a rejected Apple provisioning request, not a
 # device installation failure. Retrying the same request cannot fix them.
-PROVISIONING_BLOCKERS = (XcodeAccountRequired, BundleIDUnavailable, AppIDLimitReached)
+PROVISIONING_BLOCKERS = (XcodeAccountRequired, BundleIDUnavailable, AppIDLimitReached,
+    XcodeSetupRequired, XcodeCoreDeviceUnavailable, XcodeDestinationUnavailable, XcodeSDKUnavailable)
 
 
 class ProfileFolderRepairRequired(DeviceError):
@@ -263,7 +280,101 @@ def xcode_provisioning_blocker(text):
         r'failed registering bundle identifier[^\n]{0,500}(?:unique string|not available|already in use)',
     )):
         return BundleIDUnavailable
+    return xcode_environment_blocker(text)
+
+
+def xcode_environment_blocker(text):
+    low=text.casefold()
+    if any(s in low for s in ('dvtcoredevicecore','no locator class for device extension','dvtpluginerrordomain','loading a plug-in failed')):
+        return XcodeCoreDeviceUnavailable
+    if any(s in low for s in ('unable to find a device matching','no destinations','device is not available','not a valid destination','platform doesn’t match','platform does not match')):
+        return XcodeDestinationUnavailable
+    if any(s in low for s in ('sdk "iphoneos" cannot be located','sdk "iphoneos" not found','ios is not installed','platform is not installed','unable to find sdk','iphoneos sdk')):
+        return XcodeSDKUnavailable
+    if any(s in low for s in ('requires xcode','runfirstlaunch','first launch','license agreement','xcode-select: error','invalid active developer path')):
+        return XcodeSetupRequired
     return None
+
+
+def normalized_device_id(value):
+    return value.replace('-','').casefold() if isinstance(value,str) else ''
+
+
+def matching_xcode_destination(output, serial):
+    """Use only the exact connected iOS device in the available section."""
+    active=False;matches=set()
+    for line in output.splitlines():
+        if 'Ineligible destinations' in line or 'Unavailable destinations' in line:
+            active=False
+        elif 'Available destinations' in line:
+            active=True
+        if not active:continue
+        platform=re.search(r'(?:\{|,)\s*platform\s*:\s*([^,}]+)',line)
+        ident=re.search(r'(?:\{|,)\s*id\s*:\s*([^,}]+)',line)
+        if platform and ident and platform[1].strip()=='iOS':
+            found=ident[1].strip()
+            if DEVICE_ID.fullmatch(found) and normalized_device_id(found)==normalized_device_id(serial):matches.add(found)
+    return next(iter(matches)) if len(matches)==1 else None
+
+
+async def xcode_developer_environment(environment):
+    """Use a full Xcode for this subprocess only; do not change system selection."""
+    env=dict(environment)
+    selected=env.get('DEVELOPER_DIR','')
+    if not selected:
+        try:
+            selected=(await apple_tool('/usr/bin/xcode-select','-p',timeout=10,environment=env)).decode().strip()
+        except (DeviceError,OSError,TimeoutError,UnicodeError):pass
+    path=Path(selected) if selected else None
+    if path and path.suffix=='.app':path=path/'Contents/Developer'
+    if not path or not (path/'Platforms/iPhoneOS.platform').is_dir():
+        standard=Path('/Applications/Xcode.app/Contents/Developer')
+        if (standard/'Platforms/iPhoneOS.platform').is_dir():path=standard
+        else:raise XcodeSetupRequired('Full Xcode with iOS support was not found. Open Xcode, install the iOS platform, and select its Command Line Tools in Xcode Settings > Locations.')
+    env['DEVELOPER_DIR']=str(path)
+    return env
+
+
+async def xcode_device_preflight(arguments, serial, environment):
+    """Read-only checks, before requesting any Apple profile or registration."""
+    env=await xcode_developer_environment(environment)
+    try:
+        await apple_tool(XCODEBUILD,'-checkFirstLaunchStatus',timeout=20,environment=env)
+    except (DeviceError,OSError,TimeoutError) as exc:
+        raise XcodeSetupRequired('Xcode first-launch setup is incomplete or unavailable. Open Xcode and finish installing components; see Signing Doctor. '+str(exc)) from exc
+    try:
+        await apple_tool('/usr/bin/xcrun','--sdk','iphoneos','--show-sdk-path',timeout=20,environment=env)
+    except (DeviceError,OSError,TimeoutError) as exc:
+        raise XcodeSDKUnavailable('The iPhoneOS SDK is unavailable. Install iOS support in Xcode Settings > Components. '+str(exc)) from exc
+    show=['-project',arguments[arguments.index('-project')+1],'-scheme','QuickProvision','-configuration','Debug','-sdk','iphoneos','-showdestinations']
+    try:
+        output=(await apple_tool(XCODEBUILD,*show,timeout=45,environment=env,combine_output=True)).decode('utf-8',errors='replace')
+    except TimeoutError as exc:
+        raise XcodeDestinationUnavailable('Xcode destination discovery timed out. Check Devices and Simulators and finish iPhone preparation.') from exc
+    destination=matching_xcode_destination(output,serial)
+    if not destination:
+        kind=xcode_environment_blocker(output) or XcodeDestinationUnavailable
+        raise kind('Xcode cannot use the selected USB iPhone as an iOS build destination. Unlock the phone, open Xcode > Window > Devices and Simulators, and complete device preparation. '+xcode_failure_detail('',output))
+    return env,destination
+
+
+async def provisioning_preflight(arguments, environment, allow_generic=False):
+    args=list(arguments);index=args.index('-destination')+1
+    serial=args[index].partition('id=')[2]
+    if not DEVICE_ID.fullmatch(serial):raise XcodeDestinationUnavailable('Invalid iPhone destination.')
+    emit('progress',text='Signing Doctor: checking Xcode, iOS SDK and selected iPhone…')
+    try:
+        env,destination=await xcode_device_preflight(args,serial,environment)
+        args[index]='platform=iOS,id='+destination
+    except (XcodeCoreDeviceUnavailable,XcodeDestinationUnavailable) as exc:
+        if not allow_generic:raise
+        # Existing managed renewal only: no device registration with a generic destination.
+        # The Apple profile MUST still authorize the exact connected UDID and saved key.
+        env=await xcode_developer_environment(environment)
+        args[index]='generic/platform=iOS'
+        args.remove('-allowProvisioningDeviceRegistration')
+        emit('progress',text='Xcode cannot list this iPhone. Requesting an iOS profile for the existing registered device; its UDID and key will be validated before signing.')
+    return args,env
 
 
 def xcode_failure_detail(stderr, stdout):
@@ -282,10 +393,12 @@ def xcode_failure_detail(stderr, stdout):
     return '\n'.join(line[:400] for line in useful)[:3000]
 
 
-async def apple_tool(tool, *arguments, unsigned_ok=False, timeout=300):
+async def apple_tool(tool, *arguments, unsigned_ok=False, timeout=300, environment=None, combine_output=False, allow_generic=False):
     """Invoke fixed Apple tools, no shell, no passwords, bounded lifetime."""
-    environment = dict(os.environ)
+    environment = dict(os.environ if environment is None else environment)
     environment.pop('XCODE_XCCONFIG_FILE', None)
+    if tool=='/usr/bin/xcodebuild' and '-allowProvisioningUpdates' in arguments and arguments[-1]=='build':
+        arguments,environment=await provisioning_preflight(arguments,environment,allow_generic)
     process = await asyncio.create_subprocess_exec(tool, *map(str, arguments),
                                                     stdin=asyncio.subprocess.DEVNULL,
                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -310,11 +423,13 @@ async def apple_tool(tool, *arguments, unsigned_ok=False, timeout=300):
                 raise BundleIDUnavailable('Apple rejected this Bundle ID for the selected development team. No development profile was issued for it. No app installation was requested.\n\n'+diagnostic)
             if blocker is AppIDLimitReached:
                 raise AppIDLimitReached('Apple reports an App ID registration limit. No app installation was requested.\n\n'+diagnostic)
+            if blocker in (XcodeSetupRequired,XcodeCoreDeviceUnavailable,XcodeDestinationUnavailable,XcodeSDKUnavailable):
+                raise blocker('Xcode environment cannot prepare an iOS profile. No app installation was requested.\n\n'+diagnostic)
             raise DeviceError('xcodebuild failed:\n'+diagnostic)
         if unsigned_ok and 'code object is not signed at all' in detail.casefold():
             return b''
         raise DeviceError(Path(tool).name + ' failed: ' + ' '.join(detail.split())[:700])
-    return stdout
+    return stdout+b"\n"+stderr if combine_output else stdout
 
 
 async def existing_entitlements(path):
@@ -722,7 +837,7 @@ async def matching_cached_profile(bundle, team, serial, directories=None, prefer
             try:
                 if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= MAX_PROFILE:
                     continue
-                profile = plistlib.loads(await apple_tool(SECURITY, 'cms', '-D', '-i', path))
+                profile = plistlib.loads(await apple_tool(SECURITY, 'cms', '-D', '-i', path,timeout=5))
                 _, selected_team, grants, certs = signing_profile(profile, bundle, serial)
                 if selected_team != team or (compatible is not None and not compatible(profile)):
                     continue
@@ -732,7 +847,7 @@ async def matching_cached_profile(bundle, team, serial, directories=None, prefer
                 if newer_than is not None and (expiry.timestamp() <= newer_than or preferred not in certs):
                     continue
                 eligible.append((not grants['application-identifier'].endswith('*'), preferred in certs, expiry, str(path), path))
-            except (DeviceError, ValueError, OSError, TypeError, KeyError, plistlib.InvalidFileException):
+            except (DeviceError, ValueError, OSError, TypeError, KeyError, TimeoutError, plistlib.InvalidFileException):
                 continue
     return max(eligible)[-1] if eligible else None
 
@@ -786,7 +901,7 @@ def provision_command(work, project, bundle, team=None, serial=None):
     else:
         if not isinstance(team, str) or not TEAM_ID.fullmatch(team) or not isinstance(serial, str) or not DEVICE_ID.fullmatch(serial):
             raise DeviceError('Invalid signing team or iPhone identifier. Refresh and select the team again.')
-        args += ['-destination', f'id={serial}', '-allowProvisioningUpdates', '-allowProvisioningDeviceRegistration',
+        args += ['-destination', f'platform=iOS,id={serial}', '-allowProvisioningUpdates', '-allowProvisioningDeviceRegistration',
                  f'DEVELOPMENT_TEAM={team}', 'CODE_SIGN_STYLE=Automatic', 'CODE_SIGN_IDENTITY=Apple Development']
     args += [f'PRODUCT_BUNDLE_IDENTIFIER={bundle}', 'build']
     return args
@@ -902,7 +1017,7 @@ async def get_quick_profile(work, bundle, team, serial, preferred=None, newer_th
     build_error=None
     async with fresh_profile_request(work,bundle,serial,renewal_base):
         try:
-            await apple_tool(XCODEBUILD,*provision_command(work,project,bundle,team,serial),timeout=600)
+            await apple_tool(XCODEBUILD,*provision_command(work,project,bundle,team,serial),timeout=600,allow_generic=newer_than is not None)
         except DeviceError as exc:
             build_error=exc
     # Xcode may obtain an Apple profile successfully and then fail another
@@ -998,6 +1113,10 @@ async def quick_install(args, serial, list_devices, connect, progress):
                                      display_name=getattr(args,'display_name',None),
                                      version_override=version,build_override=build)
         rename_base=getattr(args,'rename_base',None)
+        guard=getattr(args,'renewal_guard',None)
+        if guard is not None:
+            base=guard[2]
+            signing.recovery_validator=lambda p:profile_preserves_authorization(base,p,target_bundle,serial)
         rename_profile=None
         if rename_base is not None:
             choose_usb(await asyncio.wait_for(list_devices(),5),serial)
@@ -1009,7 +1128,7 @@ async def quick_install(args, serial, list_devices, connect, progress):
                 return rename_profile
             choose_usb(await asyncio.wait_for(list_devices(), 5), serial)
             return await get_quick_profile(work, target_bundle, args.team, serial, preferred=preferred, newer_than=signing.renew_after,
-                                           cached_only=getattr(args,'cached_only',False))
+                                           cached_only=getattr(args,'cached_only',False),compatible=getattr(signing,'recovery_validator',None))
         candidate = await sign_ipa(signing, serial, profile_provider=provide_profile, required_team=args.team, report=False, preferred_identity=preferred)
         if not candidate or candidate['bundleID'] != target_bundle or not candidate['profile'] or not candidate['resources'] or (version is not None and candidate.get('version')!=version) or (build is not None and candidate.get('buildVersion')!=build):
             raise DeviceError('Local signing did not produce the expected IPA. No install was requested.')
@@ -1019,7 +1138,9 @@ async def quick_install(args, serial, list_devices, connect, progress):
         async with await asyncio.wait_for(connect(serial=serial, connection_type='USB', pair_timeout=20), 30) as lockdown:
             if lockdown.udid != serial:
                 raise DeviceError('Device identity changed. Refresh App Manager.')
-            if (getattr(args,'clone',None) is not None or getattr(args,'new_bundle',None) is not None) and getattr(args,'renew_after',None) is None:
+            if getattr(lockdown,'has_developer_mode',False) and not await asyncio.wait_for(lockdown.get_developer_mode_status(),5):
+                raise DeviceError('Enable Developer Mode before installing.')
+            if getattr(args,'renew_after',None) is None:
                 from pymobiledevice3.services.installation_proxy import InstallationProxyService
                 async with InstallationProxyService(lockdown=lockdown) as proxy:
                     installed=await proxy.get_apps(application_type='User')
@@ -1040,10 +1161,60 @@ async def quick_install(args, serial, list_devices, connect, progress):
                         if rename_base is not None and not rename_profile_compatible(candidate.get('renameProfile'),current,target_bundle,serial,args.team,preferred,args.expected_identifier):
                             raise DeviceError('Rename: installed profile changed during preparation. Nothing was installed. Refresh and try again.')
                     else:
-                        ensure_custom_replacement(target_bundle,installed[target_bundle],profiles,serial,args.team,candidate)
+                        validate_quick_replacement(target_bundle,installed[target_bundle],profiles,serial,args.team,candidate)
+            guard=getattr(args,'renewal_guard',None)
+            replacing=False
+            check=None
+            if guard is not None:
+                from pymobiledevice3.services.installation_proxy import InstallationProxyService
+                expected_version,expected_expiry,base,record,archive=guard
+                async def check():
+                    if library_entry(serial,target_bundle)!=(record,archive):
+                        raise DeviceError('Saved renewal record changed. Nothing was installed.')
+                    async with InstallationProxyService(lockdown=lockdown) as proxy:
+                        current_apps=await asyncio.wait_for(proxy.get_apps(application_type='User'),15)
+                    meta=current_apps.get(target_bundle,{})
+                    actual=next((r for r in normalize_apps(current_apps) if r['bundleID']==target_bundle),None)
+                    ps=await read_device_profiles(lockdown)
+                    current=latest_matching_profile(matching_device_profiles(target_bundle,meta,ps),target_bundle,serial,meta)
+                    if (not actual or actual['version']!=expected_version or text_value(meta.get('CFBundleVersion'),'Unknown')!=record_build(record,archive)
+                            or current is None or profile_date(current).timestamp()!=expected_expiry or not same_profile_family(base,current,target_bundle,serial)
+                            or candidate.get('signingIdentity')!=record['identity'] or candidate.get('signingIdentifier')!=record['identifier']
+                            or candidate.get('version')!=expected_version or candidate.get('buildVersion')!=record_build(record,archive)):
+                        raise DeviceError('Installed renewal target, profile or signed build changed. Nothing was installed.')
+                    choose_usb(await asyncio.wait_for(list_devices(),5),serial)
+                await check();replacing=True
+            elif getattr(args,'renew_after',None) is None:
+                replacing=target_bundle in installed
+                before={key:installed[target_bundle].get(key) for key in RECOVERY_LOOKUP_FIELDS} if replacing else {}
+                async def check():
+                    async with InstallationProxyService(lockdown=lockdown) as proxy:
+                        now=await asyncio.wait_for(proxy.get_apps(application_type='User'),15)
+                    if (target_bundle in now)!=replacing or (replacing and {key:now[target_bundle].get(key) for key in RECOVERY_LOOKUP_FIELDS}!=before):
+                        raise DeviceError('Installed app changed during upload. Nothing was installed.')
+                    if replacing:
+                        ps=await read_device_profiles(lockdown)
+                        if getattr(args,'require_existing',False):
+                            current=ensure_managed_rename_identity(target_bundle,now[target_bundle],ps,serial,args.team,candidate)
+                            if rename_base is not None and not rename_profile_compatible(candidate.get('renameProfile'),current,target_bundle,serial,args.team,preferred,args.expected_identifier):
+                                raise DeviceError('Rename: profile changed during upload. Nothing was installed.')
+                        else:validate_quick_replacement(target_bundle,now[target_bundle],ps,serial,args.team,candidate)
             emit('progress', text='Signed copy ready · installing over verified USB…')
-            await verified_install(lockdown, signed, candidate, True, serial, list_devices, progress)
+            await verified_install(lockdown, signed, candidate, True, serial, list_devices, progress,before_install=check,upgrade=replacing)
+            from pymobiledevice3.services.installation_proxy import InstallationProxyService
+            await verify_installed_candidate(lockdown,InstallationProxyService,candidate,serial,require_profile=guard is not None)
         return candidate
+
+
+def validate_quick_replacement(bundle,metadata,profiles,serial,team,candidate):
+    saved=library_entry(serial,bundle)
+    if saved:
+        record,_=saved
+        if record['team']!=team or record['identity']!=candidate.get('signingIdentity') or record['identifier']!=candidate.get('signingIdentifier'):
+            raise DeviceError('The installed managed app uses another signing identity. Nothing was overwritten.')
+        ensure_managed_rename_identity(bundle,metadata,profiles,serial,team,candidate)
+    else:
+        ensure_custom_replacement(bundle,metadata,profiles,serial,team,candidate)
 
 
 def ensure_custom_replacement(bundle,metadata,profiles,serial,team,candidate):
@@ -1128,6 +1299,56 @@ async def apply_display_name(app,info,value):
             raise DeviceError('Invalid localized InfoPlist.strings.')
         data['CFBundleDisplayName']=name
         path.write_bytes(plistlib.dumps(data,fmt=plistlib.FMT_BINARY))
+
+
+def issued_profile_evidence(profile, entitlements=None):
+    uuid_value=profile.get('UUID')
+    evidence={'expiry':profile_date(profile).timestamp()}
+    if isinstance(uuid_value,str) and re.fullmatch(r'[0-9a-fA-F-]{36}',uuid_value):evidence['uuid']=uuid_value
+    if isinstance(entitlements,dict):
+        evidence['entitlementsSHA256']=hashlib.sha256(plistlib.dumps(entitlements,fmt=plistlib.FMT_BINARY,sort_keys=True)).hexdigest()
+    return evidence
+
+
+class InstallReadbackUnverified(DeviceError):
+    code='install_readback_unverified'
+
+
+async def verify_installed_candidate(lockdown,proxy_type,candidate,serial,*,require_profile=False):
+    """Only read after an acknowledged write. Never reinstall on failed readback."""
+    bundle=candidate['bundleID'];last=None
+    for delay in (0,.3,.7):
+        if delay:await asyncio.sleep(delay)
+        try:
+            async with proxy_type(lockdown=lockdown) as proxy:
+                raw=await asyncio.wait_for(proxy.get_apps(application_type='User'),15)
+                raw=await recovery_lookup(proxy,bundle,raw)
+            meta=raw.get(bundle,{})
+            row=next((r for r in normalize_apps(raw) if r['bundleID']==bundle),None)
+            if not row or row['version']!=candidate['version'] or text_value(meta.get('CFBundleVersion'),'Unknown')!=candidate['buildVersion']:
+                raise DeviceError('Installed version/build could not be read back.')
+            ent=meta.get('Entitlements');ent=ent if isinstance(ent,dict) else {}
+            identifier=candidate['signingIdentifier'];team=candidate['signingTeam'];identity=candidate['signingIdentity']
+            ids={v for v in (meta.get('ApplicationIdentifier'),meta.get('application-identifier'),ent.get('application-identifier')) if isinstance(v,str) and v}
+            teams={v for v in (meta.get('TeamIdentifier'),ent.get('com.apple.developer.team-identifier')) if isinstance(v,str) and v}
+            signer=meta.get('SignerIdentity');signer=signer.strip().upper() if isinstance(signer,str) else ''
+            if (ids and ids!={identifier}) or (teams and teams!={team}) or (re.fullmatch(r'[0-9A-F]{40}',signer) and signer!=identity):
+                raise InstallReadbackUnverified('iOS acknowledged the installation, but readback reports a different signing identity. Do not retry or remove the app; inspect it first.')
+            proof=candidate['profileEvidence']
+            if require_profile:
+                profiles=await read_device_profiles(lockdown)
+                found=False
+                for profile in matching_device_profiles(bundle,meta,profiles):
+                    try:
+                        pid,pteam,_,certs=profile_family(profile,bundle,serial)
+                        if pid==identifier and pteam==team and identity in certs and profile_date(profile).timestamp()>=proof['expiry'] and (not proof.get('uuid') or profile.get('UUID')==proof['uuid']):
+                            found=True;break
+                    except (DeviceError,ValueError,TypeError,KeyError):continue
+                if not found:raise DeviceError('New profile is not visible in device readback.')
+            return
+        except InstallReadbackUnverified:raise
+        except Exception as exc:last=exc
+    raise InstallReadbackUnverified('iOS acknowledged the install/upgrade, but the resulting app or profile could not be verified. No automatic retry. Open the app on iPhone, refresh App Manager and inspect its expiry. '+str(last)) from last
 
 
 async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, report=True, preferred_identity=None):
@@ -1222,7 +1443,8 @@ async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, r
         if report:
             emit('ipa', ipa=metadata)
         else:
-            metadata.update(signingIdentity=identity, signingIdentifier=identifier)
+            metadata.update(signingIdentity=identity, signingIdentifier=identifier, signingTeam=team,
+                            profileEvidence=issued_profile_evidence(profile,entitlements))
             if rename_base is not None:
                 metadata['renameProfile']=profile
         emit('progress', text=('Signed copy saved locally.' if report else 'Signed temporary copy verified.') + (' Some unsupported capabilities were removed with your approval.' if omitted else ''))
@@ -1563,7 +1785,9 @@ async def verified_install(lockdown, path, candidate, developer, serial, list_de
             options = {'PackageType': 'Developer'} if developer else {}
             try:
                 async with InstallationProxyService(lockdown=lockdown) as proxy:
-                    await proxy.send_package('Upgrade' if upgrade else 'Install', options, progress, remote)
+                    await asyncio.wait_for(proxy.send_package('Upgrade' if upgrade else 'Install', options, progress, remote),900)
+            except (TimeoutError,ConnectionError) as exc:
+                raise InstallReadbackUnverified('The verified IPA was sent to iOS, but installation acknowledgement was interrupted. Its outcome is unknown. Reconnect and refresh; do not automatically retry.') from exc
             except Exception as exc:
                 raise DeviceError('USB transfer verified: staged IPA matches the original (SHA-256).\n\n'
                                   + describe_error(exc, 'install')) from exc
@@ -1690,6 +1914,7 @@ async def install_and_remember(args, serial, list_devices, connect, progress):
     manifest = folder / 'entry.json'
     temp_manifest = folder / (uuid.uuid4().hex + '.json.tmp')
     committed = False
+    retain_unverified = False
     try:
         emit('progress', text='Saving a private original IPA for future renewal…')
         digest = await copy_library_source(args.path, archive)
@@ -1700,7 +1925,12 @@ async def install_and_remember(args, serial, list_devices, connect, progress):
         local_args.path = str(archive)
         if getattr(args,'require_existing',False) and digest!=args.expected_digest:
             raise DeviceError('Saved IPA changed during preparation. Nothing was installed.')
-        signed = await quick_install(local_args, serial, list_devices, connect, progress)
+        try:
+            signed = await quick_install(local_args, serial, list_devices, connect, progress)
+        except InstallReadbackUnverified:
+            retain_unverified=True
+            emit('progress',text='Install outcome uncertain; retaining original archive for manual recovery.')
+            raise
         # Publish only after a successful device installation, with the actual
         # selected certificate and application identifier (not the UI preference).
         record = dict(bundle=target, original=args.bundle, team=args.team,
@@ -1708,6 +1938,7 @@ async def install_and_remember(args, serial, list_devices, connect, progress):
                       sha256=digest, file=filename, version=version or metadata['version'],
                       name=metadata['name'], allowReduced=bool(args.allow_reduced),
                       installedAt=datetime.now(timezone.utc).isoformat())
+        if isinstance(signed.get('profileEvidence'),dict):record['lastIssuedProfile']=signed['profileEvidence']
         if getattr(args,'clone',None) is not None:
             record['clone'] = args.clone
         display=validated_display_name(getattr(args,'display_name',None))
@@ -1716,11 +1947,10 @@ async def install_and_remember(args, serial, list_devices, connect, progress):
         if version is not None:record['versionOverride']=version
         if build is not None:record['buildOverride']=build
         try:
-            if previous:
-                manifest.unlink(missing_ok=True)
             with temp_manifest.open('x', encoding='utf-8') as stream:
                 os.chmod(temp_manifest, 0o600)
                 json.dump(record, stream, ensure_ascii=True)
+                stream.flush();os.fsync(stream.fileno())
             os.replace(temp_manifest, manifest)
             committed = True
         except OSError as exc:
@@ -1731,8 +1961,24 @@ async def install_and_remember(args, serial, list_devices, connect, progress):
         return signed
     finally:
         temp_manifest.unlink(missing_ok=True)
-        if not committed:
+        if not committed and not retain_unverified:
             archive.unlink(missing_ok=True)
+
+
+def remember_profile_evidence(serial,bundle,evidence):
+    if not isinstance(evidence,dict):return
+    saved=library_entry(serial,bundle)
+    if not saved:return
+    record,archive=saved;folder=archive.parent
+    staged=folder/(uuid.uuid4().hex+'.json.tmp')
+    try:
+        updated=dict(record,lastIssuedProfile=evidence,lastRenewalAt=datetime.now(timezone.utc).isoformat())
+        write_private_json(staged,updated)
+        if library_entry(serial,bundle)==saved:os.replace(staged,folder/'entry.json')
+    except (DeviceError,OSError,ValueError,TypeError):
+        emit('progress',text='Profile was verified, but local signing history could not be saved.')
+    finally:
+        with contextlib.suppress(OSError):staged.unlink(missing_ok=True)
 
 
 def annotate_library(rows, serial, raw=None):
@@ -1760,6 +2006,9 @@ def annotate_library(rows, serial, raw=None):
                     row.update(renewalMethod='ipa',renewalReason='Re-sign and reinstall the matching saved IPA if a newer profile is available.')
                 elif raw is not None and not raw.get(bundle,{}).get('IsAppStoreVendable') and not raw.get(bundle,{}).get('iTunesMetadata') and row.get('updateBuild','Unknown')!='Unknown':
                     row.update(renewalMethod='recover',renewalReason='Expiry unknown · Renew manually to verify the saved IPA and original signing identity before requesting a valid profile.')
+                    evidence=saved[0].get('lastIssuedProfile')
+                    if isinstance(evidence,dict) and type(evidence.get('expiry')) in (float,int) and 0<evidence['expiry']<253402300800:
+                        row['renewalReason']+=' Last locally issued profile: '+datetime.fromtimestamp(evidence['expiry'],timezone.utc).strftime('%Y-%m-%d %H:%M UTC')+' (not verified on iPhone).'
     return rows
 
 
@@ -2044,7 +2293,9 @@ async def recover_unknown_renewal(bundle,row,metadata,profiles,serial,list_devic
             await confirm_before_install()
             emit('progress',text='Original app and key checked · requesting iOS Upgrade without uninstalling…')
             await verified_install(lockdown,signed,candidate,True,serial,list_devices,progress,before_install=confirm_before_install,upgrade=True)
-        emit('progress',text='iOS accepted the re-signed IPA. Refresh to read its profile; launch the app to confirm.')
+            await verify_installed_candidate(lockdown,proxy_type,candidate,serial,require_profile=True)
+        remember_profile_evidence(serial,bundle,candidate.get('profileEvidence'))
+        emit('progress',text='Renewed profile verified on iPhone · launch the app to confirm.')
 
 
 async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
@@ -2107,18 +2358,21 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
                                            approve_provisioning=True,renew_after=row['profileExpiry'],
                                            renew_identifier=record['identifier'],clone=record.get('clone'),
                                            display_name=record.get('displayName'),new_bundle=record.get('customBundle'),
-                                           version_override=record.get('versionOverride'),build_override=record.get('buildOverride'),cached_only=attempted_profile)
+                                           version_override=record.get('versionOverride'),build_override=record.get('buildOverride'),cached_only=attempted_profile,
+                                           renewal_guard=(row['version'],row['profileExpiry'],current,record,archive))
                 try:
-                    await quick_install(renewal,serial,list_devices,connect,progress)
-                except PROVISIONING_BLOCKERS+(ProfileFolderRepairRequired,):
+                    renewed=await quick_install(renewal,serial,list_devices,connect,progress)
+                    if isinstance(renewed,dict):remember_profile_evidence(serial,bundle,renewed.get('profileEvidence'))
+                except PROVISIONING_BLOCKERS+(ProfileFolderRepairRequired,InstallReadbackUnverified):
                     raise
                 except (DeviceError,OSError,ValueError,TimeoutError) as fallback:
                     raise DeviceError(str(exc)+'\n\nCached IPA fallback: '+str(fallback)) from fallback
             else:
                 await install_profile_refresh(serial,bundle,row['version'],old,data,new,list_devices,connect,proxy_type)
+                remember_profile_evidence(serial,bundle,issued_profile_evidence(new))
             completed+=1
         except Exception as exc:
-            error_type=type(exc) if isinstance(exc,PROVISIONING_BLOCKERS+(ProfileFolderRepairRequired,ProfileNotExtended)) else DeviceError
+            error_type=type(exc) if isinstance(exc,PROVISIONING_BLOCKERS+(ProfileFolderRepairRequired,ProfileNotExtended,InstallReadbackUnverified)) else DeviceError
             raise error_type(f'Renewed {completed} of {len(targets)} apps. Stopped at {bundle}. No automatic retry.\n\n'+describe_error(exc,'renew')) from exc
     emit('progress',text=f'Renewed {completed} app(s). Refresh to read device profiles; launch the app to confirm.')
 
@@ -2308,6 +2562,7 @@ async def stage_managed_update(plan,snapshot,source,digest,serial,allow_reduced,
         raise DeviceError('Signed update did not preserve the selected app identity or requested version. Nothing was installed.')
     new=dict(old,file=archive.name,sha256=digest,version=source['version'],name=source['name'],
              allowReduced=allow_reduced,installedAt=datetime.now(timezone.utc).isoformat())
+    if isinstance(candidate.get('profileEvidence'),dict):new['lastIssuedProfile']=candidate['profileEvidence']
     new.pop('versionOverride',None);new.pop('buildOverride',None)
     if plan['display']!=source['name']:
         new['displayName']=plan['display']
@@ -2354,7 +2609,7 @@ async def apply_managed_update(plan,serial,list_devices,connect,proxy_type,progr
         raw,profiles=await read_update_state(lockdown,proxy_type)
         check_update_target(target,old,raw,profiles,serial)
         await verified_install(lockdown,plan['signed'],plan['candidate'],True,serial,list_devices,progress,
-                               before_install=confirm_before_install)
+                               before_install=confirm_before_install,upgrade=True)
         if not plan['pending']:
             raise DeviceError('Update acknowledgement did not include the pre-install check. Refresh before retrying.')
         expected=dict(bundle=bundle,version=new['version'],build=plan['candidate']['buildVersion'])
@@ -2414,7 +2669,7 @@ async def managed_update_apps(args,serial,list_devices,connect,proxy_type,progre
         prefix=f'Updated and verified {len(completed)} of {len(targets)} apps. Stopped without automatic retry or uninstall.'
         if completed:prefix+='\nCompleted: '+', '.join(completed)
         if any(p['pending'] for p in plans):prefix+='\nOne installation has an unverified result. Both IPA originals were retained. Refresh App Manager to reconcile before retrying.'
-        kind=type(exc) if isinstance(exc,PROVISIONING_BLOCKERS+(ProfileFolderRepairRequired,ProfileNotExtended)) else DeviceError
+        kind=type(exc) if isinstance(exc,PROVISIONING_BLOCKERS+(ProfileFolderRepairRequired,ProfileNotExtended,InstallReadbackUnverified)) else DeviceError
         raise kind(prefix+'\n\n'+describe_error(exc,'install')) from exc
     finally:
         for plan in plans:
@@ -2969,6 +3224,31 @@ async def run_action(args):
     if args.action in ('install', 'uninstall', 'sign', 'quick-install', 'renew', 'renew-all', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'rename-app', 'update-apps', 'review-update', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export') and not args.device:
         raise DeviceError('Refresh device information before changing installed apps.')
     serial = choose_usb(await asyncio.wait_for(list_devices(), 5), args.device)
+    if args.action=='signing-doctor':
+        lines=['USB: selected iPhone detected']
+        try:
+            teams=await signing_teams(getattr(args,'preferred_identity',None))
+            lines.append('Keychain: '+('Apple Development identity available' if teams else 'no usable Apple Development identity'))
+        except Exception:
+            lines.append('Keychain: unable to enumerate development keys')
+        try:
+            async with await asyncio.wait_for(create_using_usbmux(serial=serial,connection_type='USB',pair_timeout=20,autopair=False),30) as lock:
+                if lock.udid!=serial:raise DeviceError('Device identity changed.')
+                state=await asyncio.wait_for(lock.get_developer_mode_status(),5) if lock.has_developer_mode else None
+                lines.append('Developer Mode: '+('enabled' if state is True else 'disabled' if state is False else 'not reported'))
+        except Exception:
+            lines.append('USB pairing: unlock and trust the iPhone, then refresh')
+        try:
+            with tempfile.TemporaryDirectory(prefix='unimirror-doctor-') as tmp:
+                project=make_provision_project(tmp)
+                argv=['-project',str(project),'-scheme','QuickProvision']
+                await xcode_device_preflight(argv,serial,os.environ)
+            lines.extend(['Xcode first-launch setup: ready','iOS SDK: available','iOS build destination: matched exact USB device'])
+        except (DeviceError,OSError,TimeoutError) as exc:
+            lines.append('Xcode: '+str(getattr(exc,'code','check_failed')))
+            lines.append('Open Xcode > Settings > Components and Window > Devices and Simulators. Finish device preparation; if CoreDevice fails, run Apple first-launch/component repair or reinstall compatible Xcode.')
+        lines.append('Apple Account, Team registration and profile issuance are not verified by a read-only check.')
+        emit('doctor',text='\n'.join(lines));return
     candidate = inspect_ipa(args.path) if args.action in ('install', 'quick-install') else None
     if candidate and candidate['bundleID'] != args.bundle:
         raise DeviceError('IPA changed since inspection. Choose the file again.')
@@ -3142,7 +3422,7 @@ def describe_error(exc, action):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'quick-install', 'authorize-signing', 'renew', 'renew-all', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'rename-app', 'update-apps', 'review-update', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export'])
+    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'signing-doctor', 'quick-install', 'authorize-signing', 'renew', 'renew-all', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'rename-app', 'update-apps', 'review-update', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export'])
     parser.add_argument('--path')
     parser.add_argument('--device')
     parser.add_argument('--bundle')
@@ -3231,7 +3511,7 @@ def main(argv=None):
         emit('done')
         return 0
     except Exception as exc:
-        emit('error', text=describe_error(exc, args.action), code=getattr(exc,'code',None) if isinstance(exc,PROVISIONING_BLOCKERS+(ProfileFolderRepairRequired,ProfileNotExtended)) else None)
+        emit('error', text=describe_error(exc, args.action), code=getattr(exc,'code',None) if isinstance(exc,PROVISIONING_BLOCKERS+(ProfileFolderRepairRequired,ProfileNotExtended,InstallReadbackUnverified)) else None)
         return 1
 
 

@@ -20,7 +20,7 @@ def read_notes(tag, root=ROOT):
     if not re.fullmatch(TAG_PATTERN, tag):
         raise ValueError('Invalid release tag')
     header, separator, body = (root / 'releases' / f'{tag}.md').read_text(encoding='utf-8').partition('\n')
-    prefix = f'# iPhoneMirror {tag} — '
+    prefix = f'# {"Unimirror" if tuple(map(int, tag[1:].split("."))) >= (2,2,0) else "iPhoneMirror"} {tag} — '
     if not separator or not header.startswith(prefix) or not header[len(prefix):].strip() or not body.strip():
         raise ValueError(f'Missing version-specific title or notes for {tag}')
     return header[2:], body.strip() + '\n'
@@ -49,6 +49,8 @@ def publish(root=ROOT):
     if not re.fullmatch(r'[0-9a-f]{40}', sha):
         raise ValueError('Missing or invalid build commit SHA')
     assets = ['dist/iPhoneMirror-macos-arm64.zip', 'dist/SHA256SUMS.txt']
+    if tuple(map(int,tag[1:].split('.'))) >= (2,2,0):
+        assets.insert(0,'dist/Unimirror-macos-arm64.zip')
     if any(not (root / asset).is_file() or (root / asset).stat().st_size <= 0 for asset in assets):
         raise ValueError('Verified release assets are missing or empty')
     subprocess.run(['gh', 'release', 'create', tag, *assets, '--target', sha,

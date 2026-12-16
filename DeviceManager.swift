@@ -266,6 +266,18 @@ struct ManagerFailureHelp {
         func has(_ terms:String...)->Bool {terms.contains{m.contains($0)}}
         let fresh=action=="quick-install", renewal=action=="renew" || action=="renew-all"
         let retry=renewal ? "Refresh App Manager and click Renew.":(action=="rename-app" ? "Refresh App Manager and retry Rename.":"Refresh the iPhone if needed, then retry.")
+        if code=="install_readback_unverified" {
+            return .init(title:"Installation result needs verification",guidance:"The iOS write may have completed. Reconnect, refresh and try opening the app on iPhone. Do not uninstall or repeat the install until you know its current state.")
+        }
+        if code=="xcode_coredevice_unavailable" || has("dvtcoredevicecore","no locator class for device extension","dvtpluginerrordomain") {
+            return .init(title:"Xcode CoreDevice unavailable",guidance:"Open Xcode and finish installing components. In Xcode → Settings → Components, install iOS support; then Window → Devices and Simulators, unlock and trust the iPhone. If CoreDevice still fails, repair or reinstall a compatible Xcode. Use Signing Doctor to check again.")
+        }
+        if code=="xcode_destination_unavailable" || has("unable to find a device matching","platform doesn’t match") {
+            return .init(title:"Xcode cannot use this iPhone",guidance:"USB mirroring and Xcode device preparation are separate. Open Xcode → Window → Devices and Simulators, unlock the selected iPhone and wait until it is ready. Never select My Mac as the signing destination.")
+        }
+        if code=="xcode_setup_required" || code=="xcode_sdk_unavailable" {
+            return .init(title:"Xcode setup incomplete",guidance:"Open Xcode, complete first-launch setup and install iOS support in Settings → Components. Confirm a compatible Xcode is selected under Locations. Signing Doctor checks without requesting profiles or installing apps.")
+        }
         if code=="xcode_account_required" {
             return .init(title:"Sign in to Xcode",guidance:"Apple needs a valid Xcode login. Open Xcode → Settings → Accounts and sign in with the original Apple Account and Team. "+retry)
         }
@@ -671,6 +683,7 @@ private struct ManagerEvent: Decodable {
     private let signingTestPreference="iPhoneMirror.signingTestIdentity.v1"
     private var canChangeIPA:Bool {!busy && device != nil && ipa != nil && ipaURL != nil}
     private var lastFailure:(action:String,message:String,code:String?)?
+    private var doctorReport="",operationHistory=[String]()
     private var lastErrorCode:String?
     private var renewalRepairTarget:(apps:[ManagerApp],device:ManagerDevice)?
     private var autoAuthPaused=Set<String>()
@@ -954,10 +967,29 @@ private struct ManagerEvent: Decodable {
     @objc private func showDeviceTools(_ sender:NSButton){
         guard !busy else{return}
         let menu=NSMenu();menu.autoenablesItems=false
-        for (title,action,enabled) in [("Camera Roll Files…",#selector(cameraFiles(_:)),device != nil),("Shared Documents of Selected App…",#selector(sharedFiles(_:)),device != nil && selectedApp != nil && performancePane==nil),("Live Device Logs…",#selector(openDeviceLogs(_:)),device != nil)] {
+        for (title,action,enabled) in [("Camera Roll Files…",#selector(cameraFiles(_:)),device != nil),("Shared Documents of Selected App…",#selector(sharedFiles(_:)),device != nil && selectedApp != nil && performancePane==nil),("Live Device Logs…",#selector(openDeviceLogs(_:)),device != nil),("Signing Doctor…",#selector(signingDoctor(_:)),device != nil),("Operation Diagnostics…",#selector(operationDiagnostics(_:)),true)] {
             let item=NSMenuItem(title:title,action:action,keyEquivalent:"");item.target=self;item.isEnabled=enabled;menu.addItem(item)
         }
         menu.popUp(positioning:nil,at:NSPoint(x:0,y:sender.bounds.height),in:sender)
+    }
+    @objc private func signingDoctor(_ sender:Any?){
+        guard !busy,let target=device else{return}
+        doctorReport=""
+        run("signing-doctor",arguments:["--device",target.id]){[weak self] ok in
+            guard let self=self,ok else{return}
+            let alert=NSAlert();alert.messageText="Signing Doctor";alert.informativeText=self.doctorReport
+            alert.addButton(withTitle:"Done");alert.addButton(withTitle:"Open Xcode")
+            if alert.runModal() == .alertSecondButtonReturn {self.openAppleAccount(nil)}
+        }
+    }
+    @objc private func operationDiagnostics(_ sender:Any?){
+        let alert=NSAlert();alert.messageText="Operation diagnostics"
+        let summary=operationHistory.isEmpty ? "No operations recorded in this session." : operationHistory.joined(separator:"\n")
+        let detail=NSTextView(frame:NSRect(x:0,y:0,width:500,height:240));detail.isEditable=false;detail.isSelectable=true;detail.string=summary;detail.font = .monospacedSystemFont(ofSize:11,weight:.regular)
+        let scroll=NSScrollView(frame:detail.frame);scroll.documentView=detail;scroll.hasVerticalScroller=true;alert.accessoryView=scroll
+        alert.informativeText="Session action names, elapsed time and result only. No device IDs, account details, app content or file paths."
+        alert.addButton(withTitle:"Done");alert.addButton(withTitle:"Copy Report")
+        if alert.runModal() == .alertSecondButtonReturn {NSPasteboard.general.clearContents();NSPasteboard.general.setString(summary,forType:.string)}
     }
     @discardableResult func show(in window:NSWindow,installer:Bool=false)->Bool {
         guard !busy,window.attachedSheet==nil else{return false}
@@ -1263,16 +1295,17 @@ private struct ManagerEvent: Decodable {
             guard let self=self else{return}
             self.renewingBundles.removeAll()
             let auth=self.lastErrorCode=="xcode_account_required"
+            let environmentFailure=["xcode_coredevice_unavailable","xcode_destination_unavailable","xcode_setup_required","xcode_sdk_unavailable"].contains(self.lastErrorCode ?? "")
             let folder=self.lastErrorCode=="profile_folder_repair_required"
             let unchanged=self.lastErrorCode=="profile_not_extended"
-            if auth {self.autoAuthPaused.insert(target.id)}
+            if auth || environmentFailure || self.lastErrorCode=="install_readback_unverified" {self.autoAuthPaused.insert(target.id)}
             if ok && !automatic {self.autoAuthPaused.remove(target.id)}
             if automatic {
                 let result=auth ? "Auto Renew paused · sign in to Xcode, then Renew manually":(unchanged ? "Auto Renew · Apple returned unchanged expiry":((ok ? "Auto Renew complete: ":"Auto Renew failed; retry manually: ")+selection.map(\.name).joined(separator:", ")))
                 UserDefaults.standard.set(result,forKey:Self.resultKey)
             }
             if ok{self.refresh(note:"Renewal complete · launch app to confirm")}
-            else if selection.count==1 && (auth || folder || unchanged) {
+            else if selection.count==1 && (auth || folder || unchanged || environmentFailure) {
                 // Structured preflight failures have not touched this app.
                 // Keep its row visible; the helper verifies the device again
                 // on the next click. Never retry automatically on sign-in.
@@ -1314,7 +1347,7 @@ private struct ManagerEvent: Decodable {
         else {
             guard app.canRenew else{syncControls();return}
             let alert=NSAlert();alert.messageText="Enable Auto Renew for \(app.name)?"
-            alert.informativeText="While iPhoneMirror is open and this trusted iPhone is connected, automatically refresh the development profile (or use a matching cached IPA if necessary) when the known profile has 24 hours or less remaining. No uninstall. Apple may refuse a new profile. One automatic attempt per expiry; retry manually if it fails. Back up important data. Disable this checkbox to stop future attempts."
+            alert.informativeText="While Unimirror is open and this trusted iPhone is connected, automatically refresh the development profile (or use a matching cached IPA if necessary) when the known profile has 24 hours or less remaining. No uninstall. Apple may refuse a new profile. One automatic attempt per expiry; retry manually if it fails. Back up important data. Disable this checkbox to stop future attempts."
             alert.addButton(withTitle:"Enable Auto Renew");alert.addButton(withTitle:"Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else{syncControls();return}
             if !allowed.contains(key){allowed.append(key)}
@@ -1889,6 +1922,8 @@ private struct ManagerEvent: Decodable {
             }else{storageLabel.stringValue="Unavailable";storageLabel.toolTip=nil}
             modeLabel.stringValue=target.developerMode.map{$0 ? "Enabled":"Disabled"} ?? "Unavailable"
             updateFilteredApps(preserveSelection:false)
+        case "doctor":
+            doctorReport=event.text ?? "No diagnostic result";receivedResult=true
         case "crash":
             crashPreview=event.text ?? "";receivedResult=true
         case "files":
@@ -1950,6 +1985,7 @@ private struct ManagerEvent: Decodable {
         let alert=NSAlert();alert.alertStyle = .warning;alert.messageText=failureTitle(failure.action)
         let help=ManagerFailureHelp.resolve(action:failure.action,message:failure.message,code:failure.code)
         let auth=failure.code=="xcode_account_required"
+        let environmentFailure=["xcode_coredevice_unavailable","xcode_destination_unavailable","xcode_setup_required","xcode_sdk_unavailable"].contains(failure.code ?? "")
         let edit=help?.editBundle==true && installerMode && ipa != nil && bundleField.isEnabled
         let repair=failure.code=="profile_folder_repair_required" && renewalRepairTarget != nil && !misplacedProfileIPAs().isEmpty
         if auth {alert.messageText="Sign in to Xcode"}
@@ -1965,6 +2001,9 @@ private struct ManagerEvent: Decodable {
         if auth {
             alert.informativeText=help?.guidance ?? "Open Xcode → Settings → Accounts and sign in to the original Apple Account again."
             alert.addButton(withTitle:"Open Xcode")
+        }else if environmentFailure && device != nil {
+            alert.informativeText=help?.guidance ?? "Run Signing Doctor to check Xcode and the selected iPhone."
+            alert.addButton(withTitle:"Signing Doctor")
         }else if repair {
             let files=misplacedProfileIPAs()
             alert.informativeText="Xcode failed to create a profile. Move valid misplaced IPA files to Recovered IPAs without deleting them or any profiles, then retry?\n\n"+files.prefix(5).map(\.lastPathComponent).joined(separator:"\n")
@@ -1975,13 +2014,15 @@ private struct ManagerEvent: Decodable {
         }
         alert.accessoryView=scroll
         alert.addButton(withTitle:"Copy Error")
-        if auth || repair || edit {alert.addButton(withTitle:"Cancel")}
+        if auth || repair || edit || (environmentFailure && device != nil) {alert.addButton(withTitle:"Cancel")}
         let response=alert.runModal()
         if response == .alertFirstButtonReturn {
             if auth {
                 if let url=NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.apple.dt.Xcode"),NSWorkspace.shared.open(url) {
                     status.stringValue="Sign in under Xcode → Settings → Accounts, then retry"
                 }else{status.stringValue="Open Xcode manually → Settings → Accounts"}
+            }else if environmentFailure && device != nil {
+                signingDoctor(nil)
             }else if repair,let pending=renewalRepairTarget {
                 renewalRepairTarget=nil;startRenewal(pending.apps,target:pending.device,repair:true)
             }else if edit {
@@ -2014,7 +2055,7 @@ private struct ManagerEvent: Decodable {
         let home=FileManager.default.homeDirectoryForCurrentUser
         busy=true;receivedResult=false;receivedDone=false;lastError=nil;installedBundle=nil;syncControls()
         status.stringValue="Working…";progress.isHidden=false;progress.isIndeterminate=true;progress.startAnimation(nil)
-        let program=executable,argv=command,env=environment
+        let program=executable,argv=command,env=environment,started=ProcessInfo.processInfo.systemUptime
         DispatchQueue.global(qos:.utility).async {[weak self] in
             let p=Process(),pipe=Pipe();p.executableURL=program;p.arguments=argv;p.environment=env;p.currentDirectoryURL=home;p.standardOutput=pipe;p.standardError=FileHandle.nullDevice
             var code:Int32 = -1
@@ -2037,8 +2078,14 @@ private struct ManagerEvent: Decodable {
             let exitCode=code,launchError=launchFailure
             DispatchQueue.main.async {[weak self] in
                 guard let self=self else{return}
-                let needsResult=["inspect","snapshot","sign","teams","file-list","battery","crash-list","crash-view"].contains(action)
+                let needsResult=["inspect","snapshot","sign","teams","signing-doctor","file-list","battery","crash-list","crash-view"].contains(action)
                 let ok=exitCode==0 && self.receivedDone && self.lastError==nil && (!needsResult || self.receivedResult)
+                if !["snapshot","battery","inspect","teams"].contains(action) {
+                    let seconds=ProcessInfo.processInfo.systemUptime-started
+                    let result=ok ? "OK" : "Failed ("+(self.lastErrorCode ?? "unclassified")+")"
+                    self.operationHistory.append(String(format:"%@ · %.1fs · %@",action,seconds,result))
+                    if self.operationHistory.count>80 {self.operationHistory.removeFirst(self.operationHistory.count-80)}
+                }
                 self.busy=false;self.progress.stopAnimation(nil);self.progress.isHidden=true
                 if ok {
                     self.status.stringValue="Complete";self.status.textColor = .secondaryLabelColor

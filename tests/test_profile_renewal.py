@@ -151,7 +151,8 @@ class ProfileMutationTests(unittest.IsolatedAsyncioTestCase):
     async def test_no_ipa_needed(self):
         await self.run_renew()
         dt.install_profile_refresh.assert_awaited_once()
-        dt.library_entry.assert_not_called()
+        # Optional history lookup does not require an IPA or change the direct path.
+        dt.library_entry.assert_called_once_with(SERIAL,BUNDLE)
         dt.quick_install.assert_not_awaited()
 
     async def test_no_fallback_after_write_or_ack_error(self):

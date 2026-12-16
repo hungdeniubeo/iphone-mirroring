@@ -12,7 +12,7 @@ esac
 if [ "${#pid}" -gt 10 ] || [ "$pid" -gt 2147483647 ]; then
   fail 'Invalid app PID.'
 fi
-if ! [[ "$app" == /*.app && "$incoming" == "$stage/extracted/iPhoneMirror Unified.app" && "$stage" == "$(dirname "$app")"/.iPhoneMirror-update-* ]]; then
+if ! [[ "$app" == /*.app && ( "$incoming" == "$stage/extracted/iPhoneMirror Unified.app" || "$incoming" == "$stage/extracted/Unimirror.app" ) && "$stage" == "$(dirname "$app")"/.iPhoneMirror-update-* ]]; then
   fail 'Invalid update paths.'
 fi
 backup="$stage/previous.app"
@@ -33,8 +33,22 @@ if ! /usr/bin/codesign --verify --deep --strict "$incoming"; then
 fi
 if ! mv "$app" "$backup"; then fail 'Unable to preserve old app; no replacement made.'; fi
 if ! mv "$incoming" "$app"; then mv "$backup" "$app"; /usr/bin/open "$app"; exit 1; fi
-if ! /usr/bin/open -n "$app"; then
+if ! /usr/bin/open -n "$app" --args --unimirror-update-ack "$stage/launch.ready"; then
   mv "$app" "$stage/failed.app"; mv "$backup" "$app"; /usr/bin/open "$app"; exit 1
+fi
+# Native UI acknowledges a successful launch. A slow/running app is never
+# killed or rolled back underneath itself. The immediate open failure above
+# restores the old bundle; a missing acknowledgement retains a manual backup.
+for ((i=0;i<120;i++)); do
+  if [[ -f "$stage/launch.ready" && ! -L "$stage/launch.ready" ]]; then break; fi
+  sleep 0.25
+done
+if [[ ! -f "$stage/launch.ready" || -L "$stage/launch.ready" ]]; then
+  # Missing acknowledgement alone does not prove the process exited. Never
+  # rename a potentially running bundle. Keep the verified backup and log.
+  echo 'Launch acknowledgement missing. Previous bundle retained for manual rollback; quit Unimirror before restoring it.' >&2
+else
+  echo 'New app acknowledged native UI startup.'
 fi
 # Keep rollback copy and log; do not remove quarantine or change Gatekeeper.
 rm -f "$stage/release.zip"

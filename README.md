@@ -2,7 +2,7 @@
 
 <img src="https://img.shields.io/badge/USB-iPhone%20Mirroring-18181B?style=for-the-badge&logo=apple&logoColor=white" alt="USB iPhone Mirroring">
 
-# iPhoneMirror Unified
+# Unimirror
 
 **Your iPhone. On your Mac. Over USB.**
 
@@ -21,7 +21,7 @@ A native macOS workspace for screen mirroring, device control and IPA management
 
 ## ✦ Overview
 
-iPhoneMirror Unified combines native HEVC playback, mouse and keyboard input, device shortcuts, screen capture and local IPA management in one compact application. No browser, cloud relay or VNC viewer is required.
+Unimirror combines native HEVC playback, mouse and keyboard input, device shortcuts, screen capture and local IPA management in one compact application. No browser, cloud relay or VNC viewer is required.
 
 | | Feature | What it does |
 | :---: | :--- | :--- |
@@ -36,8 +36,8 @@ iPhoneMirror Unified combines native HEVC playback, mouse and keyboard input, de
 
 ## Installation
 
-1. Download `iPhoneMirror-macos-arm64.zip` from the [latest successful release](https://github.com/hungdeniubeo/iphone-mirroring/releases/latest).
-2. Extract it and move **iPhoneMirror Unified.app** to Applications or a writable `~/Applications` folder.
+1. Download `Unimirror-macos-arm64.zip` from the [latest successful release](https://github.com/hungdeniubeo/iphone-mirroring/releases/latest).
+2. Extract it and move **Unimirror.app** to Applications or a writable `~/Applications` folder.
 3. Open the app and connect one unlocked iPhone using a USB data cable.
 4. Accept **Trust This Computer** and any required developer-service prompts. Enable Developer Mode if requested, then reconnect.
 
@@ -117,3 +117,6 @@ Use `bash build.sh --build-only` to build without launching. CI checks native co
 Independent software for macOS. Not affiliated with Apple.
 
 </div>
+
+
+Upgrading from iPhoneMirror v2.1.x: the existing Update button remains compatible with the legacy-named release asset. The app display name changes to Unimirror; the existing bundle identifier, preferences, IPA Library and generated iOS bundle identifiers remain unchanged. For a fresh installation use the Unimirror-named ZIP.

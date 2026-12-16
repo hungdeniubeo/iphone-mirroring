@@ -42,16 +42,22 @@ jobs:
           set -euo pipefail
           [[ "$(uname -m)" == arm64 ]]
           mkdir -p dist
-          ditto -c -k --sequesterRsrc --keepParent 'iPhoneMirror Unified.app' dist/iPhoneMirror-macos-arm64.zip
+          ditto -c -k --sequesterRsrc --keepParent 'Unimirror.app' dist/Unimirror-macos-arm64.zip
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
-          ditto -x -k dist/iPhoneMirror-macos-arm64.zip "$tmp"
-          app="$tmp/iPhoneMirror Unified.app"
+          ditto -x -k dist/Unimirror-macos-arm64.zip "$tmp"
+          app="$tmp/Unimirror.app"
           codesign --verify --strict --deep "$app"
           env -u PYTHONHOME -u PYTHONPATH PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 "$app/Contents/Resources/runtime/bin/python3.13" -I -B "$app/Contents/Resources/bridge.py" --check
           env -u PYTHONHOME -u PYTHONPATH PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 "$app/Contents/Resources/runtime/bin/python3.13" -I -B "$app/Contents/Resources/device_tools.py" check
+          # v2.1.x updater requires the legacy zip and bundle filename.
+          mv "$app" "$tmp/iPhoneMirror Unified.app"
+          ditto -c -k --sequesterRsrc --keepParent "$tmp/iPhoneMirror Unified.app" dist/iPhoneMirror-macos-arm64.zip
+          mkdir "$tmp/legacy"
+          ditto -x -k dist/iPhoneMirror-macos-arm64.zip "$tmp/legacy"
+          codesign --verify --strict --deep "$tmp/legacy/iPhoneMirror Unified.app"
           cd dist
-          shasum -a 256 iPhoneMirror-macos-arm64.zip > SHA256SUMS.txt
+          shasum -a 256 Unimirror-macos-arm64.zip iPhoneMirror-macos-arm64.zip > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: iPhoneMirror-macos-arm64

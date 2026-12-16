@@ -719,11 +719,12 @@ class TunnelLossHandler(logging.Handler):
             self.loop.call_soon_threadsafe(self.callback)
 
 
-def mark_tunnel_lost(server, status_file):
+def mark_tunnel_lost(server, status_file, reason="USB connection lost"):
     if server._device_disconnected.is_set():
         return
     server._device_disconnected.set()
-    setup_status(status_file, 'usb-lost', 'USB connection lost. Reconnecting automatically...',
+    server._native_loss_reason=reason
+    setup_status(status_file, 'usb-lost', reason+'. Reconnecting automatically...',
                  session=getattr(server, '_native_epoch', None))
     with contextlib.suppress(Exception):
         server._broadcast_device_silent(True)
@@ -748,7 +749,7 @@ async def watch_native_recovery(server, status_file, interval=RECOVERY_REQUEST_I
             # Release the old device media observation during orderly cleanup.
             server._native_recovery_requested = True
             LOG.info('Native viewer requested fresh media/tunnel session')
-            mark_tunnel_lost(server, status_file)
+            mark_tunnel_lost(server, status_file,'Media session recovery requested')
             return
         try:
             await asyncio.wait_for(server._device_disconnected.wait(), timeout=interval)
@@ -1008,7 +1009,7 @@ def install_patch(module, token, port, parent=0, status_file=None, warm=False):
             serial = getattr(getattr(self, '_rsd', None), 'udid', None)
             usb_task = asyncio.create_task(watch_usb_presence(self, serial, status_file))
         tunnel_logger = logging.getLogger('pymobiledevice3.remote.userspace_tunnel')
-        tunnel_handler = TunnelLossHandler(asyncio.get_running_loop(), lambda: mark_tunnel_lost(self, status_file))
+        tunnel_handler = TunnelLossHandler(asyncio.get_running_loop(), lambda: mark_tunnel_lost(self, status_file,'USB tunnel transport interrupted'))
         tcp_logger = logging.getLogger('pymobiledevice3.remote.tunnel_service.RemotePairingTcpTunnel')
         tunnel_logger.addHandler(tunnel_handler)
         tcp_logger.addHandler(tunnel_handler)
@@ -1024,7 +1025,7 @@ def install_patch(module, token, port, parent=0, status_file=None, warm=False):
                     await keyboard_task
             # Report a real upstream disconnect even if teardown won the race.
             if status_file and self._device_disconnected.is_set():
-                setup_status(status_file, 'usb-lost', 'USB connection lost. Reconnecting automatically...',
+                setup_status(status_file, 'usb-lost', getattr(self,'_native_loss_reason','USB session interrupted')+'. Reconnecting automatically...',
                              session=getattr(self, '_native_epoch', None))
             for worker in (task, usb_task, recovery_task):
                 if worker:
@@ -1362,7 +1363,7 @@ async def run_warm_sessions(args, server_class, udid, stop, make_tunnel=usb_tunn
             return 0
         if not lost:
             return WARM_FALLBACK
-        setup_status(args.status_file, 'usb-lost', 'USB connection lost. Reconnecting automatically...', session=epoch)
+        setup_status(args.status_file, 'usb-lost', getattr(server,'_native_loss_reason','USB session interrupted')+'. Reconnecting automatically...', session=epoch)
         if not await wait_resume_permission(args, epoch, stop):
             return 0
         # Publish even when the same phone is already present; the viewer can

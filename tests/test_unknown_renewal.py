@@ -116,7 +116,7 @@ class RecoveryWorkflowTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(args.recovery_validator(wrong))
             return dict(bundleID=BUNDLE,name='Demo',version='1',buildVersion='1',profile=True,resources=True,signingIdentity=FINGERPRINT,signingIdentifier=IDENTIFIER)
         self.sign=AsyncMock(side_effect=sign);self.install=AsyncMock()
-        for key,value in [('library_entry',lambda *a:(self.record,self.archive)),('signing_teams',AsyncMock(return_value=[self.key])),('sign_ipa',self.sign),('verified_install',self.install),('read_device_profiles',AsyncMock(return_value=[])),('emit',lambda *a,**kw:None)]:
+        for key,value in [('library_entry',lambda *a:(self.record,self.archive)),('signing_teams',AsyncMock(return_value=[self.key])),('sign_ipa',self.sign),('verified_install',self.install),('verify_installed_candidate',AsyncMock()),('remember_profile_evidence',lambda *a:None),('read_device_profiles',AsyncMock(return_value=[])),('emit',lambda *a,**kw:None)]:
             ctx=patch.object(dt,key,value);ctx.start();self.addCleanup(ctx.stop)
 
     async def run_recovery(self):

@@ -117,7 +117,7 @@ class ManagedUpdateTests(unittest.IsolatedAsyncioTestCase):
                     signingIdentity=IDENTITY,signingIdentifier=TEAM+'.'+bundle,
                     renameProfile=copy.deepcopy(args.rename_base))
 
-    async def fake_install(self,lock,path,candidate,developer,serial,list_devices,progress,*,before_install):
+    async def fake_install(self,lock,path,candidate,developer,serial,list_devices,progress,*,before_install,upgrade=True):
         bundle=candidate['bundleID']
         self.assertTrue(developer)
         self.assertEqual(serial,SERIAL)
@@ -207,7 +207,7 @@ class ManagedUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.assert_old(ORIGINAL);self.assert_old(CLONE)
 
     async def test_recheck_after_upload_blocks_stale_target(self):
-        async def change(lock,path,candidate,developer,serial,list_devices,progress,*,before_install):
+        async def change(lock,path,candidate,developer,serial,list_devices,progress,*,before_install,upgrade=True):
             self.raw[candidate['bundleID']]['CFBundleVersion']='11'
             await before_install()
             self.fail('Install must not be reached')
@@ -222,9 +222,9 @@ class ManagedUpdateTests(unittest.IsolatedAsyncioTestCase):
         dt.verified_install.assert_awaited_once();self.assert_old(ORIGINAL);self.assert_old(CLONE)
 
     async def test_interrupted_second_install_preserves_pending_and_first_success(self):
-        async def interrupted(lock,path,candidate,developer,serial,list_devices,progress,*,before_install):
+        async def interrupted(lock,path,candidate,developer,serial,list_devices,progress,*,before_install,upgrade=True):
             if candidate['bundleID']==ORIGINAL:
-                await self.fake_install(lock,path,candidate,developer,serial,list_devices,progress,before_install=before_install)
+                await self.fake_install(lock,path,candidate,developer,serial,list_devices,progress,before_install=before_install,upgrade=True)
             else:
                 await before_install()
                 raise ConnectionError('USB lost during install')

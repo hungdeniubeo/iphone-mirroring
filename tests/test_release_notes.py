@@ -56,6 +56,15 @@ class ReleaseNotesTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index('--title') + 1], 'iPhoneMirror v1.3.1 — Title')
         self.assertEqual(cmd[cmd.index('--notes') + 1], 'Notes for v1.3.1\n')
 
+    def test_unimirror_release_contains_both_migration_assets(self):
+        self.version('2.2.0')
+        (self.root/'releases/v2.2.0.md').write_text('# Unimirror v2.2.0 — Title\n\nNotes\n')
+        with self.assertRaisesRegex(ValueError,'assets'):release.publish(self.root)
+        (self.root/'dist/Unimirror-macos-arm64.zip').write_bytes(b'new')
+        self.calls.clear();release.publish(self.root)
+        self.assertIn('dist/Unimirror-macos-arm64.zip',self.calls[1]);self.assertIn('dist/iPhoneMirror-macos-arm64.zip',self.calls[1])
+        self.assertIn('Unimirror v2.2.0 — Title',self.calls[1])
+
     def test_published_assets_untouched(self):
         self.existing.add('v1.3.1'); release.publish(self.root)
         self.assertEqual(len(self.calls), 1)

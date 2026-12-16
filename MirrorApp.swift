@@ -519,16 +519,31 @@ private final class MirrorPhoneStage:NSView {
     private var clipboardEnabled=UserDefaults.standard.object(forKey:"ClipboardAutoSyncV2") as? Bool ?? true
     func applicationDidFinishLaunching(_ notification:Notification) {
         NSApp.setActivationPolicy(.regular);makeMenu();makeWindow();launchBridge();NSApp.activate(ignoringOtherApps:true)
+        DispatchQueue.main.async {self.acknowledgeUpdateLaunch()}
         let timer=Timer(timeInterval:60,repeats:true){[weak self] _ in DispatchQueue.main.async {self?.pollExpiryAlerts()}}
         expiryTimer=timer;RunLoop.main.add(timer,forMode:.common)
     }
+    private func acknowledgeUpdateLaunch() {
+        let args=ProcessInfo.processInfo.arguments
+        guard let i=args.firstIndex(of:"--unimirror-update-ack"),args.indices.contains(i+1) else{return}
+        let marker=URL(fileURLWithPath:args[i+1]).standardizedFileURL,stage=marker.deletingLastPathComponent()
+        let parent=Bundle.main.bundleURL.standardizedFileURL.deletingLastPathComponent()
+        let fm=FileManager.default
+        guard marker.lastPathComponent=="launch.ready",stage.lastPathComponent.hasPrefix(".iPhoneMirror-update-"),
+              stage.deletingLastPathComponent().resolvingSymlinksInPath().path==parent.resolvingSymlinksInPath().path,
+              stage.resolvingSymlinksInPath().path==stage.path,
+              fm.fileExists(atPath:stage.appendingPathComponent("previous.app").path),
+              !fm.fileExists(atPath:marker.path) else{return}
+        // This confirms native UI startup only, not USB connectivity or app signing.
+        try? Data("ready\n".utf8).write(to:marker,options:.withoutOverwriting)
+    }
     private func makeMenu() {
         let main=NSMenu();let appItem=NSMenuItem();main.addItem(appItem)
-        let appMenu=NSMenu(title:"iPhoneMirror Unified")
-        appMenu.addItem(NSMenuItem(title:"About iPhoneMirror",action:#selector(NSApplication.orderFrontStandardAboutPanel(_:)),keyEquivalent:""))
+        let appMenu=NSMenu(title:"Unimirror")
+        appMenu.addItem(NSMenuItem(title:"About Unimirror",action:#selector(NSApplication.orderFrontStandardAboutPanel(_:)),keyEquivalent:""))
         let update=NSMenuItem(title:"Check for Updates…",action:#selector(checkUpdate(_:)),keyEquivalent:"");update.target=self;appMenu.addItem(update)
         appMenu.addItem(actionItem("Keyboard Shortcuts…",#selector(editShortcuts(_:))))
-        appMenu.addItem(.separator());appMenu.addItem(NSMenuItem(title:"Quit iPhoneMirror Unified",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q"));appItem.submenu=appMenu
+        appMenu.addItem(.separator());appMenu.addItem(NSMenuItem(title:"Quit Unimirror",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q"));appItem.submenu=appMenu
         let editItem=NSMenuItem();main.addItem(editItem);let edit=NSMenu(title:"Edit")
         edit.addItem(NSMenuItem(title:"Cut",action:#selector(NSText.cut(_:)),keyEquivalent:"x"))
         edit.addItem(NSMenuItem(title:"Copy",action:#selector(NSText.copy(_:)),keyEquivalent:"c"))
@@ -665,7 +680,7 @@ private final class MirrorPhoneStage:NSView {
         let size=MirrorWindowLayout.preferredSize(visible:visible)
         let w=size.width,h=size.height
         window=NSWindow(contentRect:NSRect(x:0,y:0,width:w,height:h),styleMask:[.titled,.closable,.miniaturizable,.resizable,.fullSizeContentView],backing:.buffered,defer:false)
-        window.title="iPhoneMirror";window.contentMinSize=MirrorWindowLayout.minimumSize
+        window.title="Unimirror";window.contentMinSize=MirrorWindowLayout.minimumSize
         // Enable proportional resizing at every launch; the menu can still lock the current size.
         window.collectionBehavior=[.fullScreenPrimary];window.isReleasedWhenClosed=false;window.delegate=self
         // The frame backing extends behind the native title bar; only the
@@ -1210,8 +1225,10 @@ private final class MirrorPhoneStage:NSView {
         alert.beginSheetModal(for:window){[weak self] result in if result == .alertSecondButtonReturn{self?.showLog(nil)}}
     }
     @objc private func checkUpdate(_ sender:Any?) {
+        guard deviceManager?.isDeviceOperationRunning != true,!recording,!recordingStopping else{return}
         if updater == nil {
             updater=ReleaseUpdater(window:window)
+            updater?.canInstall={[weak self] in guard let self=self else{return false};return self.deviceManager?.isDeviceOperationRunning != true && !self.recording && !self.recordingStopping && !self.phone.playingTouches && !self.phone.recordingTouches}
             updater?.onState={[weak self] text,enabled in self?.updateButton.title=text;self?.updateButton.isEnabled=enabled}
         }
         updater?.check()
@@ -1295,6 +1312,7 @@ private final class MirrorPhoneStage:NSView {
         let changed=lastSetup?.state != next.state || lastSetup?.message != next.message || lastSetup?.port != next.port || lastSetup?.session != next.session
         lastSetup=next
         if next.state=="usb-lost" {
+            if changed {lastRecoveryReason=next.message}
             if bridgeWarmMode,let session=next.session,validSession(session) {
                 beginWarmLoss(session)
                 // Fence all old input before allowing Python to open the next
