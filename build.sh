@@ -55,8 +55,8 @@ else
   "$py" scripts/sign_runtime.py "$runtime" "${CODESIGN_IDENTITY:--}"
 fi
 # Exact user-supplied ICNS, verified before packaging.
-/usr/bin/base64 -D -i assets/AppIcon.icns.b64 -o "$res/AppIcon.icns"
-[[ "$(shasum -a 256 "$res/AppIcon.icns" | cut -d' ' -f1)" == fa9e78593004fd5b73774f60d914046e9547cbc578a6ae21db0ce124021416a0 ]] || { echo 'Icon checksum mismatch.' >&2; exit 1; }
+/usr/bin/base64 -D -i assets/AppIcon.icns.b64 -o "$res/UnimirrorIcon.icns"
+[[ "$(shasum -a 256 "$res/UnimirrorIcon.icns" | cut -d' ' -f1)" == fa9e78593004fd5b73774f60d914046e9547cbc578a6ae21db0ce124021416a0 ]] || { echo 'Icon checksum mismatch.' >&2; exit 1; }
 /usr/bin/codesign --force --sign "${CODESIGN_IDENTITY:--}" "$bundle"
 /usr/bin/codesign --verify --deep --strict "$bundle"
 if [[ -e "$app" ]]; then mv "$app" "$stage/previous.app"; fi

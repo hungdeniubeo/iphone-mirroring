@@ -4,6 +4,66 @@ import QuartzCore
 import UserNotifications
 import Darwin
 
+// The original supplied artwork is loaded directly, rather than trusting
+// an icon cached by Launch Services under the old app filename.
+private enum UnimirrorBrand {
+    static var icon:NSImage? {
+        guard let url=Bundle.main.url(forResource:"UnimirrorIcon",withExtension:"icns") else{return nil}
+        return NSImage(contentsOf:url)
+    }
+    static var version:String {
+        Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? ""
+    }
+    static let accent=NSColor(name:nil){ appearance in
+        appearance.bestMatch(from:[.darkAqua,.aqua]) == .darkAqua
+            ? NSColor(srgbRed:0.72,green:0.65,blue:1,alpha:1)
+            : NSColor(srgbRed:0.34,green:0.23,blue:0.77,alpha:1)
+    }
+    private static let skip="--skip-unimirror-name-migration"
+    private static let mode="--unimirror-migrate-name"
+    static func beginMigration()->Bool {
+        let args=ProcessInfo.processInfo.arguments
+        guard !args.contains(skip),Bundle.main.bundleIdentifier=="local.iphonemirror.unified",
+              UnimirrorNameMigration.target(for:Bundle.main.bundleURL) != nil,
+              let executable=Bundle.main.executableURL else{return false}
+        // Start a non-GUI helper of the same verified bundle. The helper
+        // waits until this process exits before moving the bundle.
+        let helper=Process();helper.executableURL=executable
+        helper.arguments=[mode,String(ProcessInfo.processInfo.processIdentifier)]+Array(args.dropFirst())
+        do {try helper.run();return true}
+        catch {return false}
+    }
+    static func helperResult(_ args:[String])->Int32? {
+        guard args.count>1,args[1]==mode else{return nil}
+        guard args.count>=3,let pid=Int32(args[2]),pid>1,pid != getpid(),
+              Bundle.main.bundleIdentifier=="local.iphonemirror.unified" else{return 2}
+        let old=Bundle.main.bundleURL.standardizedFileURL
+        guard old.lastPathComponent=="iPhoneMirror Unified.app" else{return 2}
+        for _ in 0..<200 {
+            if kill(pid,0) != 0 && errno==ESRCH {break}
+            usleep(100_000)
+        }
+        guard kill(pid,0) != 0,errno==ESRCH else{return 1}
+        let originalArgs=Array(args.dropFirst(3))
+        func openApp(_ url:URL)->Bool {
+            let p=Process();p.executableURL=URL(fileURLWithPath:"/usr/bin/open")
+            p.arguments=["-n",url.path,"--args",skip]+originalArgs
+            do {try p.run();p.waitUntilExit();return p.terminationStatus==0}
+            catch {return false}
+        }
+        guard let target=UnimirrorNameMigration.target(for:old) else{return openApp(old) ? 0:1}
+        let fm=FileManager.default
+        do {try fm.moveItem(at:old,to:target)}
+        catch {return openApp(old) ? 0:1}
+        if openApp(target) {return 0}
+        // A failed immediate launch may be rolled back, but never overwrite
+        // a different file that has appeared at the original location.
+        do {try fm.moveItem(at:target,to:old)}
+        catch {return 1}
+        return openApp(old) ? 0:1
+    }
+}
+
 // Round the outer macOS window backing without clipping the view hierarchy:
 // the display layer must retain its original rectangular frame and hit testing.
 // Keep AppKit's title bar, traffic lights, resizing, sheets and full-screen support.
@@ -289,7 +349,7 @@ private final class MirrorToolButton: MirrorFrameButton {
         // Neutral header controls stay unfilled until hovered or pressed.
         // Only meaningful active states and Update keep an accent background.
         if accent || (!headerTile && primary) || (isEnabled && (hovering || pressing)) {
-            let tint=accent ? NSColor.controlAccentColor:NSColor.labelColor
+            let tint=accent ? (identifier?.rawValue=="update" ? UnimirrorBrand.accent:NSColor.controlAccentColor):NSColor.labelColor
             let opacity:CGFloat
             if headerTile {
                 opacity=isEnabled ? (pressing ? 0.15 : (hovering ? 0.09 : 0.075)):0.025
@@ -319,7 +379,7 @@ private final class MirrorDockPanel:MirrorSurface {
     init(buttons:[NSButton],quick:[NSButton]){
         self.buttons=buttons;self.quick=quick
         super.init(frame:.zero)
-        radius=13;outlined=true;fill=NSColor.controlBackgroundColor.withAlphaComponent(0.72)
+        radius=15;outlined=true;fill=NSColor.controlBackgroundColor.withAlphaComponent(0.90)
         for button in buttons+quick {
             button.translatesAutoresizingMaskIntoConstraints=true;button.autoresizingMask=[]
             (button as? MirrorToolButton)?.dockTile=true
@@ -376,15 +436,21 @@ private final class MirrorDockHost:NSView {
 // Standby is a separate native view: its rounded corners never mask the video.
 private final class MirrorStandbyView:NSView {
     private let symbol=NSImageView()
+    private let brand=NSTextField(labelWithString:"Unimirror")
     private let headline=NSTextField(labelWithString:"Waiting for iPhone")
     private let hint=NSTextField(labelWithString:"Connect via USB. Unlock and trust this Mac.")
     override init(frame:NSRect) {
         super.init(frame:frame);wantsLayer=true
         layer?.cornerRadius=3;layer?.cornerCurve = .continuous;layer?.masksToBounds=true
-        layer?.backgroundColor=NSColor(calibratedWhite:0.075,alpha:1).cgColor
-        symbol.image=NSImage(systemSymbolName:"iphone",accessibilityDescription:"iPhone")?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:38,weight:.light))
-        symbol.contentTintColor=NSColor.white.withAlphaComponent(0.62);symbol.imageScaling = .scaleProportionallyDown
-        for field in [headline,hint] {
+        layer?.backgroundColor=NSColor(srgbRed:0.075,green:0.055,blue:0.15,alpha:1).cgColor
+        let icon=UnimirrorBrand.icon
+        symbol.image=icon ?? NSImage(systemSymbolName:"iphone",accessibilityDescription:"iPhone")?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:38,weight:.light))
+        if icon==nil {symbol.contentTintColor=NSColor.white.withAlphaComponent(0.80)}
+        symbol.imageScaling = .scaleProportionallyDown
+        brand.font = .systemFont(ofSize:21,weight:.bold)
+        brand.textColor=NSColor.white
+        brand.maximumNumberOfLines=1
+        for field in [brand,headline,hint] {
             field.alignment = .center;field.lineBreakMode = .byWordWrapping;field.isSelectable=false
             addSubview(field)
         }
@@ -404,18 +470,25 @@ private final class MirrorStandbyView:NSView {
         // remain inside this screen rather than spanning the whole window.
         let compact=bounds.width<148 || bounds.height<170
         let width=max(0,min(248,bounds.width-20))
-        let icon:CGFloat=compact ? 28:40,titleH:CGFloat=compact ? 32:38
-        let hintH:CGFloat=compact ? 36:44
+        let showBrand=width>=116 && bounds.height>=230
+        let icon:CGFloat=showBrand ? 76:(compact ? 28:44)
+        let titleH:CGFloat=compact ? 32:38,hintH:CGFloat=compact ? 36:44
+        let iconSize=max(0,min(icon,min(bounds.width,bounds.height)))
+        let brandH:CGFloat=showBrand ? 28:0
         headline.font = .systemFont(ofSize:compact ? 12:15,weight:.semibold)
         hint.font = .systemFont(ofSize:compact ? 10:11)
-        let showText=bounds.height>=icon+titleH+12 && width>=54
-        let showHint=showText && bounds.height>=icon+titleH+hintH+22
-        headline.isHidden = !showText;hint.isHidden = !showHint
-        let height=icon+(showText ? titleH+6:0)+(showHint ? hintH+4:0)
+        let brandSpace=showBrand ? brandH+8:0
+        let showText=bounds.height>=iconSize+brandSpace+titleH+12 && width>=54
+        let showHint=showText && bounds.height>=iconSize+brandSpace+titleH+hintH+22
+        brand.isHidden = !showBrand;headline.isHidden = !showText;hint.isHidden = !showHint
+        let height=iconSize+brandSpace+(showText ? titleH+6:0)+(showHint ? hintH+4:0)
         var top=bounds.midY+height/2
-        let iconSize=max(0,min(icon,min(bounds.width,bounds.height)))
         symbol.frame=CGRect(x:bounds.midX-iconSize/2,y:top-iconSize,width:iconSize,height:iconSize)
-        top-=icon+6
+        top-=iconSize
+        if showBrand {
+            top-=8;brand.frame=CGRect(x:bounds.midX-width/2,y:top-brandH,width:width,height:brandH);top-=brandH
+        }else{brand.frame = .zero}
+        top-=6
         headline.frame=showText ? CGRect(x:bounds.midX-width/2,y:top-titleH,width:width,height:titleH):.zero
         top-=titleH+4
         hint.frame=showHint ? CGRect(x:bounds.midX-width/2,y:top-hintH,width:width,height:hintH):.zero
@@ -518,7 +591,13 @@ private final class MirrorPhoneStage:NSView {
     private var token=""
     private var clipboardEnabled=UserDefaults.standard.object(forKey:"ClipboardAutoSyncV2") as? Bool ?? true
     func applicationDidFinishLaunching(_ notification:Notification) {
-        NSApp.setActivationPolicy(.regular);makeMenu();makeWindow();launchBridge();NSApp.activate(ignoringOtherApps:true)
+        NSApp.setActivationPolicy(.regular)
+        if let icon=UnimirrorBrand.icon {NSApp.applicationIconImage=icon}
+        makeMenu();makeWindow()
+        // Do this before USB or automatic renewal starts. The relaunched
+        // canonical bundle inherits the update acknowledgement arguments.
+        if UnimirrorBrand.beginMigration() {NSApp.terminate(nil);return}
+        launchBridge();NSApp.activate(ignoringOtherApps:true)
         DispatchQueue.main.async {self.acknowledgeUpdateLaunch()}
         let timer=Timer(timeInterval:60,repeats:true){[weak self] _ in DispatchQueue.main.async {self?.pollExpiryAlerts()}}
         expiryTimer=timer;RunLoop.main.add(timer,forMode:.common)
@@ -644,21 +723,24 @@ private final class MirrorPhoneStage:NSView {
     }
     private func setStatus(_ text:String,ready:Bool=false) {
         let lower=text.lowercased()
-        if ready {statusLabel.stringValue="Connected"}
-        else if lower.contains("developer mode required") {statusLabel.stringValue="Developer Mode required"}
-        else if lower.contains("developer disk image setup failed") || lower.contains("developer disk image setup timed out") {statusLabel.stringValue="Setup required"}
-        else if lower.contains("preparing developer services") {statusLabel.stringValue="Preparing iPhone"}
-        else if lower.contains("reconnect") || lower.contains("restart") {statusLabel.stringValue="Reconnecting"}
-        else if lower.contains("keyframe") || lower.contains("retrying") || lower.contains("recovering") {statusLabel.stringValue="Recovering"}
-        else if lower.contains("waiting") {statusLabel.stringValue="Waiting for iPhone"}
-        else if lower.contains("paused") {statusLabel.stringValue="Paused"}
-        else if lower.contains("connect") || lower.contains("starting") {statusLabel.stringValue="Connecting"}
-        else {statusLabel.stringValue="Connection issue"}
+        let title:String
+        if ready {title="Connected"}
+        else if lower.contains("developer mode required") {title="Developer Mode required"}
+        else if lower.contains("developer disk image setup failed") || lower.contains("developer disk image setup timed out") {title="Setup required"}
+        else if lower.contains("preparing developer services") {title="Preparing iPhone"}
+        else if lower.contains("reconnect") || lower.contains("restart") {title="Reconnecting"}
+        else if lower.contains("keyframe") || lower.contains("retrying") || lower.contains("recovering") {title="Recovering"}
+        else if lower.contains("waiting") {title="Waiting for iPhone"}
+        else if lower.contains("paused") {title="Paused"}
+        else if lower.contains("connect") || lower.contains("starting") {title="Connecting"}
+        else {title="Connection issue"}
+        let compactTitles=["Connected":"Ready","Developer Mode required":"Setup","Setup required":"Setup","Preparing iPhone":"Setup","Reconnecting":"Retrying","Recovering":"Recover","Waiting for iPhone":"Waiting","Paused":"Paused","Connecting":"Linking","Connection issue":"Issue"]
+        statusLabel.stringValue=compactTitles[title] ?? title
         statusLabel.toolTip=text;statusDot.toolTip=text
         statusChip.toolTip=text;statusChip.setAccessibilityLabel("Connection status: "+text)
         statusDot.layer?.backgroundColor=(ready ? NSColor.systemGreen : NSColor.systemOrange).cgColor
         let hint:String
-        switch statusLabel.stringValue {
+        switch title {
         case "Waiting for iPhone":hint="Connect via USB. Unlock and trust this Mac."
         case "Developer Mode required":hint="Enable Developer Mode, then reconnect."
         case "Preparing iPhone":hint="Setting up developer services…"
@@ -667,8 +749,8 @@ private final class MirrorPhoneStage:NSView {
         case "Connecting":hint="Unlock your iPhone and follow any prompts."
         default:hint="Check USB and click Reconnect."
         }
-        if ready || statusLabel.stringValue=="Setup required" || statusLabel.stringValue=="Developer Mode required" {holdLastFrame=false}
-        phoneStage.setLive(ready || holdLastFrame,title:statusLabel.stringValue,subtitle:hint,detail:text)
+        if ready || title=="Setup required" || title=="Developer Mode required" {holdLastFrame=false}
+        phoneStage.setLive(ready || holdLastFrame,title:title,subtitle:hint,detail:text)
     }
     private func setClipStatus(_ text:String) {
         let activePrefix=recording ? "● REC · ":(phone?.recordingTouches==true ? "● Touch REC · ":"")
@@ -680,7 +762,7 @@ private final class MirrorPhoneStage:NSView {
         let size=MirrorWindowLayout.preferredSize(visible:visible)
         let w=size.width,h=size.height
         window=NSWindow(contentRect:NSRect(x:0,y:0,width:w,height:h),styleMask:[.titled,.closable,.miniaturizable,.resizable,.fullSizeContentView],backing:.buffered,defer:false)
-        window.title="Unimirror";window.contentMinSize=MirrorWindowLayout.minimumSize
+        window.title=UnimirrorBrand.version.isEmpty ? "Unimirror":"Unimirror · v"+UnimirrorBrand.version;window.contentMinSize=MirrorWindowLayout.minimumSize
         // Enable proportional resizing at every launch; the menu can still lock the current size.
         window.collectionBehavior=[.fullScreenPrimary];window.isReleasedWhenClosed=false;window.delegate=self
         // The frame backing extends behind the native title bar; only the
@@ -711,7 +793,7 @@ private final class MirrorPhoneStage:NSView {
             (button as? MirrorToolButton)?.headerTile=true
         }
         let update=MirrorToolButton(title:"Update",target:self,action:#selector(checkUpdate(_:)))
-        update.accent=true;update.headerTile=true;update.wantsLayer=true;update.isBordered=false;update.contentTintColor = .controlAccentColor
+        update.accent=true;update.headerTile=true;update.wantsLayer=true;update.isBordered=false;update.contentTintColor = UnimirrorBrand.accent
         updateButton=update
         updateButton.bezelStyle = .regularSquare;updateButton.controlSize = .small;updateButton.refusesFirstResponder=true
         updateButton.font = .systemFont(ofSize:11,weight:.medium)
@@ -1715,9 +1797,9 @@ private final class MirrorPhoneStage:NSView {
         test("phone-accepts-keyboard",phone.acceptsFirstResponder)
         test("all-chrome-controls-attached",chromeButtons.count == 17 && chromeButtons.allSatisfy{$0.window === window})
         setStatus("Waiting for USB stream: offline",ready:false)
-        test("waiting-state",statusLabel.stringValue == "Waiting for iPhone")
+        test("waiting-state",statusLabel.stringValue == "Waiting")
         setStatus("Connected · native HEVC",ready:true);setControls(true)
-        test("connected-state",statusLabel.stringValue == "Connected")
+        test("connected-state",statusLabel.stringValue == "Ready")
         test("connected-placeholder-hidden",phoneStage.standby.isHidden && phone.showsVideo)
         test("connected-device-controls",controlButtons.allSatisfy{$0.isEnabled})
         test("connected-camera-enabled",captureButton.isEnabled)
@@ -1919,6 +2001,9 @@ private final class MirrorPhoneStage:NSView {
 }
 @main struct Main {
     @MainActor static func main() {
+        #if !MIRROR_UI_TESTS
+        if let result=UnimirrorBrand.helperResult(ProcessInfo.processInfo.arguments) {exit(result)}
+        #endif
         let app=NSApplication.shared;let controller=MirrorController()
         #if MIRROR_UI_TESTS
         app.setActivationPolicy(.accessory)

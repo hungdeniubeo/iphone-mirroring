@@ -16,6 +16,8 @@ class Branding(unittest.TestCase):
         self.assertEqual(data[:4],b'icns')
         info=plistlib.loads((ROOT/'Info.plist').read_bytes())
         self.assertEqual(info['CFBundleDisplayName'],'Unimirror')
+        self.assertEqual(info['CFBundleIconFile'],'UnimirrorIcon')
+        self.assertIn('"$res/UnimirrorIcon.icns"',(ROOT/'build.sh').read_text())
         self.assertEqual(info['CFBundleIdentifier'],'local.iphonemirror.unified')
         self.assertEqual(info['CFBundleExecutable'],'iPhoneMirrorUnified')
 

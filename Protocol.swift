@@ -89,6 +89,22 @@ struct DockFeedback:Equatable {
     }
 }
 // Fit a compact portrait window while reserving enough width for every control.
+// Rename only the known legacy bundle; never overwrite a sibling app or
+// a dangling symlink. Keep the bundle identifier and app data unchanged.
+struct UnimirrorNameMigration {
+    static func target(for app:URL, fm:FileManager = .default)->URL? {
+        let source=app.standardizedFileURL
+        guard source.isFileURL,source.lastPathComponent=="iPhoneMirror Unified.app",
+              !source.path.contains("/AppTranslocation/"),
+              source.resolvingSymlinksInPath().path==source.path,
+              fm.fileExists(atPath:source.path) else{return nil}
+        let parent=source.deletingLastPathComponent()
+        let target=parent.appendingPathComponent("Unimirror.app",isDirectory:true)
+        guard fm.isWritableFile(atPath:parent.path),!fm.fileExists(atPath:target.path),
+              (try? fm.destinationOfSymbolicLink(atPath:target.path))==nil else{return nil}
+        return target
+    }
+}
 struct MirrorWindowLayout {
     static let defaultSize=CGSize(width:350,height:700)
     static let minimumSize=CGSize(width:265,height:440)
@@ -145,7 +161,7 @@ struct MirrorWindowLayout {
     static let headerStatusGap:CGFloat=8
     static let headerStatusMinimum:CGFloat=26
     static let headerStatusPreferred:CGFloat=86
-    static let headerStatusTextThreshold:CGFloat=58
+    static let headerStatusTextThreshold:CGFloat=70
     static let headerUpdateWidth:CGFloat=70
     static let headerActionsWidth:CGFloat=5*headerButtonSize+headerUpdateWidth+5*headerSpacing
     static let headerMinimumWidth:CGFloat=2*headerSidePadding+headerStatusMinimum+headerStatusGap+headerActionsWidth

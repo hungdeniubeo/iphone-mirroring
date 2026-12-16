@@ -41,6 +41,8 @@ Unimirror combines native HEVC playback, mouse and keyboard input, device shortc
 3. Open the app and connect one unlocked iPhone using a USB data cable.
 4. Accept **Trust This Computer** and any required developer-service prompts. Enable Developer Mode if requested, then reconnect.
 
+Existing installations under the exact legacy filename are migrated to `Unimirror.app` on launch when the destination is free. The internal app identity and local signing library remain unchanged. If an old pinned Dock shortcut remains, remove only that shortcut and pin the newly launched app.
+
 ### Requirements
 
 - Apple Silicon Mac; macOS 13+ deployment target (packaged builds tested by CI on macOS 15).

@@ -1,3 +1,10 @@
+# 2.2.1
+
+- Correct the legacy in-place update: on launch, safely migrate the exact `iPhoneMirror Unified.app` filename to `Unimirror.app` if the sibling destination is free, before starting USB or automatic renewal. Keep the bundle identifier, preferences, IPA Library and signing records; never overwrite an existing app or symlink. Keep the existing update backup. If the immediate relaunch fails, attempt to restore the original path.
+- Use the supplied ICNS under a new resource name and assign it directly to the running application's Dock icon. Verify its SHA-256 in both packaged archives.
+- Redesign the waiting screen with the supplied artwork, dark violet background and Unimirror wordmark; use short, readable connection states, the brand accent on Update, and visible version in the title bar. Preserve the rectangular live image, control positions, input handling, signing, renewal and recovery logic.
+- Native macOS launch, Dock refresh and the migration from a real v2.2.0 installation require physical Mac validation. If a separate old Dock shortcut persists, remove that shortcut and pin the newly launched app; do not delete the IPA Library.
+
 # 2.2.0
 
 - New Unimirror name and original supplied icon. Fresh installs use Unimirror.app; the legacy release archive remains available for the v2.1.x in-app updater. Preserve preferences, saved IPAs, app IDs and local signing identity.

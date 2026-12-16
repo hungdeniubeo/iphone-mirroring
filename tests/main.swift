@@ -773,5 +773,21 @@ test("usb-recovery/bridge-retry-is-quick-and-bounded") {
     r.ready(at:30);r.failed(at:90)
     try expect(r.bridgeDelay==0.4,"healthy session did not reset backoff")
 }
+test("branding/legacy-name-migration-never-overwrites") {
+    let fm=FileManager.default
+    let root=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true).resolvingSymlinksInPath()
+    try fm.createDirectory(at:root,withIntermediateDirectories:true)
+    defer {try? fm.removeItem(at:root)}
+    let old=root.appendingPathComponent("iPhoneMirror Unified.app",isDirectory:true)
+    let target=root.appendingPathComponent("Unimirror.app",isDirectory:true)
+    try fm.createDirectory(at:old,withIntermediateDirectories:false)
+    try expect(UnimirrorNameMigration.target(for:old)?.path==target.path,"legacy path")
+    try expect(UnimirrorNameMigration.target(for:target)==nil,"never rename canonical")
+    try fm.createDirectory(at:target,withIntermediateDirectories:false)
+    try expect(UnimirrorNameMigration.target(for:old)==nil,"do not overwrite existing app")
+    try fm.removeItem(at:target)
+    try fm.createSymbolicLink(at:target,withDestinationURL:root.appendingPathComponent("missing"))
+    try expect(UnimirrorNameMigration.target(for:old)==nil,"do not overwrite dangling symlink")
+}
 print("Swift protocol: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }
