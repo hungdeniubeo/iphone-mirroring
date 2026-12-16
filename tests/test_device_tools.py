@@ -275,6 +275,13 @@ class DeviceActions(unittest.IsolatedAsyncioTestCase):
         self.assertIn('USB verified',self.events[-1][1]['text'])
         self.streaming.install.assert_not_awaited()
 
+    async def test_verified_upgrade_command(self):
+        check=AsyncMock()
+        await dt.verified_install(self.lock,self.path,dt.inspect_ipa(self.path),True,'A',self.list_devices,lambda _:None,before_install=check,upgrade=True)
+        check.assert_awaited_once()
+        self.assertEqual(self.proxy.send_package.await_args.args[:2],('Upgrade',{'PackageType':'Developer'}))
+        self.proxy.uninstall.assert_not_awaited()
+
     async def test_verified_customer_package(self):
         await dt.run_action(self.args('install',developer=False))
         self.assertEqual(self.proxy.send_package.await_args.args[1],{})

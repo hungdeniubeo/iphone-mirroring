@@ -1,3 +1,9 @@
+# 2.1.34
+
+- Explicitly request signing attributes from the iOS installation database for manual Unknown-expiry renewal, including custom Bundle IDs. Reject conflicting metadata rather than replacing it.
+- When the device does not expose a certificate fingerprint or matching profile, permit a confirmed manual recovery only with the original saved IPA and Keychain identity, matching live App ID/team, exact reported entitlements, and corroborating development signer metadata. Reject contradictory signers, missing identity or entitlements, and incompatible profiles. A signer name is not a certificate fingerprint.
+- Use the iOS Upgrade command after rechecking the installed app and verified USB upload. Never uninstall, silently change identity, or automatically retry. Keep Auto Renew and Renew All eligibility unchanged. Real-device metadata availability and successful launch remain subject to physical-device testing.
+
 # 2.1.33
 
 - Add individual manual Renew recovery for managed apps whose profile expiry is Unknown. Require the original device-scoped saved IPA, matching version/build, original signing identity and corroborating installed signing evidence; never guess from a display name or Team alone.

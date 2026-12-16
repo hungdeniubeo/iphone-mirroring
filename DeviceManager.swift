@@ -1216,7 +1216,7 @@ private struct ManagerEvent: Decodable {
     private func renewManually(_ app:ManagerApp,target:ManagerDevice){
         if app.canRecoverRenewal {
             let alert=NSAlert();alert.messageText="Recover renewal for \(app.name)?"
-            alert.informativeText="The current expiry is unknown. Verify the saved original IPA, installed version/build and original signing identity before requesting an Apple profile. Re-sign and install over the existing app only if verification succeeds. No uninstall or automatic retry. Back up important data first."
+            alert.informativeText="The current expiry is unknown. Check the original saved IPA and key, installed version/build, app identity and available signing metadata. If iOS hides the certificate fingerprint, the original key and matching live entitlements can support a manual upgrade; iOS makes the final signature and upgrade decision. No uninstall or automatic retry. Back up important data first."
             alert.addButton(withTitle:"Renew");alert.addButton(withTitle:"Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else{return}
         }
