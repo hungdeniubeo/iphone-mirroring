@@ -38,10 +38,13 @@ struct ManagerApp: Decodable {
     }
     // A device profile can be renewed even when no local IPA was saved.
     var canRenew:Bool {renewable==true && knownExpiry != nil && (profileRenewable==true || librarySaved==true)}
+    var canRecoverRenewal:Bool {knownExpiry==nil && librarySaved==true && renewalMethod=="recover" && updatePending != true}
+    var canManualRenew:Bool {canRenew || canRecoverRenewal}
     var renewalLabel:String {
         if updatePending==true && profileRenewable != true {return "Update needs verification"}
         if profileRenewable==true && canRenew {return "Profile renewal · no IPA needed"}
         if canRenew {return "Cached IPA renewal"}
+        if canRecoverRenewal {return "Expiry unknown · manual Renew"}
         if librarySaved==true {return "Original IPA saved · check profile"}
         return knownExpiry==nil ? "No matching development profile":"Renewal unavailable"
     }
@@ -144,7 +147,7 @@ struct ManagerRenewalTarget:Equatable {
         return apps.first{$0.bundleID==bundleID && $0.version==version}
     }
     func resolve(in apps:[ManagerApp],deviceID current:String?,busy:Bool)->ManagerApp? {
-        guard let app=resolveInstalled(in:apps,deviceID:current,busy:busy),app.canRenew else{return nil}
+        guard let app=resolveInstalled(in:apps,deviceID:current,busy:busy),app.canManualRenew else{return nil}
         return app
     }
 }
@@ -1020,7 +1023,7 @@ private struct ManagerEvent: Decodable {
         quickButton.title=preparedForManualInstall ? "Install Signed":(update ? "Sign & Update…":"Sign & Install")
         quickButton.toolTip=preparedForManualInstall ? "Install the signed copy you just saved":(update ? "Choose existing app copies to update; no new Bundle ID":"Automatically provision, sign and install the selected IPA on this iPhone")
         filter.isEnabled = !busy && appsVisible;libraryButton.isEnabled = !busy && appsVisible
-        renewButton.isEnabled = !busy && appsVisible && device != nil && selectedApp?.canRenew==true
+        renewButton.isEnabled = !busy && appsVisible && device != nil && selectedApp?.canManualRenew==true
         renewButton.toolTip=selectedApp?.renewalHint ?? "Select an app with a compatible development profile or saved IPA"
         renewAllButton.isEnabled = !busy && appsVisible && device != nil && !renewableApps.isEmpty
         removeButton.isEnabled = !busy && appsVisible && device != nil && selectedApp != nil
@@ -1119,7 +1122,7 @@ private struct ManagerEvent: Decodable {
                 expiry.toolTip="Matching device profile: "+DateFormatter.localizedString(from:date,dateStyle:.medium,timeStyle:.short)+" · Not a signature or revocation check."
             }else{
                 expiry.frame.origin.y=13
-                expiry.toolTip="No unambiguous matching device profile available. Store apps, inaccessible profiles and ambiguous matches are not assigned an expiry."
+                expiry.toolTip=app.canRecoverRenewal ? app.renewalHint : "No unambiguous matching device profile available. Store apps, inaccessible profiles and ambiguous matches are not assigned an expiry."
             }
             detail.toolTip=expiry.toolTip;cell.toolTip=expiry.toolTip
             cell.addSubview(expiry);cell.addSubview(detail);cell.textField=expiry
@@ -1204,10 +1207,19 @@ private struct ManagerEvent: Decodable {
     }
     @objc private func renewRow(_ sender:ManagerRenewButton){
         guard let target=device,let app=sender.renewalTarget?.resolve(in:visibleApps,deviceID:target.id,busy:busy) else{return}
-        startRenewal([app],target:target)
+        renewManually(app,target:target)
     }
     @objc private func renewSelected(_ sender:Any?){
         guard let app=selectedApp,let target=device else{return}
+        renewManually(app,target:target)
+    }
+    private func renewManually(_ app:ManagerApp,target:ManagerDevice){
+        if app.canRecoverRenewal {
+            let alert=NSAlert();alert.messageText="Recover renewal for \(app.name)?"
+            alert.informativeText="The current expiry is unknown. Verify the saved original IPA, installed version/build and original signing identity before requesting an Apple profile. Re-sign and install over the existing app only if verification succeeds. No uninstall or automatic retry. Back up important data first."
+            alert.addButton(withTitle:"Renew");alert.addButton(withTitle:"Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else{return}
+        }
         startRenewal([app],target:target)
     }
     @objc private func renewAll(_ sender:Any?){confirmRenewal(renewableApps)}
@@ -1239,7 +1251,7 @@ private struct ManagerEvent: Decodable {
         guard !busy,device?.id==target.id,!selection.isEmpty,selection.count<=32,
               Set(selection.map(\.bundleID)).count==selection.count,
               selection.allSatisfy({chosen in
-                  apps.contains{$0.bundleID==chosen.bundleID && $0.version==chosen.version && $0.canRenew}
+                  apps.contains{$0.bundleID==chosen.bundleID && $0.version==chosen.version && ($0.canRenew || (!automatic && selection.count==1 && $0.canRecoverRenewal))}
               }),!automatic || !repair else{return}
         // Normal Renew starts immediately. Folder repair is only offered
         // after the actual provisioning attempt failed; never before cache lookup.

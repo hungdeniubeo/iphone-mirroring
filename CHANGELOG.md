@@ -1,3 +1,9 @@
+# 2.1.33
+
+- Add individual manual Renew recovery for managed apps whose profile expiry is Unknown. Require the original device-scoped saved IPA, matching version/build, original signing identity and corroborating installed signing evidence; never guess from a display name or Team alone.
+- Request a valid compatible Apple development profile, preserve the exact Bundle ID, name, version, build and authorization, verify again before installation, and never uninstall or automatically retry. Keep unknown-expiry apps out of Auto Renew and Renew All.
+- Show the recovery action and explain failures without inventing an expiration date. If iOS does not expose sufficient signing evidence or Apple rejects provisioning, stop without installing.
+
 # 2.1.32
 
 - Detect termination of either direction of the pinned userspace TCP tunnel, including the reported `got connection reset in tun-read-…` failure. Retire the failed tunnel immediately instead of waiting for the opposite reader or the video heartbeat timeout. Observe both workers without cancelling the surviving worker; the existing upstream lifecycle lock still serializes cleanup and tunnel replacement. Ignore unrelated service errors and ordinary video stalls.

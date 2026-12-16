@@ -672,7 +672,11 @@ test("manager-renew/eligibility") {
     let direct=ManagerApp(bundleID:"test.d",name:"External",version:"1",profileExpiry:now+3600,renewable:true,profileRenewable:true,renewalMethod:"profile")
     try expect(direct.canRenew && direct.showsRenew && direct.renewalLabel.contains("no IPA"),"profile-only without original")
     try expect(AutoRenewPolicy.due(direct,now:Date(timeIntervalSince1970:now)),"direct renewal supports opt-in auto renewal")
-    try expect(!unknown.canRenew && unknown.showsRenew,"unknown expiry must not enable renewal")
+    try expect(!unknown.canRenew && unknown.showsRenew && !unknown.canManualRenew,"unknown expiry without recovery evidence must not enable renewal")
+    let recover=ManagerApp(bundleID:"test.recover",name:"Recover",version:"1",librarySaved:true,renewalMethod:"recover")
+    try expect(recover.canManualRenew && recover.canRecoverRenewal && !recover.canRenew && !AutoRenewPolicy.due(recover),"unknown managed app may recover manually only")
+    let pending=ManagerApp(bundleID:"test.pending",name:"Pending",version:"1",librarySaved:true,renewalMethod:"recover",updatePending:true)
+    try expect(!pending.canManualRenew,"interrupted update must block recovery")
     try expect(!store.canRenew && !store.showsRenew,"no action on unrelated store app")
 }
 test("manager-auto-renew/due-and-eligible") {
