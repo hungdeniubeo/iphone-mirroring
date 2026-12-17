@@ -566,9 +566,15 @@ def code_to_sign(app, info):
         suffix = path.suffix.casefold()
         if path.is_dir() and suffix in ('.app', '.appex'):
             plist = path / 'Info.plist'
-            if not plist.is_file() or plist.stat().st_size > MAX_PLIST:
+            if not plist.is_file() or not 0 < plist.stat().st_size <= MAX_PLIST:
                 raise DeviceError('Invalid embedded app or extension Info.plist.')
-            expected.add(executable_path(path, plistlib.loads(plist.read_bytes())))
+            try:
+                value = plistlib.loads(plist.read_bytes())
+            except Exception as exc:
+                raise DeviceError('Invalid embedded app or extension Info.plist.') from exc
+            if not isinstance(value, dict):
+                raise DeviceError('Invalid embedded app or extension Info.plist.')
+            expected.add(executable_path(path, value))
             nested.append(path)
         elif path.is_dir() and suffix in ('.xpc', '.plugin', '.systemextension'):
             raise DeviceError('Unsupported embedded executable bundle: ' + path.name)
@@ -1438,11 +1444,11 @@ async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, r
                     return False
             emit('progress', text='Preparing profile for ' + child_id)
             if profile_provider is None:
-                child_profile = await matching_cached_profile(child_id, team, serial, preferred=identity, compatible=compatible)
+                child_profile = await matching_cached_profile(child_id, team, serial, preferred=identity, compatible=compatible, newer_than=renew_after)
                 if child_profile is None:
                     raise DeviceError('No cached development profile for ' + child_id)
             else:
-                child_profile = await get_quick_profile(child_work, child_id, team, serial, preferred=identity, compatible=compatible)
+                child_profile = await get_quick_profile(child_work, child_id, team, serial, preferred=identity, compatible=compatible, newer_than=renew_after)
             child_data = Path(child_profile).read_bytes()
             if not 0 < len(child_data) <= MAX_PROFILE:
                 raise DeviceError('Invalid embedded provisioning profile size.')
@@ -1452,6 +1458,8 @@ async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, r
             child_identifier, child_team, child_grants, child_certs = signing_profile(child_value, child_id, serial)
             if child_team != team or identity not in child_certs:
                 raise DeviceError('Embedded profile does not authorize the main signing identity: ' + child_id)
+            if renew_after is not None and profile_date(child_value).timestamp() <= renew_after:
+                raise DeviceError('Embedded profile did not extend past the previous app expiry: ' + child_id)
             child_entitlements, child_omitted = make_entitlements(await existing_entitlements(path), child_identifier, team, child_grants, args.allow_reduced)
             omitted.extend(child_omitted)
             child_info['CFBundleIdentifier'] = child_id
@@ -3580,3 +3588,4 @@ def main(argv=None):
 
 if __name__ == '__main__':
     raise SystemExit(main())
+
