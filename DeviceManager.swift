@@ -158,6 +158,17 @@ struct AutoRenewPolicy {
     }
     static func key(device:String,bundle:String)->String {device+":"+bundle}
 }
+// A success notice describes only a completed, readback-verified renewal.
+// Keep its text Foundation-only so the portable tests cover the gate and copy.
+struct RenewalNotice:Equatable {
+    let title:String, body:String
+    static func success(appNames:[String],automatic:Bool,completed:Bool)->RenewalNotice? {
+        guard completed,!appNames.isEmpty else{return nil}
+        let title=automatic ? "Auto Renew successful":"IPA renewal successful"
+        let body=appNames.count==1 ? "\(appNames[0]) was renewed. Open it on iPhone to confirm.":"\(appNames.count) apps were renewed. Open them on iPhone to confirm."
+        return .init(title:title,body:body)
+    }
+}
 // Local filename changes never modify the archive or a managed renewal record.
 struct IPARename {
     enum Failure:LocalizedError {
@@ -625,6 +636,7 @@ private struct ManagerEvent: Decodable {
     private static let autoKey="iPhoneMirror.autoRenew.allowed.v1",attemptKey="iPhoneMirror.autoRenew.attempts.v1",resultKey="iPhoneMirror.autoRenew.result.v1"
     static var hasAutoRenew:Bool {!(UserDefaults.standard.stringArray(forKey:autoKey) ?? []).isEmpty}
     var autoAllowed:()->Bool = {false}
+    var onRenewalSuccess:((RenewalNotice)->Void)?
     var performanceAPI:NativeAPI?
     private var autoButton:NSButton!,duplicateButton:NSButton!,backupButton:NSButton!,crashButton:NSButton!,performanceButton:NSButton!
     private var metricCards=[ManagerMetricCard]()
@@ -1304,7 +1316,10 @@ private struct ManagerEvent: Decodable {
                 let result=auth ? "Auto Renew paused · sign in to Xcode, then Renew manually":(unchanged ? "Auto Renew · Apple returned unchanged expiry":((ok ? "Auto Renew complete: ":"Auto Renew failed; retry manually: ")+selection.map(\.name).joined(separator:", ")))
                 UserDefaults.standard.set(result,forKey:Self.resultKey)
             }
-            if ok{self.refresh(note:"Renewal complete · launch app to confirm")}
+            if let notice=RenewalNotice.success(appNames:selection.map(\.name),automatic:automatic,completed:ok) {
+                self.onRenewalSuccess?(notice)
+            }
+            if ok{self.refresh(note:"Renewal successful · launch app to confirm",success:true)}
             else if selection.count==1 && (auth || folder || unchanged || environmentFailure) {
                 // Structured preflight failures have not touched this app.
                 // Keep its row visible; the helper verifies the device again
@@ -1594,12 +1609,15 @@ private struct ManagerEvent: Decodable {
     }
     @objc private func done(_ sender:Any?){guard !busy else{return};stopPerformance();batteryTimer?.invalidate();batteryTimer=nil;let sheet=activeSheet;parent?.endSheet(sheet);sheet.orderOut(nil);installerMode=false;syncControls()}
     @objc private func refreshAction(_ sender:Any?){refresh()}
-    private func refresh(note:String?=nil){
+    private func refresh(note:String?=nil,success:Bool=false){
         guard !busy else{return}
         stopPerformance();device=nil;apps=[];clearDeviceMetrics();updateFilteredApps(preserveSelection:false);deviceLabel.stringValue="Checking USB…";detailLabel.stringValue="Unlock and trust if prompted."
         run("snapshot",arguments:["--icons"]){[weak self] ok in
             guard let self=self else{return}
-            if ok, self.device != nil {self.status.stringValue=note.map{$0+" · \(self.apps.count) user apps"} ?? "\(self.apps.count) user apps"}
+            if ok, self.device != nil {
+                self.status.stringValue=note.map{$0+" · \(self.apps.count) user apps"} ?? "\(self.apps.count) user apps"
+                if success {self.status.textColor = .systemGreen}
+            }
             else{self.invalidateDevice();self.deviceLabel.stringValue="No ready USB device";self.detailLabel.stringValue="Connect one trusted iPhone.";self.detailLabel.toolTip="Connect exactly one unlocked, trusted iPhone."}
         }
     }
@@ -2267,3 +2285,4 @@ private struct ManagerEvent: Decodable {
     #endif
 }
 #endif
+

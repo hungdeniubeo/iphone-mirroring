@@ -679,6 +679,16 @@ test("manager-renew/eligibility") {
     try expect(!pending.canManualRenew,"interrupted update must block recovery")
     try expect(!store.canRenew && !store.showsRenew,"no action on unrelated store app")
 }
+test("manager-renew/success-notice") {
+    let single=RenewalNotice.success(appNames:["YouTube"],automatic:false,completed:true)
+    try expect(single?.title=="IPA renewal successful" && single?.body.contains("YouTube")==true,"single successful renewal identifies the app")
+    let auto=RenewalNotice.success(appNames:["YouTube"],automatic:true,completed:true)
+    try expect(auto?.title=="Auto Renew successful" && auto?.body==single?.body,"automatic renewal has its own success title")
+    let batch=RenewalNotice.success(appNames:["A","B","C"],automatic:false,completed:true)
+    try expect(batch?.body.contains("3 apps")==true,"batch success is summarized once")
+    try expect(RenewalNotice.success(appNames:["YouTube"],automatic:false,completed:false)==nil,"failed or unverified renewal produces no success notice")
+    try expect(RenewalNotice.success(appNames:[],automatic:true,completed:true)==nil,"empty selection produces no success notice")
+}
 test("manager-auto-renew/due-and-eligible") {
     let now=Date(timeIntervalSince1970:2000000000)
     let due=ManagerApp(bundleID:"a",name:"Due",version:"1",profileExpiry:now.timeIntervalSince1970+86400,librarySaved:true,renewable:true)
@@ -791,3 +801,4 @@ test("branding/legacy-name-migration-never-overwrites") {
 }
 print("Swift protocol: \(passed) passed, \(failed) failed")
 if failed > 0 { exit(1) }
+

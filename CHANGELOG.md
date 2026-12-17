@@ -1,3 +1,10 @@
+# 2.2.3
+
+- Show a native macOS notification after a successful verified Renew, Renew All or Auto Renew operation. The notification names a single renewed app or summarizes the completed batch.
+- Present success notifications in the foreground and background, subject to macOS notification permission. Enable or disable them independently in Device → IPA Renewal Success Notifications.
+- Show a green renewal-success status after App Manager refreshes. Failed, unchanged-expiry, interrupted and unverified operations do not emit a success notification.
+- Preserve the signing, provisioning, USB verification and app data safeguards of v2.2.2. Native notification delivery and iPhone renewal still require physical Mac/iPhone testing.
+
 # 2.2.2
 
 - Add initial per-bundle provisioning and signing support for recognized embedded iOS apps (.app) and app extensions (.appex), retaining their binaries and resources instead of rejecting the whole package.
@@ -409,4 +416,5 @@ This is a UI-focused update. macOS CI must build and verify the distributable be
 - macOS CI builds, verifies an extracted portable ZIP and publishes new version numbers after successful tests.
 
 The release is ad-hoc signed unless a separate Developer ID is configured. Real-device latency and compatibility require testing on a connected iPhone. Audio playback is not included.
+
 

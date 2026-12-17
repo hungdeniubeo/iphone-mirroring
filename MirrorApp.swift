@@ -542,7 +542,7 @@ private final class MirrorPhoneStage:NSView {
     }
 }
 
-@MainActor final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuItemValidation {
+@MainActor final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuItemValidation,UNUserNotificationCenterDelegate {
     private var window:NSWindow!, phone:PhoneView!
     private var statusDot:NSView!
     private var statusChip:MirrorStatusChip!
@@ -556,6 +556,8 @@ private final class MirrorPhoneStage:NSView {
     private var deviceManager:DeviceManager?
     private var expiryTimer:Timer?, lastExpiryCheck=0.0
     private var expiryAlerts:Bool {UserDefaults.standard.bool(forKey:"iPhoneMirror.expiryAlerts.v1")}
+    private let renewalAlertsKey="iPhoneMirror.renewalAlerts.v1"
+    private var renewalAlerts:Bool {UserDefaults.standard.object(forKey:renewalAlertsKey) as? Bool ?? true}
     private var miniMode=false, showLiveStats=false
     private var windowLandscape=false,portraitFrame:NSRect?
     private var portraitAutosaveName:String?
@@ -592,6 +594,7 @@ private final class MirrorPhoneStage:NSView {
     private var clipboardEnabled=UserDefaults.standard.object(forKey:"ClipboardAutoSyncV2") as? Bool ?? true
     func applicationDidFinishLaunching(_ notification:Notification) {
         NSApp.setActivationPolicy(.regular)
+        UNUserNotificationCenter.current().delegate=self
         if let icon=UnimirrorBrand.icon {NSApp.applicationIconImage=icon}
         makeMenu();makeWindow()
         // Do this before USB or automatic renewal starts. The relaunched
@@ -665,6 +668,7 @@ private final class MirrorPhoneStage:NSView {
         deviceMenu.addItem(actionItem("Play Recorded Touch Gestures…",#selector(playTouchMacro(_:))))
         deviceMenu.addItem(actionItem("Stop Touch Playback",#selector(stopTouchMacro(_:))))
         deviceMenu.addItem(actionItem("IPA Expiry Notifications",#selector(toggleExpiryAlerts(_:))))
+        deviceMenu.addItem(actionItem("IPA Renewal Success Notifications",#selector(toggleRenewalAlerts(_:))))
         deviceMenu.addItem(actionItem("Prepare / Reconnect iPhone",#selector(reconnect(_:))))
         deviceMenu.addItem(.separator())
         for item in audioMenuItems()+[siriMenuItem()] {deviceMenu.addItem(item)}
@@ -1108,6 +1112,43 @@ private final class MirrorPhoneStage:NSView {
               let preview=NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.apple.Preview") else{return}
         NSWorkspace.shared.open([url],withApplicationAt:preview,configuration:NSWorkspace.OpenConfiguration(),completionHandler:nil)
     }
+    // The OS normally suppresses notifications while the app is active.
+    // Present only renewal success notifications in the foreground, leaving
+    // existing expiry-notification behavior unchanged.
+    nonisolated func userNotificationCenter(_ center:UNUserNotificationCenter,willPresent notification:UNNotification,withCompletionHandler completionHandler:@escaping (UNNotificationPresentationOptions)->Void){
+        completionHandler(notification.request.identifier.hasPrefix("renewal-success-") ? [.banner,.list,.sound]:[])
+    }
+    private func ensureDeviceManager(){
+        guard deviceManager==nil else{return}
+        let manager=DeviceManager()
+        manager.onRenewalSuccess={[weak self] notice in self?.postRenewalNotice(notice)}
+        deviceManager=manager
+    }
+    @objc private func toggleRenewalAlerts(_ sender:Any?){
+        let enabled = !renewalAlerts
+        UserDefaults.standard.set(enabled,forKey:renewalAlertsKey)
+        guard enabled else{return}
+        UNUserNotificationCenter.current().requestAuthorization(options:[.alert,.sound]){[weak self] allowed,_ in
+            DispatchQueue.main.async {
+                if !allowed {self?.setClipStatus("Allow Unimirror notifications in macOS System Settings")}
+            }
+        }
+    }
+    private func postRenewalNotice(_ notice:RenewalNotice){
+        guard renewalAlerts,!closing else{return}
+        let center=UNUserNotificationCenter.current()
+        // macOS requests permission on first use; a denial never changes the
+        // renewal result or causes another signing operation.
+        center.requestAuthorization(options:[.alert,.sound]){[weak self] allowed,_ in
+            guard allowed else{return}
+            DispatchQueue.main.async {
+                guard let self=self,self.renewalAlerts,!self.closing else{return}
+                let content=UNMutableNotificationContent()
+                content.title=notice.title;content.body=notice.body;content.sound = .default
+                center.add(UNNotificationRequest(identifier:"renewal-success-"+UUID().uuidString,content:content,trigger:nil)){_ in}
+            }
+        }
+    }
     @objc private func toggleExpiryAlerts(_ sender:Any?) {
         if expiryAlerts {UserDefaults.standard.set(false,forKey:"iPhoneMirror.expiryAlerts.v1");return}
         UNUserNotificationCenter.current().requestAuthorization(options:[.alert,.sound]){[weak self] allowed,_ in
@@ -1123,7 +1164,7 @@ private final class MirrorPhoneStage:NSView {
         guard (expiryAlerts || DeviceManager.hasAutoRenew),connected,!closing,!recording,!phone.playingTouches,!phone.recordingTouches,window.attachedSheet==nil else{return}
         let uptime=ProcessInfo.processInfo.systemUptime
         guard lastExpiryCheck==0 || uptime-lastExpiryCheck>=900 else{return}
-        if deviceManager==nil {deviceManager=DeviceManager()}
+        ensureDeviceManager()
         deviceManager?.autoAllowed={[weak self] in guard let self=self else{return false};return self.connected && !self.closing && !self.recording && !self.phone.playingTouches && !self.phone.recordingTouches}
         if deviceManager?.checkExpiry(completion:{[weak self] values in
             guard let self=self,self.expiryAlerts,self.connected,!self.closing else{return}
@@ -1160,6 +1201,7 @@ private final class MirrorPhoneStage:NSView {
         if menuItem.action == #selector(toggleLowLatency(_:)){menuItem.state=lowLatencyMode ? .on:.off;return true}
         if menuItem.action == #selector(toggleNativeAudio(_:)){menuItem.state=nativeAudio != nil ? .on:.off;return connected || nativeAudio != nil}
         if menuItem.action == #selector(toggleExpiryAlerts(_:)){menuItem.state=expiryAlerts ? .on:.off;return true}
+        if menuItem.action == #selector(toggleRenewalAlerts(_:)){menuItem.state=renewalAlerts ? .on:.off;return true}
         if menuItem.action == #selector(editScreenshot(_:)){return lastScreenshot != nil}
         if menuItem.action == #selector(toggleRecording(_:)){menuItem.title=recording ? (recordingStopping ? "Finishing Recording…":"Stop Screen Recording"):"Start Screen Recording";return !recordingStopping && (recording || (connected && window.attachedSheet==nil))}
         if menuItem.action == #selector(revealRecording(_:)){return lastRecording != nil}
@@ -1317,14 +1359,14 @@ private final class MirrorPhoneStage:NSView {
     }
     @objc private func showDeviceManager(_ sender:Any?) {
         guard window.attachedSheet==nil else{return}
-        if deviceManager==nil {deviceManager=DeviceManager()}
+        ensureDeviceManager()
         deviceManager?.setPerformanceConnection(connected ? api:nil)
         deviceManager?.autoAllowed={[weak self] in guard let self=self else{return false};return self.connected && !self.closing && !self.recording && !self.phone.playingTouches && !self.phone.recordingTouches}
         if deviceManager?.show(in:window) != true{setClipStatus("Device operation already running")}
     }
     @objc private func showIPAInstaller(_ sender:Any?){
         guard window.attachedSheet==nil else{return}
-        if deviceManager==nil{deviceManager=DeviceManager()}
+        ensureDeviceManager()
         deviceManager?.setPerformanceConnection(connected ? api:nil)
         deviceManager?.autoAllowed={[weak self] in guard let self=self else{return false};return self.connected && !self.closing && !self.recording && !self.phone.playingTouches && !self.phone.recordingTouches}
         if deviceManager?.show(in:window,installer:true) != true{setClipStatus("Device operation already running")}
@@ -2013,3 +2055,4 @@ private final class MirrorPhoneStage:NSView {
         #endif
     }
 }
+
