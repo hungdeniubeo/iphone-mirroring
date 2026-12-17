@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import CryptoKit
+import Darwin
 
 private struct ReleaseInfo: Decodable {
     struct Asset: Decodable {
@@ -15,19 +16,216 @@ private struct ReleaseInfo: Decodable {
     let assets: [Asset]
 }
 
+// This receipt is local integrity evidence, not publisher authentication. A
+// verified result is reveal-only: it never opens, replaces or launches a bundle.
+enum UpdateRecovery {
+    struct Identity:Codable,Equatable,Sendable {
+        let version:String
+        let executableDigest:String
+    }
+    private struct Receipt:Codable {
+        let destination:String
+        let installed:Identity
+        let previous:Identity
+    }
+    struct Backup:Equatable,Sendable {
+        let stage:URL
+        let url:URL
+        let previousVersion:String
+        let installedVersion:String
+    }
+    private static let prefix=".iPhoneMirror-update-"
+    private static let receiptName="recovery.json"
+    private static let fm=FileManager.default
+
+    private static func canonical(_ url:URL)->URL {url.standardizedFileURL.resolvingSymlinksInPath()}
+    private static func safeDirectory(_ url:URL)->Bool {
+        guard url.path==canonical(url).path,
+              let attr=try? fm.attributesOfItem(atPath:url.path) else{return false}
+        return (attr[.type] as? FileAttributeType) == .typeDirectory
+    }
+    private static func privateStage(_ stage:URL,active:URL)->Bool {
+        let name=stage.lastPathComponent
+        guard name.hasPrefix(prefix),UUID(uuidString:String(name.dropFirst(prefix.count))) != nil,
+              stage.deletingLastPathComponent().path==active.deletingLastPathComponent().path,
+              safeDirectory(stage),let attr=try? fm.attributesOfItem(atPath:stage.path),
+              let owner=attr[.ownerAccountID] as? NSNumber,owner.uint32Value==geteuid(),
+              let mode=attr[.posixPermissions] as? NSNumber,mode.intValue & 0o077==0 else{return false}
+        return true
+    }
+    private static func boundedFile(_ url:URL,limit:Int)->Data? {
+        guard url.path==canonical(url).path,let st=try? url.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey]),
+              st.isRegularFile==true,let size=st.fileSize,size>0,size<=limit,
+              let data=try? Data(contentsOf:url),data.count==size else{return nil}
+        return data
+    }
+    private static func older(_ previous:Identity,_ installed:Identity)->Bool {
+        guard let old=stableVersion(previous.version),let now=stableVersion(installed.version) else{return false}
+        return old.lexicographicallyPrecedes(now)
+    }
+    static func capture(active source:URL,stage sourceStage:URL,identity:(URL)->Identity?=bundleIdentity) {
+        let active=canonical(source),stage=sourceStage.standardizedFileURL
+        let previous=stage.appendingPathComponent("previous.app",isDirectory:true)
+        guard privateStage(stage,active:active),safeDirectory(active),safeDirectory(previous),
+              boundedFile(stage.appendingPathComponent("launch.ready"),limit:32)==Data("ready\n".utf8),
+              let installed=identity(active),let old=identity(previous),older(old,installed),
+              let data=try? JSONEncoder().encode(Receipt(destination:active.path,installed:installed,previous:old)),
+              data.count<=8192 else{return}
+        try? data.write(to:stage.appendingPathComponent(receiptName),options:.withoutOverwriting)
+    }
+    static func verifiedBackup(active source:URL,in choice:URL?=nil,identity:(URL)->Identity?=bundleIdentity)->Backup? {
+        let active=canonical(source)
+        guard safeDirectory(active),active.pathExtension=="app" else{return nil}
+        let parent=active.deletingLastPathComponent()
+        let candidates:[URL]
+        if let choice=choice {candidates=[choice.standardizedFileURL]}
+        else {
+            // Enumerate names, then rebuild absolute child URLs from the
+            // canonical parent. Foundation may return relative directory URLs.
+            let names=(try? fm.contentsOfDirectory(atPath:parent.path)) ?? []
+            let listed=names.filter{$0.hasPrefix(prefix)}.map{parent.appendingPathComponent($0,isDirectory:true)}
+            candidates=Array(listed.sorted {
+                let t0=(try? $0.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let t1=(try? $1.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return t0>t1
+            }.prefix(24))
+        }
+        var installed:Identity?
+        for stage in candidates {
+            let old=stage.appendingPathComponent("previous.app",isDirectory:true)
+            guard privateStage(stage,active:active),safeDirectory(old),
+                  let data=boundedFile(stage.appendingPathComponent(receiptName),limit:8192),
+                  boundedFile(stage.appendingPathComponent("launch.ready"),limit:32)==Data("ready\n".utf8),
+                  let receipt=try? JSONDecoder().decode(Receipt.self,from:data),receipt.destination==active.path,
+                  older(receipt.previous,receipt.installed) else{continue}
+            if installed==nil {installed=identity(active)}
+            guard let current=installed,current==receipt.installed,identity(old)==receipt.previous else{continue}
+            return Backup(stage:stage,url:old,previousVersion:receipt.previous.version,installedVersion:current.version)
+        }
+        return nil
+    }
+    #if MIRROR_UI_TESTS
+    static func smokeChecks()->[(String,Bool)] {
+        let tmp=canonical(fm.temporaryDirectory).appendingPathComponent("recovery-tests-"+UUID().uuidString,isDirectory:true)
+        defer {try? fm.removeItem(at:tmp)}
+        let active=tmp.appendingPathComponent("Unimirror.app",isDirectory:true)
+        let other=tmp.appendingPathComponent("Other.app",isDirectory:true)
+        let stage=tmp.appendingPathComponent(prefix+UUID().uuidString,isDirectory:true)
+        let unlinked=tmp.appendingPathComponent(prefix+UUID().uuidString,isDirectory:true)
+        let backup=stage.appendingPathComponent("previous.app",isDirectory:true)
+        let marker=stage.appendingPathComponent("launch.ready")
+        let receipt=stage.appendingPathComponent(receiptName)
+        let current=Identity(version:"2.2.9",executableDigest:"current")
+        let old=Identity(version:"2.2.8",executableDigest:"old")
+        func valid(_ url:URL)->Identity? {url.lastPathComponent=="previous.app" ? old:current}
+        do {
+            try fm.createDirectory(at:active,withIntermediateDirectories:true)
+            try fm.createDirectory(at:other,withIntermediateDirectories:true)
+            for folder in [stage,unlinked] {
+                try fm.createDirectory(at:folder,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+                try fm.createDirectory(at:folder.appendingPathComponent("previous.app"),withIntermediateDirectories:false)
+            }
+            let missing=verifiedBackup(active:active,identity:valid)==nil
+            capture(active:active,stage:stage,identity:valid)
+            let noAck = !fm.fileExists(atPath:receipt.path)
+            try Data("ready\n".utf8).write(to:marker)
+            capture(active:active,stage:stage,identity:valid)
+            let linked=verifiedBackup(active:active,identity:valid)
+            let anyOther=verifiedBackup(active:other,identity:valid)==nil
+            let changed=verifiedBackup(active:active,identity:{url in
+                url.path==backup.path ? Identity(version:old.version,executableDigest:"tampered"):current
+            })==nil
+            try fm.setAttributes([.posixPermissions:0o755],ofItemAtPath:stage.path)
+            let publicStage=verifiedBackup(active:active,in:stage,identity:valid)==nil
+            try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:stage.path)
+            let moved=stage.appendingPathComponent("real-backup",isDirectory:true)
+            try fm.moveItem(at:backup,to:moved)
+            try fm.createSymbolicLink(at:backup,withDestinationURL:moved)
+            let linkRejected=verifiedBackup(active:active,in:stage,identity:valid)==nil
+            try fm.removeItem(at:backup);try fm.moveItem(at:moved,to:backup)
+            try Data(repeating:0x20,count:9000).write(to:receipt)
+            let huge=verifiedBackup(active:active,in:stage,identity:valid)==nil
+            return [("recovery-legacy-unlinked",missing),("recovery-requires-observed-launch",noAck),
+                    ("recovery-finds-linked-previous",linked?.previousVersion=="2.2.8" && linked?.url.path==backup.path),
+                    ("recovery-bound-to-app-copy",anyOther),("recovery-checks-prior-identity-again",changed),
+                    ("recovery-rejects-public-stage",publicStage),("recovery-rejects-symlink-backup",linkRejected),
+                    ("recovery-bounds-receipt-size",huge),("recovery-never-moves-current-bundle",safeDirectory(active))]
+        } catch {return [("recovery-fixture",false)]}
+    }
+    #endif
+
+    static func bundleIdentity(_ url:URL)->Identity? {
+        #if arch(arm64)
+        let arch="arm64", cpu=CPU_TYPE_ARM64
+        #else
+        let arch="x86_64", cpu=CPU_TYPE_X86_64
+        #endif
+        guard let bundle=Bundle(url:url),bundle.bundleIdentifier=="local.iphonemirror.unified",
+              let version=bundle.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String,
+              stableVersion(version) != nil,
+              bundle.object(forInfoDictionaryKey:"MirrorBuildArchitecture") as? String==arch,
+              bundle.executableArchitectures?.contains(NSNumber(value:cpu))==true,
+              let executable=bundle.executableURL,let data=boundedFile(executable,limit:80_000_000),
+              executable.path.hasPrefix(url.path+"/"),fm.isExecutableFile(atPath:executable.path),
+              let files=fm.enumerator(at:url,includingPropertiesForKeys:[.isSymbolicLinkKey]) else{return nil}
+        for case let file as URL in files {
+            if (try? file.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink)==true,
+               !canonical(file).path.hasPrefix(url.path+"/"){return nil}
+        }
+        do {
+            try ReleaseUpdater.command("/usr/bin/codesign",["--verify","--deep","--strict",url.path])
+        } catch {return nil}
+        let digest=SHA256.hash(data:data).map{String(format:"%02x",$0)}.joined()
+        return Identity(version:version,executableDigest:digest)
+    }
+}
+
 // Only numbered stable releases from this repository can replace the app.
 // SHA-256 and codesign check integrity. Ad-hoc signing is not Developer ID.
 @MainActor final class ReleaseUpdater {
     private weak var window: NSWindow?
     private var busy = false
+    private var findingRecovery = false
     var isCheckingOrInstalling: Bool { busy }
     var onState: ((String, Bool) -> Void)?
     var canInstall: () -> Bool = {true}
     private static let repository = "hungdeniubeo/iphone-mirroring"
     init(window: NSWindow) { self.window = window }
 
+    func showRecovery() {
+        guard !busy,!findingRecovery,window?.attachedSheet==nil else{return}
+        findingRecovery=true
+        let app=Bundle.main.bundleURL
+        Task { [weak self] in
+            let backup=await Task.detached(priority:.utility){UpdateRecovery.verifiedBackup(active:app)}.value
+            guard let self=self else{return}
+            self.findingRecovery=false
+            guard !self.busy,self.window?.attachedSheet==nil else{return}
+            let alert=NSAlert();alert.messageText="Update Recovery"
+            if let backup=backup {
+                alert.informativeText="Installed: v\(backup.installedVersion)\nVerified previous copy: v\(backup.previousVersion)\n\nShow the saved app bundle in Finder. This does not launch or restore it, change your settings, or touch iPhone data."
+            }else {
+                alert.informativeText="No verified previous copy is linked to this installation. A backup folder alone is not enough to identify a safe previous version. If an older update left a manual backup, this screen does not modify it."
+            }
+            alert.addButton(withTitle:"Done")
+            if let backup=backup {
+                alert.addButton(withTitle:"Show Backup in Finder")
+                if await self.sheet(alert) == .alertSecondButtonReturn {
+                    self.findingRecovery=true
+                    let current=await Task.detached(priority:.utility){UpdateRecovery.verifiedBackup(active:app,in:backup.stage)}.value
+                    self.findingRecovery=false
+                    guard !self.busy,let current=current,current.url.path==backup.url.path,
+                          current.previousVersion==backup.previousVersion,current.installedVersion==backup.installedVersion else {
+                        self.notice("Backup not available","The saved copy changed or could not be verified. Nothing was opened.");return
+                    }
+                    NSWorkspace.shared.activateFileViewerSelecting([backup.url])
+                }
+            }else { _ = await self.sheet(alert) }
+        }
+    }
+
     func check() {
-        guard !busy else { return }
+        guard !busy,!findingRecovery else { return }
         busy = true; onState?("Checking…", false)
         Task { [weak self] in
             guard let self = self else { return }
@@ -117,7 +315,7 @@ private struct ReleaseInfo: Decodable {
         if let window = window { alert.beginSheetModal(for: window, completionHandler: nil) }
         else { _ = alert.runModal() }
     }
-    nonisolated private static func command(_ tool: String, _ arguments: [String]) throws {
+    nonisolated fileprivate static func command(_ tool: String, _ arguments: [String]) throws {
         let p = Process(); p.executableURL = URL(fileURLWithPath: tool); p.arguments = arguments
         let sink = FileHandle.nullDevice; p.standardOutput = sink; p.standardError = sink
         let finished=DispatchSemaphore(value:0)

@@ -749,13 +749,18 @@ private final class MirrorPhoneStage:NSView {
               fm.fileExists(atPath:stage.appendingPathComponent("previous.app").path),
               !fm.fileExists(atPath:marker.path) else{return}
         // This confirms native UI startup only, not USB connectivity or app signing.
-        try? Data("ready\n".utf8).write(to:marker,options:.withoutOverwriting)
+        do {
+            try Data("ready\n".utf8).write(to:marker,options:.withoutOverwriting)
+            let active=Bundle.main.bundleURL
+            Task.detached(priority:.utility){UpdateRecovery.capture(active:active,stage:stage)}
+        } catch {return}
     }
     private func makeMenu() {
         let main=NSMenu();let appItem=NSMenuItem();main.addItem(appItem)
         let appMenu=NSMenu(title:"Unimirror")
         appMenu.addItem(NSMenuItem(title:"About Unimirror",action:#selector(NSApplication.orderFrontStandardAboutPanel(_:)),keyEquivalent:""))
         let update=NSMenuItem(title:"Check for Updates…",action:#selector(checkUpdate(_:)),keyEquivalent:"");update.target=self;appMenu.addItem(update)
+        appMenu.addItem(actionItem("Update Recovery…",#selector(showUpdateRecovery(_:))))
         appMenu.addItem(actionItem("Keyboard Shortcuts…",#selector(editShortcuts(_:))))
         appMenu.addItem(actionItem("Keep Auto Renew Running in Background",#selector(toggleBackgroundRenewal(_:))))
         appMenu.addItem(actionItem("Start with Main Window Hidden",#selector(toggleStartHidden(_:))))
@@ -1633,14 +1638,20 @@ private final class MirrorPhoneStage:NSView {
             }else if result == .alertThirdButtonReturn {self.showLog(nil)}
         }
     }
-    @objc private func checkUpdate(_ sender:Any?) {
-        guard deviceManager?.isDeviceOperationRunning != true,!recording,!recordingStopping else{return}
+    private func ensureUpdater() {
         if updater == nil {
             updater=ReleaseUpdater(window:window)
             updater?.canInstall={[weak self] in guard let self=self else{return false};return self.deviceManager?.isDeviceOperationRunning != true && !self.recording && !self.recordingStopping && !self.phone.playingTouches && !self.phone.recordingTouches}
             updater?.onState={[weak self] text,enabled in self?.updateButton.title=text;self?.updateButton.isEnabled=enabled}
         }
-        updater?.check()
+    }
+    @objc private func checkUpdate(_ sender:Any?) {
+        guard deviceManager?.isDeviceOperationRunning != true,!recording,!recordingStopping,window.attachedSheet==nil else{return}
+        ensureUpdater();updater?.check()
+    }
+    @objc private func showUpdateRecovery(_ sender:Any?) {
+        guard window.attachedSheet==nil,!closing else{return}
+        ensureUpdater();updater?.showRecovery()
     }
     @objc private func showDeviceManager(_ sender:Any?) {
         guard window.attachedSheet==nil else{return}
@@ -2054,6 +2065,12 @@ private final class MirrorPhoneStage:NSView {
             else{failed+=1;print("FAIL ui/\(name)")}
         }
         test("one-window",phone.window === window)
+        test("app-menu-update-recovery",NSApp.mainMenu?.items.first?.submenu?.items.contains{$0.action == #selector(showUpdateRecovery(_:))}==true)
+        for (name,passed) in UpdateRecovery.smokeChecks() {test(name,passed)}
+        if let path=ProcessInfo.processInfo.environment["MIRROR_RECOVERY_IDENTITY_FIXTURE"] {
+            let url=URL(fileURLWithPath:path).resolvingSymlinksInPath()
+            test("recovery-recognizes-actual-signed-app",UpdateRecovery.bundleIdentity(url)?.version=="2.2.8")
+        }
         let diagnostics=diagnosticsTimelineView(["+0.0s  iPhone not visible on USB","+0.5s  Controls ready"])
         let diagnosticsText=diagnostics.documentView as? NSTextView
         test("diagnostics-timeline-selectable-not-editable",diagnosticsText?.isSelectable==true && diagnosticsText?.isEditable==false)

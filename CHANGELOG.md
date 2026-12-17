@@ -1,3 +1,8 @@
+# 2.2.9
+
+- Add an Update Recovery view to identify a verified previous copy linked to this installation.
+- Show the saved bundle in Finder without restoring or opening it. Old unlinked folders are not selected and are not removed.
+
 # 2.2.8
 
 - Browse Renewal History in a searchable native window with outcome filters and clear previous-versus-verified expiry details.

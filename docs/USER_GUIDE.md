@@ -146,6 +146,8 @@ Open **View → Stream Diagnostics** after an interruption. The recent timeline 
 
 Click **Update** to check this repository's latest stable Release. If a newer matching build exists, approve **Download & Install**. The updater checks the release asset's SHA-256 digest, bundle identifier, version, architecture metadata and macOS code signature before replacing the app and relaunching it. The previous bundle and installer log are retained in a hidden `.iPhoneMirror-update-*` folder beside the app for manual rollback. Remove old backups only after verifying the new version. Install the app in a writable location; app translocation or a read-only disk image will prevent self-updates.
 
+After updating into v2.2.9 or later, open **Unimirror → Update Recovery…** to see a verified previous copy linked to this exact installation. **Show Backup in Finder** reveals the bundle only; it does not restore or launch it. Older unlinked backup folders remain available for manual inspection and are not modified.
+
 The updater trusts GitHub HTTPS and this repository's release metadata. SHA-256 is an integrity check, not proof of publisher identity; ad-hoc signatures are not a substitute for Developer ID signing, notarization or a dedicated signed update feed. No automatic installation from arbitrary Git commits or dependency upgrades. New versions must be published as releases.
 
 ## Design
