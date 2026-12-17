@@ -1,3 +1,11 @@
+# 2.2.2
+
+- Add initial per-bundle provisioning and signing support for recognized embedded iOS apps (.app) and app extensions (.appex), retaining their binaries and resources instead of rejecting the whole package.
+- Obtain and validate an authorized Apple Development profile for each embedded bundle, enforce the same signing identity and team, and verify each signature before signing the parent application.
+- On IPA-based renewal, reject embedded profiles whose expiration has not advanced beyond the previous app expiry. Reject malformed embedded bundle metadata with a clear error.
+- Add regression coverage for valid and malformed extensions, distinct provisioning profiles, signing order, preserving extension resources, and rejecting insufficient renewal expiry. Existing unsupported bundle types and unauthorized capabilities remain fail-closed.
+- Real iPhone installation, extension functionality and renewal still require physical-device validation with matching Apple-issued profiles. No IPA or iPhone data is included in this release.
+
 # 2.2.1
 
 - Correct the legacy in-place update: on launch, safely migrate the exact `iPhoneMirror Unified.app` filename to `Unimirror.app` if the sibling destination is free, before starting USB or automatic renewal. Keep the bundle identifier, preferences, IPA Library and signing records; never overwrite an existing app or symlink. Keep the existing update backup. If the immediate relaunch fails, attempt to restore the original path.

@@ -118,9 +118,62 @@ class SigningFiles(unittest.IsolatedAsyncioTestCase):
     async def test_extract_main(self):
         app,info=await dt.extract_for_signing(ipa(self.source),self.work,BUNDLE)
         self.assertEqual(info['CFBundleIdentifier'],BUNDLE);self.assertEqual(dt.code_to_sign(app,info),[])
-    async def test_extension_rejected(self):
+    async def test_malformed_extension_rejected(self):
         app,info=await dt.extract_for_signing(ipa(self.source,extras=[('Payload/Demo.app/PlugIns/Ext.appex/Info.plist',b'fixture')]),self.work,BUNDLE)
-        with self.assertRaisesRegex(dt.DeviceError,'extensions'):dt.code_to_sign(app,info)
+        with self.assertRaisesRegex(dt.DeviceError,'Invalid embedded app or extension Info.plist'):dt.code_to_sign(app,info)
+    async def test_valid_embedded_extension_signed_with_own_profile(self):
+        child=BUNDLE+'.extension'
+        base='Payload/Demo.app/PlugIns/Ext.appex/'
+        ipa(self.source,extras=[
+            (base+'Info.plist',plistlib.dumps({'CFBundleIdentifier':child,'CFBundleExecutable':'Ext'})),
+            (base+'Ext',macho()),(base+'resource.txt',b'keep extension resource')])
+        original=self.source.read_bytes()
+        main_profile=self.root/'main.mobileprovision';main_profile.write_bytes(b'main profile')
+        child_profile=self.root/'child.mobileprovision';child_profile.write_bytes(b'child profile')
+        expiry=(datetime.now(timezone.utc)+timedelta(days=7)).replace(tzinfo=None)
+        main_grants=profile(ExpirationDate=expiry)
+        child_grants=profile(ExpirationDate=expiry)
+        child_grants['Entitlements']['application-identifier']=TEAM+'.'+child
+        output=self.root/'signed.ipa'
+        args=argparse.Namespace(path=str(self.source),profile=str(main_profile),output=str(output),
+                                new_bundle=BUNDLE,bundle=BUNDLE,allow_reduced=False)
+        signed={}; order=[]
+        async def apple(tool,*a,**kwargs):
+            if a[0]=='cms':
+                return plistlib.dumps(child_grants if pathlib.Path(a[-1]).read_bytes()==b'child profile' else main_grants)
+            if a[0]=='find-identity':return f'1) {IDENTITY} "Apple Development: Test"'.encode()
+            path=pathlib.Path(a[-1])
+            if a[0]=='--display':
+                return plistlib.dumps(signed[path]) if path in signed else b''
+            if a[0]=='--force':
+                signed[path]=plistlib.loads(pathlib.Path(a[a.index('--entitlements')+1]).read_bytes())
+                order.append(path.name)
+                (path/'_CodeSignature').mkdir()
+                (path/'_CodeSignature/CodeResources').write_bytes(b'fixture signature')
+                return b''
+            if a[0]=='--verify':return b''
+            raise AssertionError(a)
+        with patch.object(dt.sys,'platform','darwin'),patch.object(dt,'apple_tool',side_effect=apple),patch.object(dt,'emit'),patch.object(dt,'matching_cached_profile',new=AsyncMock(return_value=child_profile)) as cached:
+            await dt.sign_ipa(args,'DEVICE-A')
+        self.assertEqual(order,['Ext.appex','Demo.app'])
+        self.assertEqual(cached.call_args.args[:3],(child,TEAM,'DEVICE-A'))
+        self.assertEqual(self.source.read_bytes(),original)
+        self.assertEqual(next(v for p,v in signed.items() if p.name=='Ext.appex')['application-identifier'],TEAM+'.'+child)
+        with zipfile.ZipFile(output) as z:
+            self.assertEqual(z.read(base+'embedded.mobileprovision'),b'child profile')
+            self.assertEqual(z.read(base+'resource.txt'),b'keep extension resource')
+            self.assertEqual(plistlib.loads(z.read(base+'Info.plist'))['CFBundleIdentifier'],child)
+        # An unexpired child profile still cannot serve a requested renewal if
+        # its expiration does not advance beyond the old main app expiry.
+        args.output=str(self.root/'stale-child.ipa')
+        args.renew_after=(datetime.now(timezone.utc)+timedelta(days=6)).timestamp()
+        args.renew_identifier=IDENTIFIER
+        child_grants['ExpirationDate']=(datetime.now(timezone.utc)+timedelta(days=5)).replace(tzinfo=None)
+        with patch.object(dt.sys,'platform','darwin'),patch.object(dt,'apple_tool',side_effect=apple),patch.object(dt,'emit'),patch.object(dt,'matching_cached_profile',new=AsyncMock(return_value=child_profile)) as cached:
+            with self.assertRaisesRegex(dt.DeviceError,'Embedded profile did not extend'):
+                await dt.sign_ipa(args,'DEVICE-A',preferred_identity=IDENTITY)
+        self.assertEqual(cached.call_args.kwargs['newer_than'],args.renew_after)
+        self.assertFalse(pathlib.Path(args.output).exists())
     async def test_symlink_rejected(self):
         link=zipfile.ZipInfo('Payload/Demo.app/link');link.create_system=3;link.external_attr=(stat.S_IFLNK|0o777)<<16
         with self.assertRaisesRegex(dt.DeviceError,'linked archive'):await dt.extract_for_signing(ipa(self.source,extras=[(link,b'/tmp/outside')]),self.work,BUNDLE)
@@ -173,3 +226,4 @@ class SigningFiles(unittest.IsolatedAsyncioTestCase):
     async def test_unsupported_platform(self):
         with patch.object(dt.sys,'platform','linux'),self.assertRaisesRegex(dt.DeviceError,'requires macOS'):
             await dt.sign_ipa(argparse.Namespace(), 'DEVICE-A')
+
