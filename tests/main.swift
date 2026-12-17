@@ -761,6 +761,29 @@ test("ipa-rename/preserves-bytes-and-library") {
     catch IPARename.Failure.managedArchive {}
     try expect((try? Data(contentsOf:managed))==data,"managed bytes unchanged")
 }
+test("stream-diagnostics/staged-connection-and-privacy") {
+    var timeline=StreamDiagnosticTimeline()
+    timeline.record(.usbAbsent,at:100)
+    timeline.record(.usbAbsent,at:101)
+    timeline.record(.usbSeen,at:102)
+    timeline.record(.videoReady,at:104)
+    timeline.record(.controlsReady,at:105)
+    timeline.record(.mediaRecovery,at:109)
+    timeline.record(.controlsReady,at:110)
+    try expect(timeline.entries.count==6,"coalesce adjacent duplicate polls")
+    try expect(timeline.entries[1].sinceLoss==2 && timeline.entries[3].sinceLoss==5 && timeline.entries.last?.sinceLoss==1,"measure USB, controls and new recovery independently")
+    try expect(StreamDiagnosticTimeline.Event(phase:"/Users/example/secret")==nil,"ignore unknown/private phase values")
+    let report=timeline.report(version:"2.2.7",recoveries:2,restarts:1)
+    try expect(report.contains("2.2.7") && report.contains("Fresh video received") && report.contains("5.0s into recovery"),"copy structured relative events")
+    try expect(!timeline.report(version:"/Users/example/secret",recoveries:0,restarts:0).contains("secret"),"drop non-version data")
+}
+test("stream-diagnostics/empty-and-bounded") {
+    var timeline=StreamDiagnosticTimeline()
+    try expect(timeline.report(version:"",recoveries:0,restarts:0).contains("No stream activity"),"helpful empty report")
+    for i in 0..<80 {timeline.record(i.isMultiple(of:2) ? .interrupted:.controlsReady,at:Double(i))}
+    try expect(timeline.entries.count==StreamDiagnosticTimeline.capacity && timeline.entries.last?.elapsed==79,"bounded report retains recent events")
+}
+
 test("usb-recovery/stale-session-status-fence") {
     let old="old",new="new"
     try expect(WarmRecoveryGate.blocksStatus(lostSession:old,acknowledged:false,nextSession:old,nextState:"stream"),"never reattach during requested recovery")

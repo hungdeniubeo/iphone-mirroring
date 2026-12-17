@@ -592,7 +592,7 @@ async def listen_usb_detach(serial, on_detach, create=None):
 async def watch_usb_events(server, serial, status_file):
     while not server._device_disconnected.is_set():
         try:
-            await listen_usb_detach(serial, lambda: mark_tunnel_lost(server, status_file))
+            await listen_usb_detach(serial, lambda: mark_tunnel_lost(server, status_file, phase="usb-absent"))
         except Exception as exc:
             LOG.debug('USB event listener unavailable (%s); polling remains active', type(exc).__name__)
         if not server._device_disconnected.is_set():
@@ -623,15 +623,15 @@ async def poll_usb_presence(server, presence, status_file, scan, interval):
                 serials = None
             if presence.absent(serials):
                 LOG.warning('USB device absent in two successful scans; ending stale session')
-                mark_tunnel_lost(server, status_file)
+                mark_tunnel_lost(server, status_file, phase="usb-absent")
                 break
         try:
             await asyncio.wait_for(server._device_disconnected.wait(), timeout=interval)
         except TimeoutError:
             pass
     # Upstream may set the event without going through our loss handler.
-    setup_status(status_file, 'usb-lost', 'USB connection lost. Reconnecting automatically...',
-                 session=getattr(server, '_native_epoch', None))
+    setup_status(status_file, 'usb-lost', getattr(server,'_native_loss_reason','USB session interrupted')+'. Reconnecting automatically...',
+                 session=getattr(server, '_native_epoch', None), phase=getattr(server,'_native_loss_phase','interrupted'))
     LOG.info('USB session lost; automatic recovery requested')
 
 
@@ -719,13 +719,14 @@ class TunnelLossHandler(logging.Handler):
             self.loop.call_soon_threadsafe(self.callback)
 
 
-def mark_tunnel_lost(server, status_file, reason="USB connection lost"):
+def mark_tunnel_lost(server, status_file, reason="USB session interrupted", phase="interrupted"):
     if server._device_disconnected.is_set():
         return
     server._device_disconnected.set()
     server._native_loss_reason=reason
+    server._native_loss_phase=phase
     setup_status(status_file, 'usb-lost', reason+'. Reconnecting automatically...',
-                 session=getattr(server, '_native_epoch', None))
+                 session=getattr(server, '_native_epoch', None), phase=phase)
     with contextlib.suppress(Exception):
         server._broadcast_device_silent(True)
 
@@ -749,7 +750,7 @@ async def watch_native_recovery(server, status_file, interval=RECOVERY_REQUEST_I
             # Release the old device media observation during orderly cleanup.
             server._native_recovery_requested = True
             LOG.info('Native viewer requested fresh media/tunnel session')
-            mark_tunnel_lost(server, status_file,'Media session recovery requested')
+            mark_tunnel_lost(server, status_file,'Media session recovery requested',phase='media-recovery')
             return
         try:
             await asyncio.wait_for(server._device_disconnected.wait(), timeout=interval)
@@ -1026,7 +1027,7 @@ def install_patch(module, token, port, parent=0, status_file=None, warm=False):
             # Report a real upstream disconnect even if teardown won the race.
             if status_file and self._device_disconnected.is_set():
                 setup_status(status_file, 'usb-lost', getattr(self,'_native_loss_reason','USB session interrupted')+'. Reconnecting automatically...',
-                             session=getattr(self, '_native_epoch', None))
+                             session=getattr(self, '_native_epoch', None), phase=getattr(self,'_native_loss_phase','interrupted'))
             for worker in (task, usb_task, recovery_task):
                 if worker:
                     worker.cancel()
@@ -1051,7 +1052,7 @@ def install_patch(module, token, port, parent=0, status_file=None, warm=False):
         cls._ensure_fresh_stream = fresh
 
 
-def setup_status(path, state, message, port=None, session=None):
+def setup_status(path, state, message, port=None, session=None, phase=None):
     """Private status channel to the parent app; never includes a device ID."""
     if not path:
         return
@@ -1063,6 +1064,8 @@ def setup_status(path, state, message, port=None, session=None):
             payload['port'] = port
         if session is not None:
             payload['session'] = session
+        if phase is not None:
+            payload['phase'] = phase
         temporary.write_text(json.dumps(payload), encoding='utf-8')
         os.chmod(temporary, 0o600)
         os.replace(temporary, dest)
@@ -1176,16 +1179,19 @@ async def select_usb(status_file=None, expected=None, scan=None, interval=USB_DI
                     LOG.info('Selected USB iPhone confirmed in consecutive scans')
                     return serial
                 message = 'USB detected; checking connection stability.'
+                phase = 'usb-seen'
             else:
+                phase = 'usb-absent' if expected_key is not None else None
                 candidate, consecutive = None, 0
                 message = ('Waiting for the previously selected USB iPhone. USB devices visible: %d; target absent.' % len(groups) if expected
                            else 'Connect and trust exactly one USB iPhone; found %d.' % len(groups))
         except Exception as exc:
+            phase = None
             candidate, consecutive = None, 0
             message = 'Waiting for USB service (%s)' % type(exc).__name__
         if message != last:
             print(message, flush=True)
-            setup_status(status_file, 'waiting', 'Waiting for iPhone. ' + message)
+            setup_status(status_file, 'waiting', 'Waiting for iPhone. ' + message, phase=phase)
             last = message
         await asyncio.sleep(interval)
 
@@ -1305,7 +1311,7 @@ async def run_warm_sessions(args, server_class, udid, stop, make_tunnel=usb_tunn
     rapid_losses = 0
     while not stop.is_set():
         epoch = uuid.uuid4().hex
-        setup_status(args.status_file, 'starting', 'Connecting USB iPhone...', session=epoch)
+        setup_status(args.status_file, 'starting', 'Connecting USB iPhone...', session=epoch, phase='usb-stable')
         tunnel = make_tunnel(udid)
         server = None
         lost = False
@@ -1322,7 +1328,7 @@ async def run_warm_sessions(args, server_class, udid, stop, make_tunnel=usb_tunn
             open_failures = 0
             if stop.is_set():
                 return 0
-            setup_status(args.status_file, 'starting', 'USB tunnel ready. Starting video...', session=epoch)
+            setup_status(args.status_file, 'starting', 'USB tunnel ready. Starting video...', session=epoch, phase='tunnel-ready')
             server = server_class(rsd, bind='127.0.0.1', http_port=args.port or 8766,
                                   audio_default_on=False, motion_idr=False, rctl_enabled=args.rctl)
             server._native_epoch = epoch
@@ -1368,7 +1374,7 @@ async def run_warm_sessions(args, server_class, udid, stop, make_tunnel=usb_tunn
             return 0
         if not lost:
             return WARM_FALLBACK
-        setup_status(args.status_file, 'usb-lost', getattr(server,'_native_loss_reason','USB session interrupted')+'. Reconnecting automatically...', session=epoch)
+        setup_status(args.status_file, 'usb-lost', getattr(server,'_native_loss_reason','USB session interrupted')+'. Reconnecting automatically...', session=epoch, phase=getattr(server,'_native_loss_phase','interrupted'))
         if not await wait_resume_permission(args, epoch, stop):
             return 0
         # Publish even when the same phone is already present; the viewer can

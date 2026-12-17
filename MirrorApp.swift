@@ -598,7 +598,8 @@ private final class MirrorPhoneStage:NSView {
     private let shortcutPreference="iPhoneMirror.shortcuts.v1"
     private var nativeAudio:NativeAudio?, audioEpoch=0,lowLatencyMode=false
     private var chromeViews=[NSView](), normalStageConstraints=[NSLayoutConstraint](), miniStageConstraints=[NSLayoutConstraint]()
-    private struct SetupStatus:Decodable {let state:String;let message:String;let port:Int?;let session:String?}
+    private struct SetupStatus:Decodable {let state:String;let message:String;let port:Int?;let session:String?;let phase:String?}
+    private var diagnosticTimeline=StreamDiagnosticTimeline()
     private var setupDirectory:URL?, setupTimer:Timer?, lastSetup:SetupStatus?
     private var restartRequested=false,restartImmediate=false
     private var bridgeRecovery=USBRecoveryBudget(),restartWork:DispatchWorkItem?
@@ -1580,12 +1581,50 @@ private final class MirrorPhoneStage:NSView {
         window.setFrameOrigin(frame.origin)
         window.makeFirstResponder(phone)
     }
+    private func recordDiagnostic(_ event:StreamDiagnosticTimeline.Event) {
+        diagnosticTimeline.record(event,at:ProcessInfo.processInfo.systemUptime)
+    }
+    private func diagnosticsTimelineView(_ lines:[String])->NSScrollView {
+        let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:500,height:176))
+        scroll.borderType = .bezelBorder
+        scroll.hasVerticalScroller=true
+        let text=NSTextView(frame:scroll.contentView.bounds)
+        text.isEditable=false;text.isSelectable=true
+        text.font = .monospacedSystemFont(ofSize:11,weight:.regular)
+        text.textColor = .labelColor;text.backgroundColor = .textBackgroundColor
+        text.textContainerInset=NSSize(width:8,height:8)
+        text.isVerticallyResizable=true;text.isHorizontallyResizable=false
+        text.autoresizingMask=[.width]
+        text.textContainer?.containerSize=NSSize(width:scroll.contentSize.width,height:CGFloat.greatestFiniteMagnitude)
+        text.textContainer?.widthTracksTextView=true
+        text.setAccessibilityLabel("Recent stream events")
+        text.string=lines.isEmpty ? "No stream activity yet. Connect a trusted iPhone by USB." : lines.joined(separator:"\n")
+        scroll.documentView=text
+        if !lines.isEmpty {text.scrollRangeToVisible(NSRange(location:(text.string as NSString).length,length:0))}
+        return scroll
+    }
     @objc private func showDiagnostics(_ sender:Any?) {
-        let alert=NSAlert();alert.messageText="Stream diagnostics"
-        alert.informativeText=(statsLabel.toolTip ?? statsLabel.stringValue)+"\n\nStream recovery requests: \(streamRecoveryCount)\nBridge restarts: \(bridgeRestartCount)\nLast recovery: \(lastRecoveryReason)"
-        if let ms=lastReconnectMs {alert.informativeText += String(format:"\nLast warm reconnect (tunnel start to live controls): %.0f ms",ms)}
-        alert.addButton(withTitle:"Done");alert.addButton(withTitle:"Open Log")
-        alert.beginSheetModal(for:window){[weak self] result in if result == .alertSecondButtonReturn{self?.showLog(nil)}}
+        guard window.attachedSheet==nil else{return}
+        let alert=NSAlert();alert.messageText="Stream Diagnostics"
+        let state=connected ? "Video and controls ready" : (diagnosticTimeline.entries.last?.event.rawValue ?? "Waiting for iPhone")
+        alert.informativeText=state+"\nRecovery requests: \(streamRecoveryCount) · Bridge restarts: \(bridgeRestartCount)"
+        if let ms=lastReconnectMs {
+            alert.informativeText += String(format:"\nLast warm tunnel start → controls: %.0f ms",ms)
+        }
+        if stats != nil {alert.informativeText += "\n"+statsLabel.stringValue}
+        alert.accessoryView=diagnosticsTimelineView(diagnosticTimeline.lines())
+        alert.addButton(withTitle:"Done")
+        alert.addButton(withTitle:"Copy Report")
+        let log=alert.addButton(withTitle:"Open Bridge Log");log.isEnabled=logURL != nil
+        alert.beginSheetModal(for:window){[weak self] result in
+            guard let self=self else{return}
+            if result == .alertSecondButtonReturn {
+                let report=self.diagnosticTimeline.report(version:UnimirrorBrand.version,recoveries:self.streamRecoveryCount,restarts:self.bridgeRestartCount)
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(report,forType:.string)
+                self.setClipStatus("Stream Diagnostics report copied")
+            }else if result == .alertThirdButtonReturn {self.showLog(nil)}
+        }
     }
     @objc private func checkUpdate(_ sender:Any?) {
         guard deviceManager?.isDeviceOperationRunning != true,!recording,!recordingStopping else{return}
@@ -1672,10 +1711,13 @@ private final class MirrorPhoneStage:NSView {
             }
             return
         }
-        let changed=lastSetup?.state != next.state || lastSetup?.message != next.message || lastSetup?.port != next.port || lastSetup?.session != next.session
+        let changed=lastSetup?.state != next.state || lastSetup?.message != next.message || lastSetup?.port != next.port || lastSetup?.session != next.session || lastSetup?.phase != next.phase
         lastSetup=next
         if next.state=="usb-lost" {
-            if changed {lastRecoveryReason=next.message}
+            if changed {
+                lastRecoveryReason=next.message
+                recordDiagnostic(StreamDiagnosticTimeline.Event(phase:next.phase) ?? .interrupted)
+            }
             if bridgeWarmMode,let session=next.session,validSession(session) {
                 beginWarmLoss(session)
                 // Fence all old input before allowing Python to open the next
@@ -1710,6 +1752,8 @@ private final class MirrorPhoneStage:NSView {
             }
             return
         }
+        if let event=StreamDiagnosticTimeline.Event(phase:next.phase) {recordDiagnostic(event)}
+        if next.state=="blocked" {recordDiagnostic(.setupBlocked)}
         warmLossSession=nil;warmLossAt=nil;warmAckAt=nil
         warmStartAt=bridgeWarmMode && next.state=="starting" ? ProcessInfo.processInfo.systemUptime:nil
         if let start=warmStartAt,holdLastFrame,reconnectStartAt==nil {reconnectStartAt=start}
@@ -1747,6 +1791,7 @@ private final class MirrorPhoneStage:NSView {
     private func establishInput(_ text:String,generation:Int) {
         if connected {setStatus(text,ready:true);return}
         guard inputHandshakeTask==nil,let api=api else{return}
+        recordDiagnostic(.videoReady)
         setStatus("Connecting iPhone controls…");setLiveActivity(true)
         let epoch=inputHandshakeEpoch
         let body=Data("{\"op\":\"release-all\"}".utf8)
@@ -1759,6 +1804,7 @@ private final class MirrorPhoneStage:NSView {
                 switch result {
                 case .success:
                     self.connected=true;self.bridgeRecovery.ready(at:ProcessInfo.processInfo.systemUptime)
+                    self.recordDiagnostic(.controlsReady)
                     if let start=self.reconnectStartAt {self.lastReconnectMs=(ProcessInfo.processInfo.systemUptime-start)*1000;self.reconnectStartAt=nil}
                     self.pump.ready=true;self.setStatus(text,ready:true);self.setControls(true);self.clipboard.setConnected(true)
                     if self.window.attachedSheet==nil {self.window.makeFirstResponder(self.phone)}
@@ -1809,7 +1855,7 @@ private final class MirrorPhoneStage:NSView {
     }
     private func requestBridgeRestart(_ reason:String,manual:Bool=false,confirmedLoss:Bool=false) {
         guard !closing,!restartRequested else{return}
-        lastRecoveryReason=reason;bridgeRestartCount+=1
+        lastRecoveryReason=reason;bridgeRestartCount+=1;recordDiagnostic(.bridgeRestart)
         restartManual=manual
         reconnectStartAt=nil
         if manual {bridgeRecovery=USBRecoveryBudget();legacyFallback=false;expectedUSBTarget=nil;holdLastFrame=false}
@@ -1879,7 +1925,10 @@ private final class MirrorPhoneStage:NSView {
             if requested && immediate {self.launchBridge()}
             else if proc.terminationStatus==42 && !requested {self.setStatus(setup?.message ?? "Developer Disk Image setup failed. Click Reconnect after checking the iPhone.")}
             else {
-                if !requested {self.bridgeRestartCount+=1;self.lastRecoveryReason="USB bridge exited (\(proc.terminationStatus))"}
+                if !requested {
+                    self.bridgeRestartCount+=1;self.lastRecoveryReason="USB bridge exited (\(proc.terminationStatus))"
+                    self.recordDiagnostic(.bridgeRestart)
+                }
                 self.scheduleBridgeRestart()
             }
         }}
@@ -1908,13 +1957,14 @@ private final class MirrorPhoneStage:NSView {
         }
         stream.onRecovery={[weak self] reason in
             guard let self=self,self.bridgeGeneration==g,self.clientGeneration==c,!self.closing,!self.restartRequested else{return}
-            self.streamRecoveryCount+=1;self.lastRecoveryReason=reason
+            self.streamRecoveryCount+=1;self.lastRecoveryReason=reason;self.recordDiagnostic(.mediaRecovery)
         }
         stream.onBridgeRecovery={[weak self] reason in
             guard let self=self,self.bridgeGeneration==g,self.clientGeneration==c,!self.closing,!self.restartRequested else{return}
             if self.bridgeWarmMode,let session=self.activeSession,self.validSession(session) {
                 // A dead media session needs a fresh tunnel even if the cable
                 // never moved. The bridge will acknowledge the same epoch.
+                self.recordDiagnostic(.mediaRecovery)
                 self.beginWarmLoss(session,reason:reason);self.pollSetup(g)
             }else{self.requestBridgeRestart(reason,confirmedLoss:true)}
         }
@@ -1997,6 +2047,10 @@ private final class MirrorPhoneStage:NSView {
             else{failed+=1;print("FAIL ui/\(name)")}
         }
         test("one-window",phone.window === window)
+        let diagnostics=diagnosticsTimelineView(["+0.0s  iPhone not visible on USB","+0.5s  Controls ready"])
+        let diagnosticsText=diagnostics.documentView as? NSTextView
+        test("diagnostics-timeline-selectable-not-editable",diagnosticsText?.isSelectable==true && diagnosticsText?.isEditable==false)
+        test("diagnostics-timeline-shows-both-ends",diagnosticsText?.string.contains("Controls ready")==true && diagnosticsText?.string.contains("not visible")==true)
         let statusMenu=makeStatusMenu()
         test("status-menu-open",statusMenu.items.first?.action == #selector(showMainWindow(_:)))
         test("status-menu-launch-at-login",statusMenu.items.contains{$0.action == #selector(toggleLaunchAtLogin(_:))})

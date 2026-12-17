@@ -1,3 +1,8 @@
+# 2.2.7
+
+- Extend View → Stream Diagnostics with a recent event timeline. Distinguish USB presence, tunnel setup, fresh video and acknowledged controls without assuming that every interruption is a cable fault.
+- Copy a compact support report with build, counters and elapsed times. The separate Bridge Log stays local unless explicitly shared.
+
 # 2.2.6
 
 - Wait for the same USB iPhone to settle after a disconnect. Repeated short connections wait progressively longer, and automatic bridge fallback uses the existing bounded retry delay. Manual Reconnect is still immediate.

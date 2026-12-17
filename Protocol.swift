@@ -445,6 +445,72 @@ struct WarmRecoveryGate {
     }
 }
 
+// Use only explicit observations here; do not pass raw bridge text, IDs or paths.
+struct StreamDiagnosticTimeline {
+    enum Event:String {
+        case usbAbsent="iPhone not visible on USB"
+        case usbSeen="iPhone seen · checking USB stability"
+        case usbStable="USB presence stable"
+        case tunnelReady="USB tunnel ready · waiting for video"
+        case videoReady="Fresh video received"
+        case controlsReady="Controls ready"
+        case mediaRecovery="Recovering video or controls"
+        case bridgeRestart="Restarting the local bridge"
+        case setupBlocked="iPhone setup needs attention"
+        case interrupted="Connection interrupted · cause not confirmed"
+
+        init?(phase:String?) {
+            switch phase {
+            case "usb-absent":self = .usbAbsent
+            case "usb-seen":self = .usbSeen
+            case "usb-stable":self = .usbStable
+            case "tunnel-ready":self = .tunnelReady
+            case "media-recovery":self = .mediaRecovery
+            case "interrupted":self = .interrupted
+            default:return nil
+            }
+        }
+
+        var startsRecovery:Bool {
+            self == .usbAbsent || self == .mediaRecovery || self == .interrupted || self == .bridgeRestart
+        }
+    }
+    struct Entry {
+        let event:Event
+        let elapsed:TimeInterval
+        let sinceLoss:TimeInterval?
+    }
+    static let capacity=24
+    private var first:TimeInterval?
+    private var recoveryStart:TimeInterval?
+    private(set) var entries=[Entry]()
+    mutating func record(_ event:Event,at now:TimeInterval) {
+        guard now.isFinite,now>=0,entries.last?.event != event else{return}
+        if first==nil {first=now}
+        if event.startsRecovery && recoveryStart==nil {recoveryStart=now}
+        let elapsed=max(entries.last?.elapsed ?? 0,now-(first ?? now))
+        entries.append(.init(event:event,elapsed:elapsed,sinceLoss:recoveryStart.map{max(0,now-$0)}))
+        if entries.count>Self.capacity {entries.removeFirst(entries.count-Self.capacity)}
+        if event == .controlsReady {recoveryStart=nil}
+    }
+    func lines()->[String] {
+        entries.map { entry in
+            let at=String(format:"+%.1fs",entry.elapsed)
+            let interval=entry.sinceLoss.flatMap { duration in
+                [.usbSeen,.usbStable,.videoReady,.controlsReady].contains(entry.event)
+                    ? String(format:" · %.1fs into recovery",duration):nil
+            } ?? ""
+            return at+"  "+entry.event.rawValue+interval
+        }
+    }
+    func report(version:String,recoveries:Int,restarts:Int)->String {
+        let safeVersion=version.range(of:#"^[0-9]{1,8}(\.[0-9]{1,8}){2}$"#,options:.regularExpression) != nil ? " "+version:""
+        return (["Unimirror"+safeVersion+" · Stream Diagnostics",
+                 "Recovery requests: \(max(0,recoveries)) · Bridge restarts: \(max(0,restarts))",""]
+            + (entries.isEmpty ? ["No stream activity yet."]:lines())).joined(separator:"\n")
+    }
+}
+
 struct USBRecoveryBudget {
     private(set) var failures=0
     private(set) var firstFailure:TimeInterval?

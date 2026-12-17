@@ -145,6 +145,7 @@ class WarmRecovery(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(server.calls,[('silent',True)])
                 self.assertEqual(json.loads(Path(status).read_text())['session'],'current')
                 self.assertEqual(json.loads(Path(status).read_text())['state'],'usb-lost')
+                self.assertEqual(json.loads(Path(status).read_text())['phase'],'media-recovery')
             finally:
                 task.cancel()
                 await asyncio.gather(task,return_exceptions=True)

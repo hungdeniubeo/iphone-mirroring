@@ -368,6 +368,19 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(s._device_disconnected.is_set())
         self.assertEqual(s.calls,[('silent',True)])
         self.assertEqual(status.call_args.args[1],'usb-lost')
+        self.assertEqual(status.call_args.kwargs['phase'],'usb-absent')
+
+    async def test_tunnel_loss_does_not_claim_usb_absence(self):
+        server=FakeServer()
+        with patch.object(bridge,'setup_status') as status:
+            bridge.mark_tunnel_lost(server,'unused','USB tunnel transport interrupted')
+        self.assertEqual(status.call_args.kwargs['phase'],'interrupted')
+
+    async def test_usb_status_distinguishes_absent_seen_and_probe_error(self):
+        scan=AsyncMock(side_effect=[{'other'},OSError('mux busy'),{'phone'},{'phone'}])
+        with patch.object(bridge,'setup_status') as status:
+            self.assertEqual(await bridge.select_usb('unused',expected='phone',scan=scan,interval=0),'phone')
+        self.assertEqual([entry.kwargs['phase'] for entry in status.call_args_list],['usb-absent',None,'usb-seen'])
 
     async def test_usb_select_requires_two_stable_scans_and_same_device(self):
         scan=AsyncMock(side_effect=[{'other'},{'phone'},{'other'}, {'phone'},RuntimeError('mux busy'),{'phone'},{'phone'}])
