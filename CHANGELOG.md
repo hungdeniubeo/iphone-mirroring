@@ -1,3 +1,9 @@
+# 2.2.8
+
+- Browse Renewal History in a searchable native window with outcome filters and clear previous-versus-verified expiry details.
+- Open the exact local result from single-app renewal notifications. Older or cleared results still open the history without starting a USB operation.
+- Show known due profiles separately from unreadable expiries in the menu bar.
+
 # 2.2.7
 
 - Extend View → Stream Diagnostics with a recent event timeline. Distinguish USB presence, tunnel setup, fresh video and acknowledged controls without assuming that every interruption is a cable fault.

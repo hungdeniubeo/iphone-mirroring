@@ -130,7 +130,7 @@ Open **Renewal History…** from Device or the App Manager History button to see
 
 In the Unimirror menu bar, enable **Keep Auto Renew Running in Background** to keep checks going after closing the main window. The Mac must be awake and the trusted iPhone connected by USB. **Quit Unimirror** stops checks. **Launch at Login** and **Start with Main Window Hidden** are optional; neither enrolls an app in Auto Renew.
 
-The menu shows the last profile check and the first due enrolled app, if any. **Check Profiles Now** reads an already-trusted iPhone without pairing, signing, reinstalling, or triggering a renewal. Click a renewal result notification to open **Renewal History…**.
+The menu shows the last profile check and the first due enrolled app, if any. **Check Profiles Now** reads an already-trusted iPhone without pairing, signing, reinstalling, or triggering a renewal. Click a single-app renewal notification to open its exact saved result in **Renewal History…**. Batch, older, and cleared results open the history list instead. Search by app or version and filter **Needs Review** or **Verified**. Choosing a row shows the previous expiry, verified expiry (if any), and next step. History is local and does not connect to your iPhone.
 
 ### If the cable disconnects
 

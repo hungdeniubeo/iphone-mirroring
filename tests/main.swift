@@ -732,6 +732,25 @@ test("manager-renew/readback-and-partial-history") {
     try expect(RenewalNotice.failure(appNames:["App a"],automatic:true,code:"profile_not_extended")?.title.contains("unchanged")==true,"unchanged expiry has its own notice")
     try expect(RenewalNotice.failure(appNames:["App a"],automatic:false,code:"xcode_account_required")==nil,"manual error already presented in app")
 }
+test("manager-renew/history-links-and-legacy-records") {
+    let old=Data(#"[{"date":0,"name":"Sample","version":"1.0","automatic":true,"outcome":"Stopped","detail":"Review"}]"#.utf8)
+    let legacy=try JSONDecoder().decode([RenewalHistoryEntry].self,from:old)
+    try expect(legacy.first?.id==nil && legacy.first?.outcome == .failed,"older records load without IDs")
+    let app=ManagerApp(bundleID:"com.example.unsigned",name:"Sample",version:"2.0")
+    let now=Date(timeIntervalSince1970:1_800_000_000)
+    let entry=RenewalHistoryStore.entries(apps:[app],readbacks:[:],automatic:true,completed:false,code:"xcode_account_required",date:now)
+    let duplicate=RenewalHistoryStore.entries(apps:[app],readbacks:[:],automatic:true,completed:false,code:nil,date:now)
+    let combined=legacy+entry+duplicate
+    let filtered=RenewalHistoryStore.visible(combined,query:" sample  ",filter:.needsReview)
+    try expect(filtered.count==3 && entry.first?.id != duplicate.first?.id,"distinct records for identical app names")
+    try expect(RenewalHistoryStore.selectedIndex(entry.first?.id,in:filtered)==1,"deep link finds exact record rather than latest matching display name")
+    try expect(RenewalHistoryStore.selectedIndex(UUID(),in:filtered)==nil && RenewalHistoryStore.selectedIndex(nil,in:filtered)==nil,"unknown and legacy links fall back")
+    try expect(RenewalHistoryStore.visible(combined,query:"2.0",filter:.all).count==2 && RenewalHistoryStore.visible(combined,query:"sample",filter:.verified).isEmpty,"search and verified filter respect recorded outcome")
+    let notice=RenewalNotice.failure(appNames:["Sample"],automatic:true,code:nil,recordID:entry.first?.id)
+    let batch=RenewalNotice.failure(appNames:["Sample","Other"],automatic:true,code:nil,recordID:entry.first?.id)
+    try expect(notice?.recordID==entry.first?.id && batch?.recordID==nil,"only one-app notifications route to one exact result")
+    try expect(RenewalHistoryStore.detailText(filtered[1]).contains("New verified expiry: Not verified"),"missing readback is never presented as a successful renewal")
+}
 test("ipa-rename/filename-validation") {
     try expect(IPARename.filename(" LobbyWorks QA ")=="LobbyWorks QA.ipa","append extension")
     try expect(IPARename.filename("Bản thử.IPA")=="Bản thử.ipa","unicode extension")

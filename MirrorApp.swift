@@ -704,7 +704,7 @@ private final class MirrorPhoneStage:NSView {
         window.makeKeyAndOrderFront(sender);window.makeFirstResponder(phone)
     }
     @objc private func showHistoryFromStatusMenu(_ sender:Any?){
-        showMainWindow(sender);showRenewalHistory(sender)
+        showRenewalHistory(sender)
     }
     @objc private func checkUpdateFromStatusMenu(_ sender:Any?){
         showMainWindow(sender);checkUpdate(sender)
@@ -1271,10 +1271,9 @@ private final class MirrorPhoneStage:NSView {
         let id=response.notification.request.identifier
         guard response.actionIdentifier==UNNotificationDefaultActionIdentifier,
               id.hasPrefix("renewal-success-") || id.hasPrefix("renewal-failure-") else{completionHandler();return}
-        DispatchQueue.main.async { [weak self] in
-            self?.showHistoryFromStatusMenu(nil)
-            completionHandler()
-        }
+        let recordID=(response.notification.request.content.userInfo["historyRecord"] as? String).flatMap(UUID.init(uuidString:))
+        completionHandler()
+        DispatchQueue.main.async { [weak self] in self?.openRenewalHistory(recordID:recordID) }
     }
     private func ensureDeviceManager(){
         guard deviceManager==nil else{return}
@@ -1324,10 +1323,11 @@ private final class MirrorPhoneStage:NSView {
         lastExpiryCheck=0
         setClipStatus("Auto Renew window: \(selected) hours")
     }
-    @objc private func showRenewalHistory(_ sender:Any?){
-        guard window.attachedSheet==nil,deviceManager?.isDeviceOperationRunning != true else{return}
+    @objc private func showRenewalHistory(_ sender:Any?){openRenewalHistory(recordID:nil)}
+    private func openRenewalHistory(recordID:UUID?){
+        guard !closing else{return}
         ensureDeviceManager()
-        deviceManager?.showRenewalHistory()
+        deviceManager?.showRenewalHistory(recordID:recordID)
     }
     private func postRenewalNotice(_ notice:RenewalNotice,failure:Bool=false){
         guard (failure ? renewalFailureAlerts:renewalAlerts),!closing else{return}
@@ -1340,6 +1340,7 @@ private final class MirrorPhoneStage:NSView {
                 guard let self=self,(failure ? self.renewalFailureAlerts:self.renewalAlerts),!self.closing else{return}
                 let content=UNMutableNotificationContent()
                 content.title=notice.title;content.body=notice.body;content.sound = .default
+                if let recordID=notice.recordID {content.userInfo=["historyRecord":recordID.uuidString]}
                 let prefix=failure ? "renewal-failure-":"renewal-success-"
                 center.add(UNNotificationRequest(identifier:prefix+UUID().uuidString,content:content,trigger:nil)){_ in}
             }
@@ -1356,6 +1357,17 @@ private final class MirrorPhoneStage:NSView {
             }
         }
     }
+    private func profileCheckResultMessage(enrolled:Int,unknown:Int,due:[String])->String {
+        let unread=unknown==1 ? "1 expiry unavailable":"\(unknown) expiries unavailable"
+        if let first=due.first {
+            let short=String(first.prefix(unknown>0 ? 22:29))
+            let dueText=(due.count==1 ? "Due: " : "\(due.count) due · ")+short
+            return unknown>0 ? dueText+" · "+unread : dueText
+        }
+        if enrolled==0 {return "No Auto Renew apps on this iPhone"}
+        if unknown>0 {return unread+" · Check App Manager"}
+        return "No profiles ready for Auto Renew"
+    }
     private func pollExpiryAlerts() {checkProfiles(manual:false)}
     private func checkProfiles(manual:Bool) {
         guard !expiryCheckRunning,canCheckProfiles else{return}
@@ -1368,16 +1380,11 @@ private final class MirrorPhoneStage:NSView {
         deviceManager?.autoAllowed={[weak self] in self?.canPollRenewal == true}
         expiryCheckRunning=true
         let started=deviceManager?.checkExpiry(alreadyPairedOnly:manual || backgroundRenewal,allowRenewal:!manual,
-                                                completion:{[weak self] success,values,enrolled,knownEnrolled,due,error in
+                                                completion:{[weak self] success,values,enrolled,unknownEnrolled,due,error in
             guard let self=self else{return}
             self.expiryCheckRunning=false;self.expiryCheckedAt=Date()
             if !success {self.expirySummary=self.profileCheckMessage(error);return}
-            if let first=due.first {
-                let short=String(first.prefix(29))
-                self.expirySummary=(due.count==1 ? "Due: " : "\(due.count) due · ")+short
-            }else if enrolled==0 {self.expirySummary="No Auto Renew apps on this iPhone"}
-            else if !knownEnrolled {self.expirySummary="Enrolled profile expiry is unavailable"}
-            else {self.expirySummary="No enrolled profile due right now"}
+            self.expirySummary=self.profileCheckResultMessage(enrolled:enrolled,unknown:unknownEnrolled,due:due)
             guard !manual,self.expiryAlerts,self.canPollRenewal else{return}
             let now=Date().timeIntervalSince1970
             let defaults=UserDefaults.standard,key="iPhoneMirror.expiryNotices.v1"
@@ -1417,8 +1424,8 @@ private final class MirrorPhoneStage:NSView {
             menuItem.title=status == .requiresApproval ? "Approve Launch at Login in System Settings…" : "Launch at Login"
             menuItem.state=status == .enabled ? .on:.off;return true
         }
-        if menuItem.action == #selector(showHistoryFromStatusMenu(_:)){
-            return window.attachedSheet==nil && deviceManager?.isDeviceOperationRunning != true
+        if menuItem.action == #selector(showHistoryFromStatusMenu(_:)) || menuItem.action == #selector(showRenewalHistory(_:)){
+            return !closing
         }
         if menuItem.action == #selector(checkUpdateFromStatusMenu(_:)){
             return deviceManager?.isDeviceOperationRunning != true && updater?.isCheckingOrInstalling != true && !recording && !recordingStopping
@@ -1439,7 +1446,7 @@ private final class MirrorPhoneStage:NSView {
         if menuItem.action == #selector(toggleExpiryAlerts(_:)){menuItem.state=expiryAlerts ? .on:.off;return true}
         if menuItem.action == #selector(toggleRenewalAlerts(_:)){menuItem.state=renewalAlerts ? .on:.off;return true}
         if menuItem.action == #selector(toggleRenewalFailureAlerts(_:)){menuItem.state=renewalFailureAlerts ? .on:.off;return true}
-        if menuItem.action == #selector(showAutoRenewSettings(_:)) || menuItem.action == #selector(showRenewalHistory(_:)){
+        if menuItem.action == #selector(showAutoRenewSettings(_:)){
             return window.attachedSheet==nil && deviceManager?.isDeviceOperationRunning != true
         }
         if menuItem.action == #selector(editScreenshot(_:)){return lastScreenshot != nil}
@@ -2060,6 +2067,8 @@ private final class MirrorPhoneStage:NSView {
         test("status-menu-has-manual-check",statusMenu.items.contains{$0.action == #selector(checkProfilesNow(_:))})
         test("status-menu-no-stale-date-on-launch",statusMenu.item(withTag:3)?.isHidden==true)
         test("status-menu-usb-absent-message",profileCheckMessage("Connect and trust exactly one USB iPhone; found 0.").contains("No USB"))
+        test("status-menu-mixed-expiry-not-all-clear",profileCheckResultMessage(enrolled:2,unknown:1,due:[]).contains("1 expiry unavailable"))
+        test("status-menu-due-and-unknown-both-visible",profileCheckResultMessage(enrolled:2,unknown:1,due:["A"]).contains("Due: A · 1 expiry unavailable"))
         test("status-menu-multiple-usb-message",profileCheckMessage("Connect and trust exactly one USB iPhone; found 2.").contains("More than one"))
         let initialSize=MirrorWindowLayout.preferredSize(visible:NSScreen.main?.visibleFrame.size ?? NSSize(width:900,height:900))
         let actualSize=window.contentRect(forFrameRect:window.frame).size
