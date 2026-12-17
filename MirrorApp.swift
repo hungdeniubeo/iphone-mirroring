@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import QuartzCore
 import UserNotifications
+import ServiceManagement
 import Darwin
 
 // The original supplied artwork is loaded directly, rather than trusting
@@ -555,6 +556,17 @@ private final class MirrorPhoneStage:NSView {
     private var updater:ReleaseUpdater?
     private var deviceManager:DeviceManager?
     private var expiryTimer:Timer?, lastExpiryCheck=0.0
+    private var statusItem:NSStatusItem?
+    private var didStartBridge=false
+    private let backgroundKey="iPhoneMirror.backgroundRenewal.v1"
+    private let startHiddenKey="iPhoneMirror.startHidden.v1"
+    private var backgroundRenewal:Bool {UserDefaults.standard.bool(forKey:backgroundKey)}
+    private var startHidden:Bool {backgroundRenewal && UserDefaults.standard.bool(forKey:startHiddenKey)}
+    private var canPollRenewal:Bool {
+        ((connected && window.isVisible) || backgroundRenewal) && !closing && !recording && !recordingStopping
+        && !phone.playingTouches && !phone.recordingTouches && window.attachedSheet==nil
+        && NSApp.modalWindow==nil && updater?.isCheckingOrInstalling != true
+    }
     private var expiryAlerts:Bool {UserDefaults.standard.bool(forKey:"iPhoneMirror.expiryAlerts.v1")}
     private let renewalAlertsKey="iPhoneMirror.renewalAlerts.v1"
     private var renewalAlerts:Bool {UserDefaults.standard.object(forKey:renewalAlertsKey) as? Bool ?? true}
@@ -598,14 +610,82 @@ private final class MirrorPhoneStage:NSView {
         NSApp.setActivationPolicy(.regular)
         UNUserNotificationCenter.current().delegate=self
         if let icon=UnimirrorBrand.icon {NSApp.applicationIconImage=icon}
-        makeMenu();makeWindow()
+        makeMenu();makeWindow(present:!startHidden,restoreFrame:true)
+        makeStatusItem()
         // Do this before USB or automatic renewal starts. The relaunched
         // canonical bundle inherits the update acknowledgement arguments.
         if UnimirrorBrand.beginMigration() {NSApp.terminate(nil);return}
-        launchBridge();NSApp.activate(ignoringOtherApps:true)
-        DispatchQueue.main.async {self.acknowledgeUpdateLaunch()}
+        if !startHidden {showMainWindow(nil)}
+        DispatchQueue.main.async {self.acknowledgeUpdateLaunch();self.pollExpiryAlerts()}
         let timer=Timer(timeInterval:60,repeats:true){[weak self] _ in DispatchQueue.main.async {self?.pollExpiryAlerts()}}
         expiryTimer=timer;RunLoop.main.add(timer,forMode:.common)
+    }
+    private func makeStatusItem(){
+        let item=NSStatusBar.system.statusItem(withLength:NSStatusItem.squareLength)
+        if let button=item.button {
+            let image=NSImage(systemSymbolName:"iphone",accessibilityDescription:"Unimirror")
+            image?.isTemplate=true
+            button.image=image
+            if image==nil {button.title="U"}
+            button.toolTip="Unimirror"
+        }
+        item.menu=makeStatusMenu()
+        statusItem=item
+    }
+    private func makeStatusMenu()->NSMenu {
+        let menu=NSMenu(title:"Unimirror")
+        menu.addItem(actionItem("Open Unimirror",#selector(showMainWindow(_:))))
+        menu.addItem(actionItem("Renewal History…",#selector(showHistoryFromStatusMenu(_:))))
+        menu.addItem(.separator())
+        menu.addItem(actionItem("Keep Auto Renew Running in Background",#selector(toggleBackgroundRenewal(_:))))
+        menu.addItem(actionItem("Start with Main Window Hidden",#selector(toggleStartHidden(_:))))
+        menu.addItem(actionItem("Launch at Login",#selector(toggleLaunchAtLogin(_:))))
+        menu.addItem(.separator())
+        menu.addItem(actionItem("Check for Updates…",#selector(checkUpdateFromStatusMenu(_:))))
+        let quit=NSMenuItem(title:"Quit Unimirror",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"")
+        quit.target=NSApp;menu.addItem(quit)
+        return menu
+    }
+    @objc private func showMainWindow(_ sender:Any?){
+        guard !closing else{return}
+        if !didStartBridge {didStartBridge=true;launchBridge()}
+        if window.isMiniaturized {window.deminiaturize(sender)}
+        NSApp.activate(ignoringOtherApps:true)
+        window.makeKeyAndOrderFront(sender);window.makeFirstResponder(phone)
+    }
+    @objc private func showHistoryFromStatusMenu(_ sender:Any?){
+        showMainWindow(sender);showRenewalHistory(sender)
+    }
+    @objc private func checkUpdateFromStatusMenu(_ sender:Any?){
+        showMainWindow(sender);checkUpdate(sender)
+    }
+    @objc private func toggleBackgroundRenewal(_ sender:Any?){
+        UserDefaults.standard.set(!backgroundRenewal,forKey:backgroundKey)
+        if backgroundRenewal {lastExpiryCheck=0;pollExpiryAlerts()}
+    }
+    @objc private func toggleStartHidden(_ sender:Any?){
+        guard backgroundRenewal else{return}
+        UserDefaults.standard.set(!startHidden,forKey:startHiddenKey)
+    }
+    @objc private func toggleLaunchAtLogin(_ sender:Any?){
+        let service=SMAppService.mainApp
+        do {
+            switch service.status {
+            case .enabled: try service.unregister()
+            case .requiresApproval: SMAppService.openSystemSettingsLoginItems()
+            default: try service.register()
+            }
+        } catch {
+            NSApp.activate(ignoringOtherApps:true)
+            let alert=NSAlert()
+            alert.messageText="Could not change Launch at Login"
+            alert.informativeText=error.localizedDescription
+            alert.addButton(withTitle:"OK");alert.runModal()
+        }
+    }
+    func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows:Bool)->Bool {
+        if !hasVisibleWindows {showMainWindow(nil);return false}
+        return true
     }
     private func acknowledgeUpdateLaunch() {
         let args=ProcessInfo.processInfo.arguments
@@ -627,6 +707,9 @@ private final class MirrorPhoneStage:NSView {
         appMenu.addItem(NSMenuItem(title:"About Unimirror",action:#selector(NSApplication.orderFrontStandardAboutPanel(_:)),keyEquivalent:""))
         let update=NSMenuItem(title:"Check for Updates…",action:#selector(checkUpdate(_:)),keyEquivalent:"");update.target=self;appMenu.addItem(update)
         appMenu.addItem(actionItem("Keyboard Shortcuts…",#selector(editShortcuts(_:))))
+        appMenu.addItem(actionItem("Keep Auto Renew Running in Background",#selector(toggleBackgroundRenewal(_:))))
+        appMenu.addItem(actionItem("Start with Main Window Hidden",#selector(toggleStartHidden(_:))))
+        appMenu.addItem(actionItem("Launch at Login",#selector(toggleLaunchAtLogin(_:))))
         appMenu.addItem(.separator());appMenu.addItem(NSMenuItem(title:"Quit Unimirror",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q"));appItem.submenu=appMenu
         let editItem=NSMenuItem();main.addItem(editItem);let edit=NSMenu(title:"Edit")
         edit.addItem(NSMenuItem(title:"Cut",action:#selector(NSText.cut(_:)),keyEquivalent:"x"))
@@ -765,7 +848,7 @@ private final class MirrorPhoneStage:NSView {
         let activePrefix=recording ? "● REC · ":(phone?.recordingTouches==true ? "● Touch REC · ":"")
         clipLabel.stringValue=activePrefix+text;clipLabel.toolTip=text
     }
-    private func makeWindow(present: Bool = true) {
+    private func makeWindow(present: Bool = true, restoreFrame: Bool = false) {
         // Compact portrait window; preserve the phone's native aspect within it.
         let visible=NSScreen.main?.visibleFrame.size ?? NSSize(width:900,height:900)
         let size=MirrorWindowLayout.preferredSize(visible:visible)
@@ -868,7 +951,7 @@ private final class MirrorPhoneStage:NSView {
             phoneStage.heightAnchor.constraint(greaterThanOrEqualToConstant:150)
         ])
         setControls(false);setStatus("Starting USB bridge…");window.center()
-        if present {
+        if present || restoreFrame {
             // Use the new wider, shorter portrait default once on upgrade.
             // Subsequent launches restore deliberate resizes under this key.
             let frameName="iPhoneMirrorUnified.main.v8"
@@ -1201,13 +1284,13 @@ private final class MirrorPhoneStage:NSView {
         }
     }
     private func pollExpiryAlerts() {
-        guard (expiryAlerts || DeviceManager.hasAutoRenew),connected,!closing,!recording,!phone.playingTouches,!phone.recordingTouches,window.attachedSheet==nil else{return}
+        guard (expiryAlerts || DeviceManager.hasAutoRenew),canPollRenewal else{return}
         let uptime=ProcessInfo.processInfo.systemUptime
         guard lastExpiryCheck==0 || uptime-lastExpiryCheck>=900 else{return}
         ensureDeviceManager()
-        deviceManager?.autoAllowed={[weak self] in guard let self=self else{return false};return self.connected && !self.closing && !self.recording && !self.phone.playingTouches && !self.phone.recordingTouches}
-        if deviceManager?.checkExpiry(completion:{[weak self] values in
-            guard let self=self,self.expiryAlerts,self.connected,!self.closing else{return}
+        deviceManager?.autoAllowed={[weak self] in self?.canPollRenewal == true}
+        if deviceManager?.checkExpiry(alreadyPairedOnly:backgroundRenewal,completion:{[weak self] values in
+            guard let self=self,self.expiryAlerts,self.canPollRenewal else{return}
             let now=Date().timeIntervalSince1970
             let defaults=UserDefaults.standard,key="iPhoneMirror.expiryNotices.v1"
             var seen=defaults.stringArray(forKey:key) ?? []
@@ -1227,6 +1310,23 @@ private final class MirrorPhoneStage:NSView {
         })==true {lastExpiryCheck=uptime}
     }
     func validateMenuItem(_ menuItem:NSMenuItem)->Bool {
+        if menuItem.action == #selector(toggleBackgroundRenewal(_:)){
+            menuItem.state=backgroundRenewal ? .on:.off;return true
+        }
+        if menuItem.action == #selector(toggleStartHidden(_:)){
+            menuItem.state=startHidden ? .on:.off;return backgroundRenewal
+        }
+        if menuItem.action == #selector(toggleLaunchAtLogin(_:)){
+            let status=SMAppService.mainApp.status
+            menuItem.title=status == .requiresApproval ? "Approve Launch at Login in System Settings…" : "Launch at Login"
+            menuItem.state=status == .enabled ? .on:.off;return true
+        }
+        if menuItem.action == #selector(showHistoryFromStatusMenu(_:)){
+            return window.attachedSheet==nil && deviceManager?.isDeviceOperationRunning != true
+        }
+        if menuItem.action == #selector(checkUpdateFromStatusMenu(_:)){
+            return deviceManager?.isDeviceOperationRunning != true && updater?.isCheckingOrInstalling != true && !recording && !recordingStopping
+        }
         if menuItem.action == #selector(toggleSmartPerformance(_:)){
             menuItem.state=smartPerformance ? .on:.off
             return connected && !systemActionBusy && window?.attachedSheet==nil
@@ -1405,14 +1505,14 @@ private final class MirrorPhoneStage:NSView {
         guard window.attachedSheet==nil else{return}
         ensureDeviceManager()
         deviceManager?.setPerformanceConnection(connected ? api:nil)
-        deviceManager?.autoAllowed={[weak self] in guard let self=self else{return false};return self.connected && !self.closing && !self.recording && !self.phone.playingTouches && !self.phone.recordingTouches}
+        deviceManager?.autoAllowed={[weak self] in self?.canPollRenewal == true}
         if deviceManager?.show(in:window) != true{setClipStatus("Device operation already running")}
     }
     @objc private func showIPAInstaller(_ sender:Any?){
         guard window.attachedSheet==nil else{return}
         ensureDeviceManager()
         deviceManager?.setPerformanceConnection(connected ? api:nil)
-        deviceManager?.autoAllowed={[weak self] in guard let self=self else{return false};return self.connected && !self.closing && !self.recording && !self.phone.playingTouches && !self.phone.recordingTouches}
+        deviceManager?.autoAllowed={[weak self] in self?.canPollRenewal == true}
         if deviceManager?.show(in:window,installer:true) != true{setClipStatus("Device operation already running")}
     }
     private func readSetup()->SetupStatus? {
@@ -1802,6 +1902,11 @@ private final class MirrorPhoneStage:NSView {
             else{failed+=1;print("FAIL ui/\(name)")}
         }
         test("one-window",phone.window === window)
+        let statusMenu=makeStatusMenu()
+        test("status-menu-open",statusMenu.items.first?.action == #selector(showMainWindow(_:)))
+        test("status-menu-launch-at-login",statusMenu.items.contains{$0.action == #selector(toggleLaunchAtLogin(_:))})
+        test("status-menu-background-renewal",statusMenu.items.contains{$0.action == #selector(toggleBackgroundRenewal(_:))})
+        test("status-menu-quit",statusMenu.items.last?.action == #selector(NSApplication.terminate(_:)))
         let initialSize=MirrorWindowLayout.preferredSize(visible:NSScreen.main?.visibleFrame.size ?? NSSize(width:900,height:900))
         let actualSize=window.contentRect(forFrameRect:window.frame).size
         test("compact-default-size",abs(actualSize.width-initialSize.width)<1 && abs(actualSize.height-initialSize.height)<1)
@@ -2059,8 +2164,15 @@ private final class MirrorPhoneStage:NSView {
     }
     func windowDidBecomeKey(_ notification:Notification){(window.contentView as? MirrorWindowFrame)?.refreshFrame()}
     func windowDidResignKey(_ notification:Notification){phone.cancelInput();(window.contentView as? MirrorWindowFrame)?.refreshFrame()}
+    func windowShouldClose(_ sender:NSWindow)->Bool {
+        if sender === window && backgroundRenewal && !recording && !recordingStopping && sender.attachedSheet==nil {
+            sender.orderOut(nil)
+            return false
+        }
+        return true
+    }
     func windowWillClose(_ notification:Notification){NSApp.terminate(nil)}
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool {true}
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool {!backgroundRenewal}
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
         if deviceManager?.hasActiveRenewal==true {
             let alert=NSAlert();alert.messageText="IPA renewal is running";alert.informativeText="Wait for the current signing/install operation to finish before quitting.";alert.addButton(withTitle:"OK");alert.runModal();return .terminateCancel
@@ -2080,6 +2192,7 @@ private final class MirrorPhoneStage:NSView {
     }
     func applicationWillTerminate(_ notification:Notification) {
         expiryTimer?.invalidate();expiryTimer=nil
+        if let item=statusItem {NSStatusBar.system.removeStatusItem(item);statusItem=nil}
         stopNativeAudio();cancelInputHandshake();setLiveActivity(false)
         closing=true;captureEpoch+=1;captureTask?.cancel();restartWork?.cancel();bridgeGeneration+=1;phone.stopInputLocally();clipboard?.setConnected(false);pump?.reset();stream?.stop();api?.stop()
         if let p=bridge,p.isRunning {p.interrupt()};clearSetup();try? logHandle?.close()

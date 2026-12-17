@@ -3396,7 +3396,9 @@ async def run_action(args):
         await install_and_remember(args, serial, list_devices, create_using_usbmux, verified_progress)
         emit('installed',installedBundle=quick_requested_bundle(args),librarySaved=bool(args.remember))
         return
-    async with await asyncio.wait_for(create_using_usbmux(serial=serial, connection_type='USB', pair_timeout=20), 30) as lockdown:
+    # Unattended checks must never start a new trust/pairing prompt.
+    pairing = {'autopair': False} if args.action == 'snapshot' and getattr(args, 'already_paired', False) else {}
+    async with await asyncio.wait_for(create_using_usbmux(serial=serial, connection_type='USB', pair_timeout=20, **pairing), 30) as lockdown:
         # Check both transport enumeration and the paired endpoint, never a Wi-Fi device.
         if lockdown.udid != serial:
             raise DeviceError('Device identity changed. Refresh App Manager.')
@@ -3551,6 +3553,7 @@ def main(argv=None):
     parser.add_argument('--update-target',action='append',default=[])
     parser.add_argument('--approve-restore',action='store_true')
     parser.add_argument('--icons', action='store_true')
+    parser.add_argument('--already-paired', action='store_true', help='Snapshot an already trusted USB device without prompting to pair.')
     parser.add_argument('--scope',choices=['photos','documents'])
     parser.add_argument('--remote')
     parser.add_argument('--page',type=int,default=0)

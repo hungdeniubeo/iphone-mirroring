@@ -20,6 +20,7 @@ private struct ReleaseInfo: Decodable {
 @MainActor final class ReleaseUpdater {
     private weak var window: NSWindow?
     private var busy = false
+    var isCheckingOrInstalling: Bool { busy }
     var onState: ((String, Bool) -> Void)?
     var canInstall: () -> Bool = {true}
     private static let repository = "hungdeniubeo/iphone-mirroring"

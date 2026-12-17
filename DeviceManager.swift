@@ -1461,10 +1461,10 @@ private struct ManagerEvent: Decodable {
             }else{self.invalidateDevice()}
         }
     }
-    func checkExpiry(completion:@escaping ([(String,String,Double)])->Void)->Bool {
+    func checkExpiry(alreadyPairedOnly:Bool=false,completion:@escaping ([(String,String,Double)])->Void)->Bool {
         guard !busy,!panel.isVisible,!installerPanel.isVisible else{return false}
         backgroundRefresh=true
-        run("snapshot",arguments:[]){[weak self] ok in
+        run("snapshot",arguments:alreadyPairedOnly ? ["--already-paired"] : []){[weak self] ok in
             guard let self=self else{return}
             self.backgroundRefresh=false
             if !ok {self.invalidateDevice()}
@@ -1495,7 +1495,7 @@ private struct ManagerEvent: Decodable {
         else {
             guard app.canRenew else{syncControls();return}
             let alert=NSAlert();alert.messageText="Enable Auto Renew for \(app.name)?"
-            alert.informativeText="While Unimirror is open and this trusted iPhone is connected, automatically refresh the development profile (or use a matching cached IPA if necessary) when the known profile has \(AutoRenewPolicy.configuredHours) hours or less remaining. No uninstall. Apple may refuse a new profile. One automatic attempt per expiry; retry manually if it fails. Back up important data. Disable this checkbox to stop future attempts."
+            alert.informativeText="While Unimirror is running and this trusted iPhone is connected, automatically refresh the development profile (or use a matching cached IPA if necessary) when the known profile has \(AutoRenewPolicy.configuredHours) hours or less remaining. No uninstall. Apple may refuse a new profile. One automatic attempt per expiry; retry manually if it fails. Back up important data. Disable this checkbox to stop future attempts."
             alert.addButton(withTitle:"Enable Auto Renew");alert.addButton(withTitle:"Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else{syncControls();return}
             if !allowed.contains(key){allowed.append(key)}
@@ -1940,7 +1940,7 @@ private struct ManagerEvent: Decodable {
             if !edits.version.isEmpty || !edits.build.isEmpty {alert.informativeText += "\nVersion: \(edits.version.isEmpty ? package.version:edits.version) · Build: \(edits.build.isEmpty ? (package.buildVersion ?? "original"):edits.build)"}
             if newCopy {alert.informativeText += "\n\nInstall as a separate copy with a new Bundle ID and fresh data."}
             if reduced {alert.informativeText += "\n\nUnsupported capabilities may be removed with your approval."}
-            if auto {alert.informativeText += "\n\nAuto Renew: while iPhoneMirror is open and this iPhone is connected, attempt one renewal per expiry when due within \(AutoRenewPolicy.configuredHours) hours."}
+            if auto {alert.informativeText += "\n\nAuto Renew: while Unimirror is running and this trusted iPhone is connected, attempt one renewal per expiry when due within \(AutoRenewPolicy.configuredHours) hours."}
             alert.addButton(withTitle:"Sign & Install");alert.addButton(withTitle:"Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else{return}
             var arguments=["--path",url.path,"--device",target.id,"--bundle",package.bundleID,"--team",team.id,"--preferred-identity",team.identity,"--approve-provisioning"]

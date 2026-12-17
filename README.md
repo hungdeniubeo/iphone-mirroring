@@ -83,7 +83,9 @@ The viewer uses native compressed-video presentation and a separate acknowledged
 
 Use **Device → IPA Installer** to install an already-signed archive or sign an authorized, compatible IPA using your own Apple Account and Xcode development identity. Personal Team profiles typically expire after seven days.
 
-**App Manager** provides installed-app search, profile expiry, eligible renewal, saved IPA management and supported device diagnostics. Auto Renew is optional and only runs while the app is open with the trusted device connected. Choose the 24/48/72-hour window and view Renewal History from the Device menu.
+**App Manager** provides installed-app search, profile expiry, eligible renewal, saved IPA management and supported device diagnostics. Choose the 24/48/72-hour Auto Renew window and view Renewal History from the Device menu. Enable Auto Renew separately for each eligible app.
+
+Use the Unimirror menu-bar icon to turn on **Keep Auto Renew Running in Background**. Closing the main window then leaves Unimirror running. **Start with Main Window Hidden** avoids starting screen mirroring until you open the window. **Launch at Login** registers Unimirror with macOS; allow it in System Settings → General → Login Items if macOS requests approval. Auto Renew still requires an awake Mac and an already-trusted iPhone connected over USB. **Quit Unimirror** stops background checks.
 
 See the [full user guide](docs/USER_GUIDE.md#quick-install-free-local-ipa-signing) for signing setup, limitations, renewal and recovery.
 

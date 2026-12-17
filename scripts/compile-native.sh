@@ -12,5 +12,5 @@ case "$mode" in
 esac
 xcrun --sdk macosx swiftc -swift-version 5 "${flags[@]}" -parse-as-library \
   -target "$arch-apple-macos13.0" \
-  -framework AppKit -framework AVFoundation -framework CoreMedia -framework QuartzCore -framework CryptoKit \
+  -framework AppKit -framework AVFoundation -framework CoreMedia -framework QuartzCore -framework CryptoKit -framework ServiceManagement \
   Protocol.swift NativeStream.swift Controls.swift ReleaseUpdater.swift DeviceManager.swift MirrorApp.swift -o "$output"

@@ -1,3 +1,9 @@
+# 2.2.5
+
+- Leave Unimirror running when closing the main window with background Auto Renew enabled. It checks already-trusted USB devices without starting mirroring on a hidden launch. Existing per-app consent, expiry windows and renewal history still apply.
+- Add a menu-bar icon for opening the window, viewing renewal history, configuring background and login behavior, checking for updates, and quitting. Background behavior and hidden startup are optional; Quit stops the app.
+- Register optional Launch at Login using macOS Login Items. macOS approval may be required. Background renewal requires an awake Mac, compatible Apple provisioning, and an eligible trusted iPhone connected by USB.
+
 # 2.2.4
 
 - Choose a 24-, 48-, or 72-hour Auto Renew window in Device → Auto Renew Settings. The default remains 24 hours; existing per-device/app consent and one attempt per expiry are preserved. Changing the setting does not retry a previously attempted profile.
