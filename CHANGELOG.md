@@ -1,3 +1,8 @@
+# 2.2.12
+
+- Expose the complete numbered Connection Help checklist as readable text to macOS accessibility tools.
+- Keep the same Help and Stream Diagnostics layout and connection behavior.
+
 # 2.2.11
 
 - Keep the iPhone connected when the app is waiting for a device operation instead of suggesting a cable change.

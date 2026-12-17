@@ -1616,19 +1616,25 @@ private final class MirrorPhoneStage:NSView {
         window.setFrameOrigin(frame.origin)
         window.makeFirstResponder(phone)
     }
-    @objc private func showConnectionHelp(_ sender:Any?) {
-        guard window.attachedSheet==nil,!closing else{return}
+    private func connectionHelpAlert(_ state:ConnectionHelpState)->NSAlert {
         let alert=NSAlert()
-        alert.messageText=connectionHelpState.title
+        alert.messageText=state.title
         alert.informativeText="Connection Help"
-        let text=NSTextField(wrappingLabelWithString:connectionHelpState.steps.enumerated().map{"\($0.offset+1).  \($0.element)"}.joined(separator:"\n\n"))
+        let text=NSTextField(wrappingLabelWithString:state.steps.enumerated().map{"\($0.offset+1).  \($0.element)"}.joined(separator:"\n\n"))
         text.font = .systemFont(ofSize:13)
         text.preferredMaxLayoutWidth=438
         text.frame=NSRect(x:0,y:0,width:448,height:max(92,text.fittingSize.height+12))
         text.setAccessibilityLabel("Connection troubleshooting steps")
+        text.setAccessibilityElement(true)
+        text.setAccessibilityRole(.staticText)
         alert.accessoryView=text
         alert.addButton(withTitle:"Done")
         alert.addButton(withTitle:"Stream Diagnostics…")
+        return alert
+    }
+    @objc private func showConnectionHelp(_ sender:Any?) {
+        guard window.attachedSheet==nil,!closing else{return}
+        let alert=connectionHelpAlert(connectionHelpState)
         alert.beginSheetModal(for:window){[weak self] result in
             guard result == .alertSecondButtonReturn else{return}
             DispatchQueue.main.async{[weak self] in self?.showDiagnostics(nil)}
@@ -2126,6 +2132,22 @@ private final class MirrorPhoneStage:NSView {
         test("help-missing-runtime-not-offline",connectionHelpState.title=="Connection needs attention" && statusChip.toolTip?.contains("reinstall app")==true)
         setStatus("Waiting for iPhone…")
         test("help-disconnected-still-offers-usb",connectionHelpState.steps.first?.contains("USB cable")==true)
+        let helpStates:[ConnectionHelpState]=[.waiting,.retrying,.deviceBusy,.controlsPending,.issue,.setup,.developerMode,.paused,.connected]
+        for appearance in [NSAppearance.Name.aqua,.darkAqua] {
+            NSAppearance(named:appearance)?.performAsCurrentDrawingAppearance {
+                for state in helpStates {
+                    let alert=connectionHelpAlert(state)
+                    alert.layout()
+                    let view=alert.accessoryView as? NSTextField
+                    let expected=state.steps.enumerated().map{"\($0.offset+1).  \($0.element)"}.joined(separator:"\n\n")
+                    test("help-exposes-steps-\(appearance.rawValue)-\(state)",view?.isAccessibilityElement()==true && view?.accessibilityRole() == .staticText && view?.accessibilityValue()==expected)
+                    test("help-sheet-fit-\(appearance.rawValue)-\(state)",view.map{ label in
+                        label.fittingSize.height <= label.frame.height &&
+                        label.superview?.bounds.insetBy(dx:-1,dy:-1).contains(label.frame)==true
+                    }==true && alert.buttons.last?.title=="Stream Diagnostics…" && alert.buttons.last?.isEnabled==true)
+                }
+            }
+        }
         test("app-menu-update-recovery",NSApp.mainMenu?.items.first?.submenu?.items.contains{$0.action == #selector(showUpdateRecovery(_:))}==true)
         for (name,passed) in UpdateRecovery.smokeChecks() {test(name,passed)}
         if let path=ProcessInfo.processInfo.environment["MIRROR_RECOVERY_IDENTITY_FIXTURE"] {
