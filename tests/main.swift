@@ -780,6 +780,12 @@ test("ipa-rename/preserves-bytes-and-library") {
     catch IPARename.Failure.managedArchive {}
     try expect((try? Data(contentsOf:managed))==data,"managed bytes unchanged")
 }
+test("connection-help/contextual-next-steps") {
+    try expect(ConnectionHelpState(title:"Waiting for iPhone").steps.first?.contains("USB cable")==true,"offline first step is USB and unlock")
+    try expect(ConnectionHelpState(title:"Unknown",heldPreview:true).steps.first?.contains("last image")==true,"a held image is not shown as a live phone")
+    try expect(ConnectionHelpState(title:"Developer Mode required").steps.first?.contains("Privacy & Security")==true,"developer mode has its own instructions")
+    try expect(ConnectionHelpState(title:"Connected").title.contains("ready"),"connected state is not framed as an error")
+}
 test("stream-diagnostics/staged-connection-and-privacy") {
     var timeline=StreamDiagnosticTimeline()
     timeline.record(.usbAbsent,at:100)

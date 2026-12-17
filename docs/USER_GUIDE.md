@@ -132,6 +132,10 @@ In the Unimirror menu bar, enable **Keep Auto Renew Running in Background** to k
 
 The menu shows the last profile check and the first due enrolled app, if any. **Check Profiles Now** reads an already-trusted iPhone without pairing, signing, reinstalling, or triggering a renewal. Click a single-app renewal notification to open its exact saved result in **Renewal History…**. Batch, older, and cleared results open the history list instead. Search by app or version and filter **Needs Review** or **Verified**. Choosing a row shows the previous expiry, verified expiry (if any), and next step. History is local and does not connect to your iPhone.
 
+### Connection Help
+
+Click **Connection Help…** on the standby screen or from **Device** for steps matched to the current state. Open **Stream Diagnostics…** from that sheet to see what was observed. Viewing help does not restart the bridge or change any device settings.
+
 ### If the cable disconnects
 
 The last frame can stay visible during recovery. **USB interrupted** in the footer means the frame is frozen and controls are not connected. The app waits for the original iPhone to be steadily visible again before reconnecting. If the connection keeps flapping, reseat the cable or try another data cable or USB port; software cannot fix a faulty cable.

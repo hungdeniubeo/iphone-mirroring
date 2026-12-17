@@ -438,6 +438,8 @@ private final class MirrorDockHost:NSView {
 private final class MirrorStandbyView:NSView {
     private let symbol=NSImageView()
     private let backdrop=CAGradientLayer()
+    private let help=NSButton()
+    var onHelp:(()->Void)?
     private let brand=NSTextField(labelWithString:"Unimirror")
     private let headline=NSTextField(labelWithString:"Waiting for iPhone")
     private let hint=NSTextField(labelWithString:"Connect via USB. Unlock and trust this Mac.")
@@ -461,9 +463,16 @@ private final class MirrorStandbyView:NSView {
         }
         headline.textColor=NSColor.white.withAlphaComponent(0.94);headline.maximumNumberOfLines=2
         hint.textColor=NSColor.white.withAlphaComponent(0.76);hint.maximumNumberOfLines=3
-        addSubview(symbol)
+        help.title="Connection Help…";help.bezelStyle = .inline
+        help.font = .systemFont(ofSize:11,weight:.semibold)
+        help.contentTintColor=NSColor.white.withAlphaComponent(0.9)
+        help.toolTip="See what to check for the current USB connection"
+        help.setAccessibilityLabel("Connection Help")
+        help.target=self;help.action=#selector(openHelp(_:))
+        addSubview(symbol);addSubview(help)
     }
     required init?(coder:NSCoder){fatalError("init(coder:) not supported")}
+    @objc private func openHelp(_ sender:Any?){onHelp?()}
     func update(title:String,subtitle:String,detail:String){
         let changed=headline.stringValue != title || hint.stringValue != subtitle
         if changed {headline.stringValue=title;hint.stringValue=subtitle;needsLayout=true}
@@ -488,8 +497,9 @@ private final class MirrorStandbyView:NSView {
         let brandSpace=showBrand ? brandH+8:0
         let showText=bounds.height>=iconSize+brandSpace+titleH+12 && width>=54
         let showHint=showText && bounds.height>=iconSize+brandSpace+titleH+hintH+22
-        brand.isHidden = !showBrand;headline.isHidden = !showText;hint.isHidden = !showHint
-        let height=iconSize+brandSpace+(showText ? titleH+6:0)+(showHint ? hintH+4:0)
+        let showHelp=showHint && width>=132 && bounds.height>=iconSize+brandSpace+titleH+hintH+52
+        brand.isHidden = !showBrand;headline.isHidden = !showText;hint.isHidden = !showHint;help.isHidden = !showHelp
+        let height=iconSize+brandSpace+(showText ? titleH+6:0)+(showHint ? hintH+4:0)+(showHelp ? 28:0)
         var top=bounds.midY+height/2
         symbol.frame=CGRect(x:bounds.midX-iconSize/2,y:top-iconSize,width:iconSize,height:iconSize)
         top-=iconSize
@@ -500,8 +510,12 @@ private final class MirrorStandbyView:NSView {
         headline.frame=showText ? CGRect(x:bounds.midX-width/2,y:top-titleH,width:width,height:titleH):.zero
         top-=titleH+4
         hint.frame=showHint ? CGRect(x:bounds.midX-width/2,y:top-hintH,width:width,height:hintH):.zero
+        let helpWidth=min(148,width)
+        help.frame=showHelp ? CGRect(x:bounds.midX-helpWidth/2,y:top-hintH-28,width:helpWidth,height:24):.zero
     }
     #if MIRROR_UI_TESTS
+    var helpVisible:Bool {!help.isHidden}
+    func activateHelpForTest(){help.performClick(nil)}
     var contentFits:Bool {subviews.filter{!$0.isHidden}.allSatisfy{bounds.insetBy(dx:-0.5,dy:-0.5).contains($0.frame)}}
     #endif
 }
@@ -600,6 +614,7 @@ private final class MirrorPhoneStage:NSView {
     private var chromeViews=[NSView](), normalStageConstraints=[NSLayoutConstraint](), miniStageConstraints=[NSLayoutConstraint]()
     private struct SetupStatus:Decodable {let state:String;let message:String;let port:Int?;let session:String?;let phase:String?}
     private var diagnosticTimeline=StreamDiagnosticTimeline()
+    private var connectionHelpState=ConnectionHelpState(title:"Waiting for iPhone")
     private var setupDirectory:URL?, setupTimer:Timer?, lastSetup:SetupStatus?
     private var restartRequested=false,restartImmediate=false
     private var bridgeRecovery=USBRecoveryBudget(),restartWork:DispatchWorkItem?
@@ -812,6 +827,7 @@ private final class MirrorPhoneStage:NSView {
         deviceMenu.addItem(actionItem("Auto Renew Failure Notifications",#selector(toggleRenewalFailureAlerts(_:))))
         deviceMenu.addItem(actionItem("Auto Renew Settings…",#selector(showAutoRenewSettings(_:))))
         deviceMenu.addItem(actionItem("Renewal History…",#selector(showRenewalHistory(_:))))
+        deviceMenu.addItem(actionItem("Connection Help…",#selector(showConnectionHelp(_:))))
         deviceMenu.addItem(actionItem("Prepare / Reconnect iPhone",#selector(reconnect(_:))))
         deviceMenu.addItem(.separator())
         for item in audioMenuItems()+[siriMenuItem()] {deviceMenu.addItem(item)}
@@ -906,6 +922,7 @@ private final class MirrorPhoneStage:NSView {
             showingUSBRecovery=false
             setClipStatus(ready ? (clipboardEnabled ? "Clipboard sync on · ⌘C / ⌘V" : "Clipboard sync off") : hint)
         }
+        connectionHelpState=ConnectionHelpState(title:title,heldPreview:holdLastFrame)
         phoneStage.setLive(ready || holdLastFrame,title:title,subtitle:hint,detail:text)
     }
     private func setClipStatus(_ text:String) {
@@ -930,6 +947,7 @@ private final class MirrorPhoneStage:NSView {
         phone=PhoneView(frame:.zero)
         phone.onTouchStatus={[weak self] message in self?.setClipStatus(message)}
         phoneStage=MirrorPhoneStage(phone:phone);phoneStage.translatesAutoresizingMaskIntoConstraints=false
+        phoneStage.standby.onHelp={[weak self] in self?.showConnectionHelp(nil)}
 
         statusDot=NSView();statusDot.wantsLayer=true;statusDot.layer?.cornerRadius=3.5
         statusLabel=label("Connecting",size:11);statusLabel.font = .systemFont(ofSize:11,weight:.medium)
@@ -1593,6 +1611,24 @@ private final class MirrorPhoneStage:NSView {
         window.setFrameOrigin(frame.origin)
         window.makeFirstResponder(phone)
     }
+    @objc private func showConnectionHelp(_ sender:Any?) {
+        guard window.attachedSheet==nil,!closing else{return}
+        let alert=NSAlert()
+        alert.messageText=connectionHelpState.title
+        alert.informativeText="Connection Help"
+        let text=NSTextField(wrappingLabelWithString:connectionHelpState.steps.enumerated().map{"\($0.offset+1).  \($0.element)"}.joined(separator:"\n\n"))
+        text.font = .systemFont(ofSize:13)
+        text.preferredMaxLayoutWidth=438
+        text.frame=NSRect(x:0,y:0,width:448,height:max(92,text.fittingSize.height+12))
+        text.setAccessibilityLabel("Connection troubleshooting steps")
+        alert.accessoryView=text
+        alert.addButton(withTitle:"Done")
+        alert.addButton(withTitle:"Stream Diagnostics…")
+        alert.beginSheetModal(for:window){[weak self] result in
+            guard result == .alertSecondButtonReturn else{return}
+            DispatchQueue.main.async{[weak self] in self?.showDiagnostics(nil)}
+        }
+    }
     private func recordDiagnostic(_ event:StreamDiagnosticTimeline.Event) {
         diagnosticTimeline.record(event,at:ProcessInfo.processInfo.systemUptime)
     }
@@ -2065,6 +2101,13 @@ private final class MirrorPhoneStage:NSView {
             else{failed+=1;print("FAIL ui/\(name)")}
         }
         test("one-window",phone.window === window)
+        let helpFixture=MirrorStandbyView(frame:NSRect(x:0,y:0,width:200,height:360))
+        helpFixture.layout()
+        test("standby-help-visible-and-contained",helpFixture.helpVisible && helpFixture.contentFits)
+        var calledHelp=false;helpFixture.onHelp={calledHelp=true};helpFixture.activateHelpForTest()
+        test("standby-help-action",calledHelp)
+        helpFixture.frame.size=NSSize(width:110,height:112);helpFixture.layout()
+        test("standby-help-small-no-clipping",!helpFixture.helpVisible && helpFixture.contentFits)
         test("app-menu-update-recovery",NSApp.mainMenu?.items.first?.submenu?.items.contains{$0.action == #selector(showUpdateRecovery(_:))}==true)
         for (name,passed) in UpdateRecovery.smokeChecks() {test(name,passed)}
         if let path=ProcessInfo.processInfo.environment["MIRROR_RECOVERY_IDENTITY_FIXTURE"] {

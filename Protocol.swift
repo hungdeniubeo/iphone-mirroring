@@ -445,6 +445,57 @@ struct WarmRecoveryGate {
     }
 }
 
+enum ConnectionHelpState {
+    case waiting, retrying, setup, developerMode, paused, connected
+    init(title:String,heldPreview:Bool=false) {
+        switch title {
+        case "Connected":self = .connected
+        case "Paused":self = .paused
+        case "Setup required","Preparing iPhone":self = .setup
+        case "Developer Mode required":self = .developerMode
+        case "Reconnecting","Recovering":self = .retrying
+        default:self = heldPreview ? .retrying:.waiting
+        }
+    }
+    var title:String {
+        switch self {
+        case .waiting:return "Connect an iPhone"
+        case .retrying:return "Unimirror is trying to reconnect"
+        case .setup:return "Complete developer service setup"
+        case .developerMode:return "Developer Mode needs attention"
+        case .paused:return "Resume the iPhone screen"
+        case .connected:return "Video and controls are ready"
+        }
+    }
+    var steps:[String] {
+        switch self {
+        case .waiting:
+            return ["Use a USB cable that supports data and unlock your iPhone.",
+                    "Confirm Trust This Computer on iPhone if asked.",
+                    "If the iPhone still is not visible, try a direct USB port or another data cable."]
+        case .retrying:
+            return ["The last image may stay visible. Wait for new video and controls before tapping.",
+                    "Keep the same iPhone connected. If it keeps dropping, try another cable or direct USB port.",
+                    "Open Stream Diagnostics to see whether USB, video or controls are still waiting."]
+        case .setup:
+            return ["Keep the iPhone connected, unlocked and trusted.",
+                    "First-time developer setup may need Internet; let it finish before retrying.",
+                    "If setup stays blocked, open Stream Diagnostics to see what the Mac observed."]
+        case .developerMode:
+            return ["On iPhone, open Settings → Privacy & Security → Developer Mode.",
+                    "Follow the iPhone’s restart and confirmation prompts.",
+                    "Once enabled, reconnect the same trusted iPhone."]
+        case .paused:
+            return ["Unlock the iPhone and leave its screen on.",
+                    "Wait for a new image before using the Mac controls.",
+                    "If the image stays paused, open Stream Diagnostics."]
+        case .connected:
+            return ["You can use the existing toolbar and keyboard shortcuts.",
+                    "If video or controls stop later, open Stream Diagnostics before restarting."]
+        }
+    }
+}
+
 // Use only explicit observations here; do not pass raw bridge text, IDs or paths.
 struct StreamDiagnosticTimeline {
     enum Event:String {

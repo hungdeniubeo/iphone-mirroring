@@ -1,3 +1,8 @@
+# 2.2.10
+
+- Add Connection Help with steps tailored to the current USB, setup, paused or recovering state.
+- Offer Help on the standby screen when there is space and in the Device menu at all sizes. The live preview, controls and reconnect behavior are unchanged.
+
 # 2.2.9
 
 - Add an Update Recovery view to identify a verified previous copy linked to this installation.
