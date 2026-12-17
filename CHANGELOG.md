@@ -1,3 +1,9 @@
+# 2.2.6
+
+- Wait for the same USB iPhone to settle after a disconnect. Repeated short connections wait progressively longer, and automatic bridge fallback uses the existing bounded retry delay. Manual Reconnect is still immediate.
+- Mark the retained preview as interrupted while USB is down. Refresh the standby artwork treatment, status colors and footer without moving controls or cropping the live screen.
+- Show profile check time and enrolled-profile status in the menu bar. Check Profiles Now reads a trusted iPhone without starting renewal; renewal notifications open history.
+
 # 2.2.5
 
 - Leave Unimirror running when closing the main window with background Auto Renew enabled. It checks already-trusted USB devices without starting mirroring on a hidden launch. Existing per-app consent, expiry windows and renewal history still apply.

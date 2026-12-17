@@ -1152,16 +1152,17 @@ async def classify_mount_result(udid, output):
     return 'retry'
 
 
-async def select_usb(status_file=None, expected=None, scan=None, interval=USB_DISCOVERY_INTERVAL):
+async def select_usb(status_file=None, expected=None, scan=None, interval=USB_DISCOVERY_INTERVAL, stable_scans=2):
     scan = scan or scan_usb_serials
     last = None
     candidate = None
+    consecutive = 0
     expected_key = normalize_usb_serial(expected) if expected else None
     while True:
         try:
             # A known target is an exact device identity, not a requirement
             # that all other USB devices be removed. Deduplicate serial aliases
-            # and compare two successful scans by normalized identity.
+            # and count consecutive successful scans by normalized identity.
             groups = {}
             for serial in sorted(await scan()):
                 groups.setdefault(normalize_usb_serial(serial), []).append(serial)
@@ -1169,17 +1170,18 @@ async def select_usb(status_file=None, expected=None, scan=None, interval=USB_DI
                 next(iter(groups)) if len(groups) == 1 else None)
             if key is not None:
                 serial = expected if expected in groups[key] else groups[key][0]
-                if candidate == key:
+                consecutive = consecutive + 1 if candidate == key else 1
+                candidate = key
+                if consecutive >= stable_scans:
                     LOG.info('Selected USB iPhone confirmed in consecutive scans')
                     return serial
-                candidate = key
                 message = 'USB detected; checking connection stability.'
             else:
-                candidate = None
+                candidate, consecutive = None, 0
                 message = ('Waiting for the previously selected USB iPhone. USB devices visible: %d; target absent.' % len(groups) if expected
                            else 'Connect and trust exactly one USB iPhone; found %d.' % len(groups))
         except Exception as exc:
-            candidate = None
+            candidate, consecutive = None, 0
             message = 'Waiting for USB service (%s)' % type(exc).__name__
         if message != last:
             print(message, flush=True)
@@ -1300,13 +1302,15 @@ async def run_warm_sessions(args, server_class, udid, stop, make_tunnel=usb_tunn
     """
     recovering = False
     open_failures = 0
+    rapid_losses = 0
     while not stop.is_set():
         epoch = uuid.uuid4().hex
         setup_status(args.status_file, 'starting', 'Connecting USB iPhone...', session=epoch)
         tunnel = make_tunnel(udid)
         server = None
         lost = False
-        opened = False
+        opened_at = None
+        ended_at = None
         # No task from this session may survive into the next one.
         before = asyncio.all_tasks()
         try:
@@ -1314,7 +1318,7 @@ async def run_warm_sessions(args, server_class, udid, stop, make_tunnel=usb_tunn
             actual = getattr(rsd, 'udid', None)
             if not actual or normalize_usb_serial(actual) != normalize_usb_serial(udid):
                 raise RuntimeError('USB tunnel device identity mismatch')
-            opened = True
+            opened_at = time.monotonic()
             open_failures = 0
             if stop.is_set():
                 return 0
@@ -1336,7 +1340,7 @@ async def run_warm_sessions(args, server_class, udid, stop, make_tunnel=usb_tunn
                     lost = normalize_usb_serial(udid) not in {normalize_usb_serial(s) for s in serials}
                 except Exception:
                     pass
-            if not lost and not opened and not stop.is_set() and retryable_warm_open(exc):
+            if not lost and opened_at is None and not stop.is_set() and retryable_warm_open(exc):
                 open_failures += 1
                 if open_failures <= WARM_OPEN_RETRY_LIMIT:
                     # USB may already be present while lockdown/remoted is
@@ -1346,6 +1350,7 @@ async def run_warm_sessions(args, server_class, udid, stop, make_tunnel=usb_tunn
             if not lost:
                 LOG.warning('Warm session failed (%s); use cold recovery', type(exc).__name__)
         finally:
+            ended_at = time.monotonic()
             try:
                 await asyncio.wait_for(tunnel.aclose(), timeout=4)
             except Exception as exc:
@@ -1369,7 +1374,12 @@ async def run_warm_sessions(args, server_class, udid, stop, make_tunnel=usb_tunn
         # Publish even when the same phone is already present; the viewer can
         # distinguish completed teardown from a wedged previous tunnel.
         setup_status(args.status_file, 'waiting', 'Waiting for the previously connected USB iPhone.')
-        selected = await until_stopped(select_usb(args.status_file, expected=udid), stop)
+        # Do not reopen on a brief attach pulse. Increase settling for rapid
+        # open/loss cycles without delaying normal first-time discovery.
+        quick_loss = opened_at is None or ended_at - opened_at < 3
+        rapid_losses = min(5, rapid_losses + 1) if quick_loss else 0
+        stable_scans = 4 + max(0, rapid_losses - 1)
+        selected = await until_stopped(select_usb(args.status_file, expected=udid, stable_scans=stable_scans), stop)
         if selected is None:
             return 0
         udid = selected

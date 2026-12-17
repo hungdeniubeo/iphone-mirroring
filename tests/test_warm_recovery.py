@@ -12,6 +12,34 @@ from test_bridge import FakeServer, bridge, _respond
 
 
 class WarmRecovery(unittest.IsolatedAsyncioTestCase):
+    async def test_reattach_waits_for_same_phone_past_short_attach_pulses(self):
+        scans=AsyncMock(side_effect=[
+            {'phone','other'},{'phone'},{'other'},
+            {'phone'},{'phone'},OSError('mux restarting'),
+            {'other'},{'phone','other'},{'phone'},{'phone'},{'phone'},
+        ])
+        chosen=await bridge.select_usb(expected='phone',scan=scans,interval=0,stable_scans=4)
+        self.assertEqual(chosen,'phone')
+        self.assertEqual(scans.await_count,11)
+
+    async def test_repeated_short_lived_tunnels_increase_reattach_settling(self):
+        args=types.SimpleNamespace(status_file=None,parent=0,port=0,rctl=False)
+        stop=asyncio.Event();starts=[]
+        class Server:
+            def __init__(self,*a,**kw):
+                self._device_disconnected=asyncio.Event()
+            async def serve(self):
+                starts.append(self._native_epoch)
+                if len(starts)==4:stop.set()
+                else:self._device_disconnected.set()
+        def make(serial):
+            self.assertEqual(serial,'phone')
+            return types.SimpleNamespace(aopen=AsyncMock(return_value=types.SimpleNamespace(udid=serial)),aclose=AsyncMock())
+        with patch.object(bridge,'select_usb',new=AsyncMock(return_value='phone')) as select:
+            self.assertEqual(await bridge.run_warm_sessions(args,Server,'phone',stop,make),0)
+        self.assertEqual([call.kwargs['stable_scans'] for call in select.await_args_list],[4,5,6])
+        self.assertEqual(len(set(starts)),4)
+
     async def test_tcp_transport_monitor_detects_either_worker_exit(self):
         for direction in ('_tun_read_task','_sock_read_task'):
             other = '_sock_read_task' if direction == '_tun_read_task' else '_tun_read_task'

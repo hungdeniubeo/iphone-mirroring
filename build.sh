@@ -13,11 +13,16 @@ if [[ -z "$uv_path" ]]; then
 fi
 [[ -n "$uv_path" && -x "$uv_path" ]] || { echo 'Source builds require uv (https://docs.astral.sh/uv/getting-started/installation/).' >&2; exit 1; }
 app="$PWD/Unimirror.app"
-if pgrep -x iPhoneMirrorUnified >/dev/null 2>&1; then echo 'Quit Unimirror (Cmd+Q) first.' >&2; exit 1; fi
 build_only=0; dev=0; kernel=0
 for arg in "$@"; do
   case "$arg" in --build-only) build_only=1;; --dev) dev=1;; --kernel) kernel=1;; *) echo "Unknown build option: $arg" >&2; exit 1;; esac
 done
+# An isolated --build-only never launches the app or replaces a running bundle.
+# Keep the guard when the target exists or the command would open the result.
+if pgrep -x iPhoneMirrorUnified >/dev/null 2>&1 && [[ "$build_only" != 1 || -e "$app" || -L "$app" ]]; then
+  echo 'Quit Unimirror (Cmd+Q) first.' >&2
+  exit 1
+fi
 stage="$(mktemp -d "$PWD/.unified-build.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 bundle="$stage/Unimirror.app"

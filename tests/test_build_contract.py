@@ -59,3 +59,26 @@ class NativeBuildContract(unittest.TestCase):
     def test_unknown_test_mode_fails(self):
         result = subprocess.run(['/bin/bash',str(ROOT/'test.sh'),'--unknown'], capture_output=True, timeout=5)
         self.assertEqual(result.returncode,2)
+
+    def test_isolated_build_does_not_require_quitting_installed_app(self):
+        for name,command in {
+            'uname':'echo Darwin',
+            'sw_vers':'echo 26.0',
+            'xcrun':'exit 0',
+            'uv':'exit 0',
+            'pgrep':'exit 0',
+            'mktemp':'echo isolated-stage >&2; exit 77',
+        }.items():
+            stub=self.root/name
+            stub.write_text('#!/bin/bash\n'+command+'\n')
+            stub.chmod(0o755)
+        build=self.root/'build.sh'
+        build.write_bytes((ROOT/'build.sh').read_bytes())
+        def run(*args):
+            return subprocess.run(['/bin/bash',str(build),*args],env=self.env,capture_output=True,text=True,timeout=5)
+        isolated=run('--build-only')
+        self.assertEqual(isolated.returncode,77,isolated.stderr)
+        self.assertIn('isolated-stage',isolated.stderr)
+        self.assertIn('Quit Unimirror',run().stderr)
+        (self.root/'Unimirror.app').mkdir()
+        self.assertIn('Quit Unimirror',run('--build-only').stderr)

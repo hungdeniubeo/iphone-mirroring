@@ -3397,7 +3397,8 @@ async def run_action(args):
         emit('installed',installedBundle=quick_requested_bundle(args),librarySaved=bool(args.remember))
         return
     # Unattended checks must never start a new trust/pairing prompt.
-    pairing = {'autopair': False} if args.action == 'snapshot' and getattr(args, 'already_paired', False) else {}
+    expiry_only = args.action == 'snapshot' and getattr(args, 'expiry_only', False)
+    pairing = {'autopair': False} if expiry_only or (args.action == 'snapshot' and getattr(args, 'already_paired', False)) else {}
     async with await asyncio.wait_for(create_using_usbmux(serial=serial, connection_type='USB', pair_timeout=20, **pairing), 30) as lockdown:
         # Check both transport enumeration and the paired endpoint, never a Wi-Fi device.
         if lockdown.udid != serial:
@@ -3425,7 +3426,7 @@ async def run_action(args):
             async with InstallationProxyService(lockdown=lockdown) as proxy:
                 raw = await proxy.get_apps(application_type='User')
                 apps = normalize_apps(raw)
-            fresh=await reconcile_pending_updates(lockdown,apps,serial,InstallationProxyService)
+            fresh=None if expiry_only else await reconcile_pending_updates(lockdown,apps,serial,InstallationProxyService)
             if fresh is not None:
                 raw=fresh;apps=normalize_apps(raw)
             apps = await device_profile_expiry(lockdown, apps, raw, serial)
@@ -3554,6 +3555,7 @@ def main(argv=None):
     parser.add_argument('--approve-restore',action='store_true')
     parser.add_argument('--icons', action='store_true')
     parser.add_argument('--already-paired', action='store_true', help='Snapshot an already trusted USB device without prompting to pair.')
+    parser.add_argument('--expiry-only', action='store_true', help='Read profiles without pairing or reconciling updates.')
     parser.add_argument('--scope',choices=['photos','documents'])
     parser.add_argument('--remote')
     parser.add_argument('--page',type=int,default=0)

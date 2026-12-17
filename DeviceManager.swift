@@ -1461,19 +1461,28 @@ private struct ManagerEvent: Decodable {
             }else{self.invalidateDevice()}
         }
     }
-    func checkExpiry(alreadyPairedOnly:Bool=false,completion:@escaping ([(String,String,Double)])->Void)->Bool {
+    func checkExpiry(alreadyPairedOnly:Bool,allowRenewal:Bool,
+                     completion:@escaping (Bool,[(String,String,Double)],Int,Bool,[String],String?)->Void)->Bool {
         guard !busy,!panel.isVisible,!installerPanel.isVisible else{return false}
         backgroundRefresh=true
-        run("snapshot",arguments:alreadyPairedOnly ? ["--already-paired"] : []){[weak self] ok in
+        let flags=allowRenewal ? (alreadyPairedOnly ? ["--already-paired"] : []) : ["--expiry-only"]
+        run("snapshot",arguments:flags){[weak self] ok in
             guard let self=self else{return}
             self.backgroundRefresh=false
-            if !ok {self.invalidateDevice()}
-            let values:[(String,String,Double)]=ok ? self.apps.compactMap { app in
-                guard let expiry=app.knownExpiry,let target=self.device else{return nil}
+            guard ok,let target=self.device else{
+                self.invalidateDevice();completion(false,[],0,false,[],self.lastError);return
+            }
+            let values:[(String,String,Double)]=self.apps.compactMap { app in
+                guard let expiry=app.knownExpiry else{return nil}
                 return (target.id+":"+app.bundleID,app.name,expiry)
-            }:[]
-            completion(values)
-            if ok{self.attemptAutoRenewal()}
+            }
+            let consent=Set(Self.autoConsent)
+            let enrolled=self.apps.filter{consent.contains(AutoRenewPolicy.key(device:target.id,bundle:$0.bundleID))}
+            let hours=AutoRenewPolicy.configuredHours
+            let due=enrolled.filter{AutoRenewPolicy.due($0,hours:hours)}
+                .sorted{($0.knownExpiry ?? .infinity)<($1.knownExpiry ?? .infinity)}.map(\.name)
+            completion(true,values,enrolled.count,enrolled.contains{$0.knownExpiry != nil},due,nil)
+            if allowRenewal{self.attemptAutoRenewal()}
         }
         return true
     }

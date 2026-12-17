@@ -3,7 +3,8 @@ import sys
 import types
 import unittest
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
+import device_tools
 from device_tools import annotate_profile_expiry, device_profile_expiry
 
 BUNDLE = 'test.demo'
@@ -80,3 +81,37 @@ class ProfileServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rows, [{'bundleID': BUNDLE}])
         else:
             self.assertEqual(rows[0]['profileExpiry'], DATE.timestamp())
+
+class ManualExpirySnapshotTests(unittest.IsolatedAsyncioTestCase):
+    async def test_manual_check_never_pairs_or_reconciles_installations(self):
+        lockdown=types.SimpleNamespace(udid='phone')
+        proxy=types.SimpleNamespace(get_apps=AsyncMock(return_value={}))
+        @contextlib.asynccontextmanager
+        async def connection():
+            yield lockdown
+        @contextlib.asynccontextmanager
+        async def service(**kwargs):
+            self.assertIs(kwargs['lockdown'],lockdown)
+            yield proxy
+        connect=AsyncMock(side_effect=lambda **_:connection())
+        scan=AsyncMock(return_value=[types.SimpleNamespace(serial='phone',is_usb=True)])
+        modules={
+            'pymobiledevice3.usbmux':types.SimpleNamespace(list_devices=scan),
+            'pymobiledevice3.lockdown':types.SimpleNamespace(create_using_usbmux=connect),
+            'pymobiledevice3.services.installation_proxy':types.SimpleNamespace(InstallationProxyService=service),
+            'pymobiledevice3.services.streaming_zip_conduit':types.SimpleNamespace(StreamingZipConduitService=None),
+        }
+        args=types.SimpleNamespace(action='snapshot',device=None,expiry_only=True)
+        with patch.dict(sys.modules,modules), \
+             patch.object(device_tools,'device_info',AsyncMock(return_value={'id':'phone'})), \
+             patch.object(device_tools,'device_profile_expiry',AsyncMock(return_value=[])) as profiles, \
+             patch.object(device_tools,'reconcile_pending_updates',AsyncMock()) as reconcile, \
+             patch.object(device_tools,'emit') as emit:
+            await device_tools.run_action(args)
+        connect.assert_awaited_once_with(serial='phone',connection_type='USB',pair_timeout=20,autopair=False)
+        profiles.assert_awaited_once()
+        reconcile.assert_not_awaited()
+        self.assertEqual(emit.call_args_list,[
+            call('progress',text='Connecting to the selected iPhone…'),
+            call('snapshot',device={'id':'phone'},apps=[]),
+        ])

@@ -285,3 +285,10 @@ A release is not considered hardware-validated until these results are recorded.
 - On a physical Mac, enable background mode and close the main window. Verify one due, explicitly enrolled test app renews on a trusted USB iPhone, remains launchable, and has a verified history entry. Verify no automatic second attempt and no trust prompt on an unpaired iPhone. Explicit Quit must stop checking.
 - Enable hidden startup and Launch at Login; check System Settings approval, sign out and sign back in. The menu-bar icon should return without opening the main window or starting the mirroring bridge. Click Open (or click the Dock icon) to show the window and start mirroring. Disable Launch at Login and verify it does not start at the next login.
 - Verify automatic renewal stays paused while an Update is in progress. On an installed v2.2.3 copy, try the in-app update after v2.2.5 is published and verify the relaunched build and settings.
+
+## v2.2.6 — USB interruption and profile status
+
+- With one trusted iPhone on USB and live video, briefly unplug and replug normally. Repeat after a longer pause and in portrait/landscape. Verify the frozen frame is labeled interrupted, no old touches are replayed, then verify fresh video and one new gesture after recovery.
+- With a second device attached, remove the original target and leave the other device attached. Automatic recovery must not select it. Reconnect the original target; only it should resume. Explicit Reconnect still permits intentional reselection.
+- With the Mac awake and a noncritical enrolled app due, note its old expiry and create disposable test data. Close only the main window with background enabled. Require a later verified expiry in Renewal History, successful iPhone launch, and the same disposable data. Unchanged expiry is not a pass.
+- Check Profiles Now with no USB device, multiple devices, and one trusted device. Verify messages and last-check time; it must not request pairing, re-sign or reinstall anything.

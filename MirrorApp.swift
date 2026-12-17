@@ -437,18 +437,22 @@ private final class MirrorDockHost:NSView {
 // Standby is a separate native view: its rounded corners never mask the video.
 private final class MirrorStandbyView:NSView {
     private let symbol=NSImageView()
+    private let backdrop=CAGradientLayer()
     private let brand=NSTextField(labelWithString:"Unimirror")
     private let headline=NSTextField(labelWithString:"Waiting for iPhone")
     private let hint=NSTextField(labelWithString:"Connect via USB. Unlock and trust this Mac.")
     override init(frame:NSRect) {
         super.init(frame:frame);wantsLayer=true
         layer?.cornerRadius=3;layer?.cornerCurve = .continuous;layer?.masksToBounds=true
-        layer?.backgroundColor=NSColor(srgbRed:0.075,green:0.055,blue:0.15,alpha:1).cgColor
+        backdrop.colors=[NSColor(srgbRed:0.17,green:0.13,blue:0.29,alpha:1).cgColor,
+                         NSColor(srgbRed:0.061,green:0.050,blue:0.116,alpha:1).cgColor]
+        backdrop.startPoint=CGPoint(x:0.18,y:1);backdrop.endPoint=CGPoint(x:0.72,y:0)
+        layer?.addSublayer(backdrop)
         let icon=UnimirrorBrand.icon
         symbol.image=icon ?? NSImage(systemSymbolName:"iphone",accessibilityDescription:"iPhone")?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:38,weight:.light))
         if icon==nil {symbol.contentTintColor=NSColor.white.withAlphaComponent(0.80)}
         symbol.imageScaling = .scaleProportionallyDown
-        brand.font = .systemFont(ofSize:21,weight:.bold)
+        brand.font = .systemFont(ofSize:23,weight:.semibold)
         brand.textColor=NSColor.white
         brand.maximumNumberOfLines=1
         for field in [brand,headline,hint] {
@@ -456,7 +460,7 @@ private final class MirrorStandbyView:NSView {
             addSubview(field)
         }
         headline.textColor=NSColor.white.withAlphaComponent(0.94);headline.maximumNumberOfLines=2
-        hint.textColor=NSColor.white.withAlphaComponent(0.64);hint.maximumNumberOfLines=3
+        hint.textColor=NSColor.white.withAlphaComponent(0.76);hint.maximumNumberOfLines=3
         addSubview(symbol)
     }
     required init?(coder:NSCoder){fatalError("init(coder:) not supported")}
@@ -467,6 +471,9 @@ private final class MirrorStandbyView:NSView {
     }
     override func layout(){
         super.layout()
+        CATransaction.begin();CATransaction.setDisableActions(true)
+        backdrop.frame=bounds
+        CATransaction.commit()
         // Compact text at minimum window size and in landscape. All frames
         // remain inside this screen rather than spanning the whole window.
         let compact=bounds.width<148 || bounds.height<170
@@ -543,7 +550,7 @@ private final class MirrorPhoneStage:NSView {
     }
 }
 
-@MainActor final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuItemValidation,UNUserNotificationCenterDelegate {
+@MainActor final class MirrorController:NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuItemValidation,NSMenuDelegate,UNUserNotificationCenterDelegate {
     private var window:NSWindow!, phone:PhoneView!
     private var statusDot:NSView!
     private var statusChip:MirrorStatusChip!
@@ -557,16 +564,22 @@ private final class MirrorPhoneStage:NSView {
     private var deviceManager:DeviceManager?
     private var expiryTimer:Timer?, lastExpiryCheck=0.0
     private var statusItem:NSStatusItem?
+    private var expiryCheckRunning=false
+    private var expiryCheckedAt:Date?
+    private var expirySummary="No profile check yet"
+    private var renewalSummary:String?
     private var didStartBridge=false
+    private var showingUSBRecovery=false
     private let backgroundKey="iPhoneMirror.backgroundRenewal.v1"
     private let startHiddenKey="iPhoneMirror.startHidden.v1"
     private var backgroundRenewal:Bool {UserDefaults.standard.bool(forKey:backgroundKey)}
     private var startHidden:Bool {backgroundRenewal && UserDefaults.standard.bool(forKey:startHiddenKey)}
-    private var canPollRenewal:Bool {
-        ((connected && window.isVisible) || backgroundRenewal) && !closing && !recording && !recordingStopping
+    private var canCheckProfiles:Bool {
+        !closing && !recording && !recordingStopping
         && !phone.playingTouches && !phone.recordingTouches && window.attachedSheet==nil
         && NSApp.modalWindow==nil && updater?.isCheckingOrInstalling != true
     }
+    private var canPollRenewal:Bool {canCheckProfiles && ((connected && window.isVisible) || backgroundRenewal)}
     private var expiryAlerts:Bool {UserDefaults.standard.bool(forKey:"iPhoneMirror.expiryAlerts.v1")}
     private let renewalAlertsKey="iPhoneMirror.renewalAlerts.v1"
     private var renewalAlerts:Bool {UserDefaults.standard.object(forKey:renewalAlertsKey) as? Bool ?? true}
@@ -635,6 +648,13 @@ private final class MirrorPhoneStage:NSView {
     private func makeStatusMenu()->NSMenu {
         let menu=NSMenu(title:"Unimirror")
         menu.addItem(actionItem("Open Unimirror",#selector(showMainWindow(_:))))
+        menu.addItem(.separator())
+        for tag in 1...4 {
+            let row=NSMenuItem(title:"",action:nil,keyEquivalent:"")
+            row.tag=tag;row.isEnabled=false;menu.addItem(row)
+        }
+        menu.addItem(actionItem("Check Profiles Now",#selector(checkProfilesNow(_:))))
+        menu.addItem(actionItem("Open App Manager…",#selector(showManagerFromStatusMenu(_:))))
         menu.addItem(actionItem("Renewal History…",#selector(showHistoryFromStatusMenu(_:))))
         menu.addItem(.separator())
         menu.addItem(actionItem("Keep Auto Renew Running in Background",#selector(toggleBackgroundRenewal(_:))))
@@ -644,7 +664,36 @@ private final class MirrorPhoneStage:NSView {
         menu.addItem(actionItem("Check for Updates…",#selector(checkUpdateFromStatusMenu(_:))))
         let quit=NSMenuItem(title:"Quit Unimirror",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"")
         quit.target=NSApp;menu.addItem(quit)
+        menu.delegate=self
         return menu
+    }
+    func menuNeedsUpdate(_ menu:NSMenu) {
+        let mode: String
+        if !DeviceManager.hasAutoRenew {mode="Auto Renew · no apps enrolled"}
+        else {mode=backgroundRenewal ? "Auto Renew · background on" : "Auto Renew · background off"}
+        let freshness=expiryCheckedAt.map{"Last checked "+$0.formatted(date:.abbreviated,time:.shortened)}
+        let rows=[mode,expiryCheckRunning ? "Checking iPhone profiles…" : expirySummary,freshness ?? "",renewalSummary ?? ""]
+        for (index,value) in rows.enumerated() {
+            guard let row=menu.item(withTag:index+1) else{continue}
+            row.title=value;row.isHidden=value.isEmpty
+            row.attributedTitle=NSAttributedString(string:value,attributes:[
+                .font:NSFont.systemFont(ofSize:index==0 ? 13:11,weight:index==0 ? .semibold:.regular),
+                .foregroundColor:index==0 ? NSColor.labelColor:NSColor.secondaryLabelColor
+            ])
+        }
+    }
+    @objc private func showManagerFromStatusMenu(_ sender:Any?){
+        showMainWindow(sender);showDeviceManager(sender)
+    }
+    @objc private func checkProfilesNow(_ sender:Any?){checkProfiles(manual:true)}
+    private func profileCheckMessage(_ error:String?)->String {
+        let lower=error?.lowercased() ?? ""
+        if lower.contains("found 0") {return "No USB iPhone · connect and unlock it"}
+        if lower.contains("connect and trust exactly one") {return "More than one USB iPhone · connect just one"}
+        if lower.contains("pair") || lower.contains("password") || lower.contains("locked") || lower.contains("lockdown") {
+            return "Cannot read profiles · unlock and trust this Mac"
+        }
+        return "Could not check profiles · check USB and try again"
     }
     @objc private func showMainWindow(_ sender:Any?){
         guard !closing else{return}
@@ -830,7 +879,9 @@ private final class MirrorPhoneStage:NSView {
         statusLabel.stringValue=compactTitles[title] ?? title
         statusLabel.toolTip=text;statusDot.toolTip=text
         statusChip.toolTip=text;statusChip.setAccessibilityLabel("Connection status: "+text)
-        statusDot.layer?.backgroundColor=(ready ? NSColor.systemGreen : NSColor.systemOrange).cgColor
+        let tint:NSColor=ready ? .systemGreen : (title=="Waiting for iPhone" ? .secondaryLabelColor : .systemOrange)
+        statusDot.layer?.backgroundColor=tint.cgColor
+        statusChip.fill=tint.withAlphaComponent(ready ? 0.12:0.10);statusChip.needsDisplay=true
         let hint:String
         switch title {
         case "Waiting for iPhone":hint="Connect via USB. Unlock and trust this Mac."
@@ -842,6 +893,13 @@ private final class MirrorPhoneStage:NSView {
         default:hint="Check USB and click Reconnect."
         }
         if ready || title=="Setup required" || title=="Developer Mode required" {holdLastFrame=false}
+        if holdLastFrame && !ready {
+            showingUSBRecovery=true
+            setClipStatus("USB interrupted · reconnecting automatically")
+        }else if showingUSBRecovery {
+            showingUSBRecovery=false
+            setClipStatus(ready ? (clipboardEnabled ? "Clipboard sync on · ⌘C / ⌘V" : "Clipboard sync off") : hint)
+        }
         phoneStage.setLive(ready || holdLastFrame,title:title,subtitle:hint,detail:text)
     }
     private func setClipStatus(_ text:String) {
@@ -931,7 +989,8 @@ private final class MirrorPhoneStage:NSView {
             dockHost.heightAnchor.constraint(greaterThanOrEqualToConstant:MirrorWindowLayout.dockMinimumHeight),
             dockHost.heightAnchor.constraint(lessThanOrEqualToConstant:MirrorWindowLayout.dockPreferredHeight)
         ])
-        clipLabel=label("⌘C / ⌘V · Text sync off",size:10);clipLabel.alignment = .center
+        clipLabel=label(clipboardEnabled ? "Clipboard sync on · ⌘C / ⌘V" : "Clipboard sync off",size:10)
+        clipLabel.font = .systemFont(ofSize:10,weight:.medium);clipLabel.alignment = .center
         clipLabel.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
         clipLabel.translatesAutoresizingMaskIntoConstraints=false
         // Keep full telemetry in Diagnostics instead of constantly displaying debug numbers.
@@ -1207,11 +1266,24 @@ private final class MirrorPhoneStage:NSView {
         let id=notification.request.identifier
         completionHandler(id.hasPrefix("renewal-success-") || id.hasPrefix("renewal-failure-") ? [.banner,.list,.sound]:[])
     }
+    nonisolated func userNotificationCenter(_ center:UNUserNotificationCenter,didReceive response:UNNotificationResponse,withCompletionHandler completionHandler:@escaping ()->Void){
+        let id=response.notification.request.identifier
+        guard response.actionIdentifier==UNNotificationDefaultActionIdentifier,
+              id.hasPrefix("renewal-success-") || id.hasPrefix("renewal-failure-") else{completionHandler();return}
+        DispatchQueue.main.async { [weak self] in
+            self?.showHistoryFromStatusMenu(nil)
+            completionHandler()
+        }
+    }
     private func ensureDeviceManager(){
         guard deviceManager==nil else{return}
         let manager=DeviceManager()
-        manager.onRenewalSuccess={[weak self] notice in self?.postRenewalNotice(notice)}
-        manager.onRenewalFailure={[weak self] notice in self?.postRenewalNotice(notice,failure:true)}
+        manager.onRenewalSuccess={[weak self] notice in
+            self?.renewalSummary=notice.title;self?.postRenewalNotice(notice)
+        }
+        manager.onRenewalFailure={[weak self] notice in
+            self?.renewalSummary=notice.title;self?.postRenewalNotice(notice,failure:true)
+        }
         deviceManager=manager
     }
     @objc private func toggleRenewalAlerts(_ sender:Any?){
@@ -1283,14 +1355,29 @@ private final class MirrorPhoneStage:NSView {
             }
         }
     }
-    private func pollExpiryAlerts() {
-        guard (expiryAlerts || DeviceManager.hasAutoRenew),canPollRenewal else{return}
+    private func pollExpiryAlerts() {checkProfiles(manual:false)}
+    private func checkProfiles(manual:Bool) {
+        guard !expiryCheckRunning,canCheckProfiles else{return}
         let uptime=ProcessInfo.processInfo.systemUptime
-        guard lastExpiryCheck==0 || uptime-lastExpiryCheck>=900 else{return}
+        if !manual {
+            guard (expiryAlerts || DeviceManager.hasAutoRenew),canPollRenewal,
+                  lastExpiryCheck==0 || uptime-lastExpiryCheck>=900 else{return}
+        }
         ensureDeviceManager()
         deviceManager?.autoAllowed={[weak self] in self?.canPollRenewal == true}
-        if deviceManager?.checkExpiry(alreadyPairedOnly:backgroundRenewal,completion:{[weak self] values in
-            guard let self=self,self.expiryAlerts,self.canPollRenewal else{return}
+        expiryCheckRunning=true
+        let started=deviceManager?.checkExpiry(alreadyPairedOnly:manual || backgroundRenewal,allowRenewal:!manual,
+                                                completion:{[weak self] success,values,enrolled,knownEnrolled,due,error in
+            guard let self=self else{return}
+            self.expiryCheckRunning=false;self.expiryCheckedAt=Date()
+            if !success {self.expirySummary=self.profileCheckMessage(error);return}
+            if let first=due.first {
+                let short=String(first.prefix(29))
+                self.expirySummary=(due.count==1 ? "Due: " : "\(due.count) due · ")+short
+            }else if enrolled==0 {self.expirySummary="No Auto Renew apps on this iPhone"}
+            else if !knownEnrolled {self.expirySummary="Enrolled profile expiry is unavailable"}
+            else {self.expirySummary="No enrolled profile due right now"}
+            guard !manual,self.expiryAlerts,self.canPollRenewal else{return}
             let now=Date().timeIntervalSince1970
             let defaults=UserDefaults.standard,key="iPhoneMirror.expiryNotices.v1"
             var seen=defaults.stringArray(forKey:key) ?? []
@@ -1307,9 +1394,17 @@ private final class MirrorPhoneStage:NSView {
                 seen.append(token)
             }
             defaults.set(Array(seen.suffix(512)),forKey:key)
-        })==true {lastExpiryCheck=uptime}
+        })==true
+        if !started {expiryCheckRunning=false}
+        else if !manual {lastExpiryCheck=uptime}
     }
     func validateMenuItem(_ menuItem:NSMenuItem)->Bool {
+        if menuItem.action == #selector(checkProfilesNow(_:)){
+            return canCheckProfiles && !expiryCheckRunning && deviceManager?.isDeviceOperationRunning != true
+        }
+        if menuItem.action == #selector(showManagerFromStatusMenu(_:)){
+            return window.attachedSheet==nil && deviceManager?.isDeviceOperationRunning != true
+        }
         if menuItem.action == #selector(toggleBackgroundRenewal(_:)){
             menuItem.state=backgroundRenewal ? .on:.off;return true
         }
@@ -1724,7 +1819,7 @@ private final class MirrorPhoneStage:NSView {
         cancelInputHandshake();setLiveActivity(false)
         phone.stopInputLocally();pump?.reset();clipboard?.setConnected(false);connected=false;setControls(false);setStatus("Reconnecting…")
         guard let process=bridge else{launchBridge();return}
-        restartRequested=true;restartImmediate=manual || confirmedLoss
+        restartRequested=true;restartImmediate=manual
         setupTimer?.invalidate();setupTimer=nil;stream?.stop(preserveImage:holdLastFrame)
         finishBridgeRestartRequest(process,generation:bridgeGeneration,confirmedLoss:confirmedLoss)
     }
@@ -1781,7 +1876,7 @@ private final class MirrorPhoneStage:NSView {
             self.restartRequested=false;self.restartImmediate=false;self.restartManual=false;self.restartWork?.cancel();self.restartWork=nil;self.clearSetup();self.bridgeGeneration+=1
             self.dropBridgeClient(preserveImage:self.holdLastFrame);self.bridge=nil
             try? self.logHandle?.close();self.logHandle=nil
-            if (requested && immediate) || (!requested && proc.terminationStatus==43) {self.launchBridge()}
+            if requested && immediate {self.launchBridge()}
             else if proc.terminationStatus==42 && !requested {self.setStatus(setup?.message ?? "Developer Disk Image setup failed. Click Reconnect after checking the iPhone.")}
             else {
                 if !requested {self.bridgeRestartCount+=1;self.lastRecoveryReason="USB bridge exited (\(proc.terminationStatus))"}
@@ -1907,6 +2002,11 @@ private final class MirrorPhoneStage:NSView {
         test("status-menu-launch-at-login",statusMenu.items.contains{$0.action == #selector(toggleLaunchAtLogin(_:))})
         test("status-menu-background-renewal",statusMenu.items.contains{$0.action == #selector(toggleBackgroundRenewal(_:))})
         test("status-menu-quit",statusMenu.items.last?.action == #selector(NSApplication.terminate(_:)))
+        menuNeedsUpdate(statusMenu)
+        test("status-menu-has-manual-check",statusMenu.items.contains{$0.action == #selector(checkProfilesNow(_:))})
+        test("status-menu-no-stale-date-on-launch",statusMenu.item(withTag:3)?.isHidden==true)
+        test("status-menu-usb-absent-message",profileCheckMessage("Connect and trust exactly one USB iPhone; found 0.").contains("No USB"))
+        test("status-menu-multiple-usb-message",profileCheckMessage("Connect and trust exactly one USB iPhone; found 2.").contains("More than one"))
         let initialSize=MirrorWindowLayout.preferredSize(visible:NSScreen.main?.visibleFrame.size ?? NSSize(width:900,height:900))
         let actualSize=window.contentRect(forFrameRect:window.frame).size
         test("compact-default-size",abs(actualSize.width-initialSize.width)<1 && abs(actualSize.height-initialSize.height)<1)
