@@ -191,6 +191,16 @@ class ManagedUpdateTests(unittest.IsolatedAsyncioTestCase):
         dt.sign_ipa.assert_not_awaited();dt.verified_install.assert_not_awaited()
         self.assert_old(ORIGINAL);self.assert_old(CLONE)
 
+    async def test_missing_original_key_blocks_batch(self):
+        dt.signing_teams.side_effect = None
+        dt.signing_teams.return_value = []
+        with self.assertRaisesRegex(dt.DeviceError, 'Restore certificate'):
+            await self.run_update()
+        dt.sign_ipa.assert_not_awaited()
+        dt.verified_install.assert_not_awaited()
+        self.assert_old(ORIGINAL)
+        self.assert_old(CLONE)
+
     async def test_corrupt_saved_ipa_blocks_batch(self):
         self.saved[CLONE][1].write_bytes(b'bad')
         with self.assertRaisesRegex(dt.DeviceError,'integrity'):await self.run_update()

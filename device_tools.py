@@ -2335,8 +2335,9 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
                 if not saved:
                     raise DeviceError('Profile renewal could not finish. No app was reinstalled.\n\n'+str(exc)+'\n\nA newer Apple profile is required even when an IPA is available. No original IPA is required for direct profile renewal.') from exc
                 record,archive=saved
-                if row['version']!=record['version'] or file_digest(archive)!=record['sha256']:
-                    raise DeviceError('Cached IPA version or integrity changed. Nothing was installed.')
+                if (row['version']!=record['version'] or file_digest(archive)!=record['sha256']
+                        or text_value(metadata.get('CFBundleVersion'),'Unknown')!=record_build(record,archive)):
+                    raise DeviceError('Cached IPA version, build or integrity changed. Nothing was installed.')
                 matches=matching_device_profiles(bundle,metadata,profiles)
                 # Reject a cached signature that no longer corresponds to the
                 # actual device profile. A different key could break data access.
@@ -2525,7 +2526,7 @@ async def prepare_managed_update(target,source,serial,list_devices,connect,proxy
     row,metadata,profiles=await read_renewal_target(serial,bundle,list_devices,connect,proxy_type,profile_blobs=blobs)
     base=check_update_target(target,record,{bundle:metadata},profiles,serial)
     if not any(r['id']==record['team'] and r['identity']==record['identity'] for r in await signing_teams(record['identity'])):
-        raise DeviceError('The original Apple Development private key is unavailable. Nothing was installed.')
+        raise DeviceError('The original Apple Development private key is unavailable for '+bundle+'. Restore certificate '+record['identity']+' (Team '+record['team']+') in Keychain. Nothing was installed.')
     # Preserve each installed display name, even for different clones. Use
     # the version/build from the incoming IPA, not old manual overrides.
     name=validated_display_name(row['name'])
