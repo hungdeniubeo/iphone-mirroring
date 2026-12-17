@@ -16,6 +16,7 @@ import hashlib
 import importlib.metadata
 import io
 import json
+import math
 import os
 import plistlib
 import re
@@ -2367,6 +2368,31 @@ async def recover_unknown_renewal(bundle,row,metadata,profiles,serial,list_devic
             await verify_installed_candidate(lockdown,proxy_type,candidate,serial,require_profile=True)
         remember_profile_evidence(serial,bundle,candidate.get('profileEvidence'))
         emit('progress',text='Renewed profile verified on iPhone · launch the app to confirm.')
+    proof=candidate.get('profileEvidence')
+    return proof.get('expiry') if isinstance(proof,dict) else None
+
+
+AUTO_RENEW_HOURS = (24, 48, 72)
+
+
+def auto_renew_due(expiry, hours=24, now=None):
+    """Match the native scheduling window; reject invalid input before provisioning."""
+    if type(hours) is not int or hours not in AUTO_RENEW_HOURS:
+        return False
+    if type(expiry) not in (int, float) or not math.isfinite(expiry) or abs(expiry) >= 253402300800:
+        return False
+    now = datetime.now(timezone.utc).timestamp() if now is None else now
+    return expiry <= now + hours * 3600
+
+
+def emit_renewal_readback(bundle, previous, renewed):
+    # Only call after the existing verified profile/installation readback.
+    # Missing or malformed metadata must not be turned into a success record.
+    def valid(value):
+        return type(value) in (int, float) and math.isfinite(value) and 0 < value < 253402300800
+    if not valid(renewed) or (previous is not None and (not valid(previous) or renewed <= previous)):
+        return
+    emit('renewal-readback', installedBundle=bundle, previousExpiry=previous, renewedExpiry=renewed)
 
 
 async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
@@ -2382,14 +2408,16 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
             if 'profileExpiry' not in row:
                 if not manual_single:
                     raise DeviceError('Unknown expiry requires individual manual Renew. Nothing was installed.')
-                await recover_unknown_renewal(bundle,row,metadata,profiles,serial,list_devices,connect,proxy_type,progress,
+                renewed_expiry=await recover_unknown_renewal(bundle,row,metadata,profiles,serial,list_devices,connect,proxy_type,progress,
                                              repair=getattr(args,'repair_profile_folder',False))
+                emit_renewal_readback(bundle,None,renewed_expiry)
                 completed+=1
                 continue
-            if getattr(args,'auto_renew',False) and row['profileExpiry']>datetime.now(timezone.utc).timestamp()+86400:
+            if getattr(args,'auto_renew',False) and not auto_renew_due(row['profileExpiry'],getattr(args,'auto_renew_hours',24)):
                 raise DeviceError('Profile is no longer due for automatic renewal. Nothing was installed.')
             emit('progress',text=f'Renewing {completed+1}/{len(targets)}: {row["name"]}…')
             attempted_profile=False
+            renewed_expiry=None
             try:
                 old,team,identity=direct_profile_choice(bundle,metadata,profiles,serial,await local_renewal_identities())
                 attempted_profile=True
@@ -2433,14 +2461,20 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
                                            renewal_guard=(row['version'],row['profileExpiry'],current,record,archive))
                 try:
                     renewed=await quick_install(renewal,serial,list_devices,connect,progress)
-                    if isinstance(renewed,dict):remember_profile_evidence(serial,bundle,renewed.get('profileEvidence'))
+                    if isinstance(renewed,dict):
+                        proof=renewed.get('profileEvidence')
+                        remember_profile_evidence(serial,bundle,proof)
+                        if isinstance(proof,dict):renewed_expiry=proof.get('expiry')
                 except PROVISIONING_BLOCKERS+(ProfileFolderRepairRequired,InstallReadbackUnverified):
                     raise
                 except (DeviceError,OSError,ValueError,TimeoutError) as fallback:
                     raise DeviceError(str(exc)+'\n\nCached IPA fallback: '+str(fallback)) from fallback
             else:
                 await install_profile_refresh(serial,bundle,row['version'],old,data,new,list_devices,connect,proxy_type)
-                remember_profile_evidence(serial,bundle,issued_profile_evidence(new))
+                proof=issued_profile_evidence(new)
+                remember_profile_evidence(serial,bundle,proof)
+                renewed_expiry=proof['expiry']
+            emit_renewal_readback(bundle,row['profileExpiry'],renewed_expiry)
             completed+=1
         except Exception as exc:
             error_type=type(exc) if isinstance(exc,PROVISIONING_BLOCKERS+(ProfileFolderRepairRequired,ProfileNotExtended,InstallReadbackUnverified)) else DeviceError
@@ -3510,6 +3544,7 @@ def main(argv=None):
     parser.add_argument('--version-override')
     parser.add_argument('--build-override')
     parser.add_argument('--auto-renew', action='store_true')
+    parser.add_argument('--auto-renew-hours', type=int, choices=AUTO_RENEW_HOURS, default=24)
     parser.add_argument('--repair-profile-folder',action='store_true')
     parser.add_argument('--app-version')
     parser.add_argument('--source-build')

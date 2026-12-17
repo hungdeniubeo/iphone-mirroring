@@ -212,6 +212,39 @@ class ProfileMutationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(options.display_name,'Renamed')
         self.assertTrue(options.cached_only)
 
+    async def test_per_app_history_event_follows_verified_readback(self):
+        await self.run_renew()
+        dt.emit.assert_any_call('renewal-readback', installedBundle=BUNDLE,
+            previousExpiry=self.row['profileExpiry'], renewedExpiry=self.new['ExpirationDate'].timestamp())
+
+    async def test_no_history_success_after_unverified_readback(self):
+        dt.install_profile_refresh.side_effect=ConnectionError('readback interrupted')
+        with self.assertRaises(dt.DeviceError):await self.run_renew()
+        self.assertFalse(any(call.args[0]=='renewal-readback' for call in dt.emit.call_args_list))
+
+    async def test_configurable_auto_window(self):
+        # A 48-hour profile is not eligible under the default 24-hour policy.
+        self.row['profileExpiry']=datetime.now(timezone.utc).timestamp()+36*3600
+        self.args.auto_renew=True
+        with self.assertRaisesRegex(dt.DeviceError,'no longer due'):await self.run_renew()
+        dt.prepare_profile_refresh.assert_not_awaited()
+        self.args.auto_renew_hours=48
+        await self.run_renew()
+        dt.prepare_profile_refresh.assert_awaited_once()
+
+    def test_auto_policy_and_history_validation(self):
+        now=2000000000
+        self.assertTrue(dt.auto_renew_due(now+48*3600,48,now))
+        self.assertFalse(dt.auto_renew_due(now+48*3600+1,48,now))
+        self.assertFalse(dt.auto_renew_due(now+1,100,now))
+        self.assertFalse(dt.auto_renew_due(float('nan'),24,now))
+        dt.emit.reset_mock()
+        dt.emit_renewal_readback(BUNDLE,now,now)
+        dt.emit_renewal_readback(BUNDLE,now,float('nan'))
+        dt.emit.assert_not_called()
+        dt.emit_renewal_readback(BUNDLE,None,now+3600)
+        dt.emit.assert_called_once_with('renewal-readback',installedBundle=BUNDLE,previousExpiry=None,renewedExpiry=now+3600)
+
     async def test_auto_not_due(self):
         self.args.auto_renew=True
         with self.assertRaisesRegex(dt.DeviceError,'no longer due'):await self.run_renew()

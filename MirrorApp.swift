@@ -558,6 +558,8 @@ private final class MirrorPhoneStage:NSView {
     private var expiryAlerts:Bool {UserDefaults.standard.bool(forKey:"iPhoneMirror.expiryAlerts.v1")}
     private let renewalAlertsKey="iPhoneMirror.renewalAlerts.v1"
     private var renewalAlerts:Bool {UserDefaults.standard.object(forKey:renewalAlertsKey) as? Bool ?? true}
+    private let renewalFailureAlertsKey="iPhoneMirror.renewalFailureAlerts.v1"
+    private var renewalFailureAlerts:Bool {UserDefaults.standard.object(forKey:renewalFailureAlertsKey) as? Bool ?? true}
     private var miniMode=false, showLiveStats=false
     private var windowLandscape=false,portraitFrame:NSRect?
     private var portraitAutosaveName:String?
@@ -669,6 +671,9 @@ private final class MirrorPhoneStage:NSView {
         deviceMenu.addItem(actionItem("Stop Touch Playback",#selector(stopTouchMacro(_:))))
         deviceMenu.addItem(actionItem("IPA Expiry Notifications",#selector(toggleExpiryAlerts(_:))))
         deviceMenu.addItem(actionItem("IPA Renewal Success Notifications",#selector(toggleRenewalAlerts(_:))))
+        deviceMenu.addItem(actionItem("Auto Renew Failure Notifications",#selector(toggleRenewalFailureAlerts(_:))))
+        deviceMenu.addItem(actionItem("Auto Renew Settings…",#selector(showAutoRenewSettings(_:))))
+        deviceMenu.addItem(actionItem("Renewal History…",#selector(showRenewalHistory(_:))))
         deviceMenu.addItem(actionItem("Prepare / Reconnect iPhone",#selector(reconnect(_:))))
         deviceMenu.addItem(.separator())
         for item in audioMenuItems()+[siriMenuItem()] {deviceMenu.addItem(item)}
@@ -1113,15 +1118,17 @@ private final class MirrorPhoneStage:NSView {
         NSWorkspace.shared.open([url],withApplicationAt:preview,configuration:NSWorkspace.OpenConfiguration(),completionHandler:nil)
     }
     // The OS normally suppresses notifications while the app is active.
-    // Present only renewal success notifications in the foreground, leaving
+    // Present renewal result notifications in the foreground, leaving
     // existing expiry-notification behavior unchanged.
     nonisolated func userNotificationCenter(_ center:UNUserNotificationCenter,willPresent notification:UNNotification,withCompletionHandler completionHandler:@escaping (UNNotificationPresentationOptions)->Void){
-        completionHandler(notification.request.identifier.hasPrefix("renewal-success-") ? [.banner,.list,.sound]:[])
+        let id=notification.request.identifier
+        completionHandler(id.hasPrefix("renewal-success-") || id.hasPrefix("renewal-failure-") ? [.banner,.list,.sound]:[])
     }
     private func ensureDeviceManager(){
         guard deviceManager==nil else{return}
         let manager=DeviceManager()
         manager.onRenewalSuccess={[weak self] notice in self?.postRenewalNotice(notice)}
+        manager.onRenewalFailure={[weak self] notice in self?.postRenewalNotice(notice,failure:true)}
         deviceManager=manager
     }
     @objc private func toggleRenewalAlerts(_ sender:Any?){
@@ -1134,18 +1141,51 @@ private final class MirrorPhoneStage:NSView {
             }
         }
     }
-    private func postRenewalNotice(_ notice:RenewalNotice){
-        guard renewalAlerts,!closing else{return}
+    @objc private func toggleRenewalFailureAlerts(_ sender:Any?){
+        let enabled = !renewalFailureAlerts
+        UserDefaults.standard.set(enabled,forKey:renewalFailureAlertsKey)
+        guard enabled else{return}
+        UNUserNotificationCenter.current().requestAuthorization(options:[.alert,.sound]){[weak self] allowed,_ in
+            DispatchQueue.main.async {
+                if !allowed {self?.setClipStatus("Allow Unimirror notifications in macOS System Settings")}
+            }
+        }
+    }
+    @objc private func showAutoRenewSettings(_ sender:Any?){
+        guard window.attachedSheet==nil,deviceManager?.isDeviceOperationRunning != true else{return}
+        let hours=AutoRenewPolicy.configuredHours
+        let choices=AutoRenewPolicy.allowedHours
+        let popup=NSPopUpButton(frame:NSRect(x:0,y:0,width:260,height:28),pullsDown:false)
+        popup.addItems(withTitles:choices.map{"\($0) hours before expiry"})
+        popup.selectItem(at:choices.firstIndex(of:hours) ?? 0)
+        let alert=NSAlert();alert.messageText="Auto Renew settings"
+        alert.informativeText="Choose when already opted-in apps become eligible. Unimirror must remain open with the trusted iPhone connected. Each known expiry gets one automatic attempt; Apple may refuse an early extension. Changing this setting does not reset an attempted expiry. Retry manually if needed."
+        alert.accessoryView=popup
+        alert.addButton(withTitle:"Save");alert.addButton(withTitle:"Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn,choices.indices.contains(popup.indexOfSelectedItem) else{return}
+        let selected=choices[popup.indexOfSelectedItem]
+        UserDefaults.standard.set(selected,forKey:AutoRenewPolicy.hoursKey)
+        lastExpiryCheck=0
+        setClipStatus("Auto Renew window: \(selected) hours")
+    }
+    @objc private func showRenewalHistory(_ sender:Any?){
+        guard window.attachedSheet==nil,deviceManager?.isDeviceOperationRunning != true else{return}
+        ensureDeviceManager()
+        deviceManager?.showRenewalHistory()
+    }
+    private func postRenewalNotice(_ notice:RenewalNotice,failure:Bool=false){
+        guard (failure ? renewalFailureAlerts:renewalAlerts),!closing else{return}
         let center=UNUserNotificationCenter.current()
         // macOS requests permission on first use; a denial never changes the
         // renewal result or causes another signing operation.
         center.requestAuthorization(options:[.alert,.sound]){[weak self] allowed,_ in
             guard allowed else{return}
             DispatchQueue.main.async {
-                guard let self=self,self.renewalAlerts,!self.closing else{return}
+                guard let self=self,(failure ? self.renewalFailureAlerts:self.renewalAlerts),!self.closing else{return}
                 let content=UNMutableNotificationContent()
                 content.title=notice.title;content.body=notice.body;content.sound = .default
-                center.add(UNNotificationRequest(identifier:"renewal-success-"+UUID().uuidString,content:content,trigger:nil)){_ in}
+                let prefix=failure ? "renewal-failure-":"renewal-success-"
+                center.add(UNNotificationRequest(identifier:prefix+UUID().uuidString,content:content,trigger:nil)){_ in}
             }
         }
     }
@@ -1202,6 +1242,10 @@ private final class MirrorPhoneStage:NSView {
         if menuItem.action == #selector(toggleNativeAudio(_:)){menuItem.state=nativeAudio != nil ? .on:.off;return connected || nativeAudio != nil}
         if menuItem.action == #selector(toggleExpiryAlerts(_:)){menuItem.state=expiryAlerts ? .on:.off;return true}
         if menuItem.action == #selector(toggleRenewalAlerts(_:)){menuItem.state=renewalAlerts ? .on:.off;return true}
+        if menuItem.action == #selector(toggleRenewalFailureAlerts(_:)){menuItem.state=renewalFailureAlerts ? .on:.off;return true}
+        if menuItem.action == #selector(showAutoRenewSettings(_:)) || menuItem.action == #selector(showRenewalHistory(_:)){
+            return window.attachedSheet==nil && deviceManager?.isDeviceOperationRunning != true
+        }
         if menuItem.action == #selector(editScreenshot(_:)){return lastScreenshot != nil}
         if menuItem.action == #selector(toggleRecording(_:)){menuItem.title=recording ? (recordingStopping ? "Finishing Recording…":"Stop Screen Recording"):"Start Screen Recording";return !recordingStopping && (recording || (connected && window.attachedSheet==nil))}
         if menuItem.action == #selector(revealRecording(_:)){return lastRecording != nil}

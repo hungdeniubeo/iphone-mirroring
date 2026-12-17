@@ -699,6 +699,39 @@ test("manager-auto-renew/due-and-eligible") {
     try expect(!AutoRenewPolicy.due(missing,now:now),"no original")
     try expect(AutoRenewPolicy.key(device:"one",bundle:"a") != AutoRenewPolicy.key(device:"two",bundle:"a"),"device scoped")
 }
+test("manager-auto-renew/configurable-window") {
+    let now=Date(timeIntervalSince1970:2000000000)
+    let expiry=now.timeIntervalSince1970+48*3600
+    let app=ManagerApp(bundleID:"a",name:"App",version:"1",profileExpiry:expiry,librarySaved:true,renewable:true)
+    try expect(!AutoRenewPolicy.due(app,now:now),"default 24h preserved")
+    try expect(AutoRenewPolicy.due(app,now:now,hours:48),"48h boundary inclusive")
+    try expect(AutoRenewPolicy.due(app,now:now,hours:72),"72h window")
+    try expect(!AutoRenewPolicy.due(app,now:now,hours:100),"invalid window fails closed")
+    try expect(AutoRenewPolicy.validatedHours(0)==24 && AutoRenewPolicy.validatedHours(48)==48,"invalid preference safely falls back")
+}
+test("manager-renew/readback-and-partial-history") {
+    let now=Date(timeIntervalSince1970:2000000000), old=2000003600.0, next=2000600000.0
+    let apps=["a","b","c"].map{ManagerApp(bundleID:$0,name:"App "+$0,version:"1",profileExpiry:old,librarySaved:true,renewable:true)}
+    guard let evidence=RenewalReadback(previousExpiry:old,renewedExpiry:next) else{throw TestFailure(description:"valid readback rejected")}
+    try expect(RenewalReadback(previousExpiry:old,renewedExpiry:old)==nil,"unchanged is never verified")
+    try expect(RenewalReadback(previousExpiry:old,renewedExpiry:.infinity)==nil,"invalid date rejected")
+    try expect(RenewalReadback(previousExpiry:nil,renewedExpiry:next)?.previousExpiry==nil,"unknown expiry stays unknown")
+    let partial=RenewalHistoryStore.entries(apps:apps,readbacks:["a":evidence],automatic:false,completed:false,code:"profile_not_extended",date:now)
+    try expect(partial.count==2 && partial[0].outcome == .verified && partial[0].newExpiry==next && partial[1].outcome == .unchanged && partial[1].newExpiry==nil,"batch logs verified prefix and first stopped app only")
+    let missing=RenewalHistoryStore.entries(apps:[apps[0]],readbacks:[:],automatic:true,completed:true,code:nil,date:now)
+    try expect(missing.first?.outcome == .unverified && missing.first?.newExpiry==nil,"completion without readback never becomes verified")
+    let prefsName="Unimirror-RenewalHistory-Test-"+UUID().uuidString
+    guard let prefs=UserDefaults(suiteName:prefsName) else{throw TestFailure(description:"test defaults unavailable")}
+    defer{prefs.removePersistentDomain(forName:prefsName)}
+    RenewalHistoryStore.append(partial,defaults:prefs)
+    try expect(RenewalHistoryStore.load(prefs)==partial,"history persists and round trips")
+    RenewalHistoryStore.append(Array(repeating:partial[0],count:205),defaults:prefs)
+    try expect(RenewalHistoryStore.load(prefs).count==200,"history capped")
+    RenewalHistoryStore.clear(prefs)
+    try expect(RenewalHistoryStore.load(prefs).isEmpty,"clear only history")
+    try expect(RenewalNotice.failure(appNames:["App a"],automatic:true,code:"profile_not_extended")?.title.contains("unchanged")==true,"unchanged expiry has its own notice")
+    try expect(RenewalNotice.failure(appNames:["App a"],automatic:false,code:"xcode_account_required")==nil,"manual error already presented in app")
+}
 test("ipa-rename/filename-validation") {
     try expect(IPARename.filename(" LobbyWorks QA ")=="LobbyWorks QA.ipa","append extension")
     try expect(IPARename.filename("Bản thử.IPA")=="Bản thử.ipa","unicode extension")

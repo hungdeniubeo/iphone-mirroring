@@ -152,11 +152,89 @@ struct ManagerRenewalTarget:Equatable {
     }
 }
 struct AutoRenewPolicy {
-    static func due(_ app:ManagerApp,now:Date=Date())->Bool {
-        guard app.canRenew,let expiry=app.knownExpiry else{return false}
-        return expiry<=now.timeIntervalSince1970+86400
+    static let allowedHours=[24,48,72]
+    static let hoursKey="iPhoneMirror.autoRenew.hours.v1"
+    static func validatedHours(_ hours:Int)->Int {allowedHours.contains(hours) ? hours:24}
+    static var configuredHours:Int {validatedHours(UserDefaults.standard.integer(forKey:hoursKey))}
+    static func due(_ app:ManagerApp,now:Date=Date(),hours:Int=24)->Bool {
+        guard allowedHours.contains(hours),app.canRenew,let expiry=app.knownExpiry else{return false}
+        return expiry<=now.timeIntervalSince1970+Double(hours)*3600
     }
     static func key(device:String,bundle:String)->String {device+":"+bundle}
+}
+
+// Dates are emitted by the USB helper only after its existing readback checks.
+// Unknown previous expiry stays unknown; never infer a new expiry from the UI.
+struct RenewalReadback:Equatable {
+    let previousExpiry:Double?, renewedExpiry:Double
+    init?(previousExpiry:Double?,renewedExpiry:Double?) {
+        func valid(_ value:Double)->Bool {value.isFinite && value>0 && value<253402300800}
+        guard let expiry=renewedExpiry,valid(expiry),
+              previousExpiry.map({valid($0) && expiry>$0}) ?? true else{return nil}
+        self.previousExpiry=previousExpiry;self.renewedExpiry=expiry
+    }
+}
+
+enum RenewalOutcome:String,Codable,Equatable {
+    case verified="Verified", unchanged="Expiry unchanged", failed="Stopped", unverified="Needs verification"
+}
+
+struct RenewalHistoryEntry:Codable,Equatable {
+    let date:Date, name:String, version:String, automatic:Bool
+    let previousExpiry:Double?, newExpiry:Double?
+    let outcome:RenewalOutcome, detail:String
+}
+
+struct RenewalHistoryStore {
+    static let key="iPhoneMirror.renewalHistory.v1", limit=200
+    static func failureDetail(_ code:String?)->String {
+        switch code {
+        case "xcode_account_required":return "Sign in to the original Apple Account in Xcode, then renew manually."
+        case "xcode_coredevice_unavailable","xcode_destination_unavailable","xcode_setup_required","xcode_sdk_unavailable":
+            return "Check Xcode and the connected iPhone in Signing Doctor before retrying."
+        case "profile_not_extended":return "Apple did not issue a newer profile; retry manually when appropriate."
+        case "profile_folder_repair_required":return "Review the Xcode profile folder before renewing manually."
+        case "install_readback_unverified","missing_readback":return "Refresh App Manager and inspect the app before retrying."
+        case "app_id_limit_reached":return "Apple reported an app identifier limit."
+        case "bundle_id_unavailable":return "Apple refused the application identifier."
+        default:return "Renewal stopped. Refresh and inspect the iPhone before retrying."
+        }
+    }
+    static func entries(apps:[ManagerApp],readbacks:[String:RenewalReadback],automatic:Bool,completed:Bool,code:String?,date:Date=Date())->[RenewalHistoryEntry] {
+        func tidy(_ value:String)->String {String(value.split(whereSeparator: { $0.isNewline }).joined(separator:" ").prefix(160))}
+        var result=[RenewalHistoryEntry]()
+        for (index,app) in apps.enumerated() {
+            let evidence=readbacks[app.bundleID]
+            let laterVerified=apps.dropFirst(index+1).contains{readbacks[$0.bundleID] != nil}
+            let outcome:RenewalOutcome
+            let detail:String
+            if evidence != nil {
+                outcome = .verified;detail="New profile verified on iPhone. Launch the app to confirm."
+            }else if completed || laterVerified {
+                outcome = .unverified;detail=failureDetail("missing_readback")
+            }else {
+                outcome = code=="profile_not_extended" ? .unchanged:(code=="install_readback_unverified" ? .unverified:.failed)
+                detail=failureDetail(code)
+            }
+            result.append(.init(date:date,name:tidy(app.name),version:tidy(app.version),automatic:automatic,
+                                previousExpiry:evidence != nil ? evidence?.previousExpiry:app.knownExpiry,
+                                newExpiry:evidence?.renewedExpiry,outcome:outcome,detail:detail))
+            // The helper stops at the first unsuccessful target. Later apps
+            // were not attempted and must not appear as failed or renewed.
+            if evidence==nil && !completed && !laterVerified {break}
+        }
+        return result
+    }
+    static func load(_ defaults:UserDefaults = .standard)->[RenewalHistoryEntry] {
+        guard let data=defaults.data(forKey:key),data.count<=1024*1024,
+              let records=try? JSONDecoder().decode([RenewalHistoryEntry].self,from:data) else{return []}
+        return Array(records.suffix(limit))
+    }
+    static func append(_ entries:[RenewalHistoryEntry],defaults:UserDefaults = .standard) {
+        let records=Array((load(defaults)+entries).suffix(limit))
+        if let data=try? JSONEncoder().encode(records){defaults.set(data,forKey:key)}
+    }
+    static func clear(_ defaults:UserDefaults = .standard){defaults.removeObject(forKey:key)}
 }
 // A success notice describes only a completed, readback-verified renewal.
 // Keep its text Foundation-only so the portable tests cover the gate and copy.
@@ -167,6 +245,12 @@ struct RenewalNotice:Equatable {
         let title=automatic ? "Auto Renew successful":"IPA renewal successful"
         let body=appNames.count==1 ? "\(appNames[0]) was renewed. Open it on iPhone to confirm.":"\(appNames.count) apps were renewed. Open them on iPhone to confirm."
         return .init(title:title,body:body)
+    }
+    static func failure(appNames:[String],automatic:Bool,code:String?)->RenewalNotice? {
+        guard automatic,!appNames.isEmpty else{return nil}
+        let subject=appNames.count==1 ? String(appNames[0].prefix(160)):"\(appNames.count) apps"
+        let title=code=="profile_not_extended" ? "Auto Renew · expiry unchanged":"Auto Renew needs attention"
+        return .init(title:title,body:subject+" · "+RenewalHistoryStore.failureDetail(code))
     }
 }
 // Local filename changes never modify the archive or a managed renewal record.
@@ -355,6 +439,7 @@ private struct ManagerEvent: Decodable {
     let text:String?, percent:Double?, device:ManagerDevice?, apps:[ManagerApp]?, ipa:ManagerIPA?, teams:[ManagerTeam]?
     let files:[ManagerRemoteFile]?,more:Bool?,battery:Int?,charging:Bool?
     let installedBundle:String?,librarySaved:Bool?
+    let previousExpiry:Double?,renewedExpiry:Double?
     let code:String?
 }
 
@@ -631,12 +716,13 @@ private struct ManagerEvent: Decodable {
     private let search=NSSearchField(frame:ManagerMetricLayout.searchFrame)
     private let countLabel=NSTextField(labelWithString:"0 apps")
     private let filter=NSPopUpButton(frame:ManagerMetricLayout.filterFrame,pullsDown:false)
-    private var renewButton:NSButton!, renewAllButton:NSButton!, libraryButton:NSButton!
+    private var renewButton:NSButton!, renewAllButton:NSButton!, libraryButton:NSButton!, historyButton:NSButton!
     private var backgroundRefresh=false
     private static let autoKey="iPhoneMirror.autoRenew.allowed.v1",attemptKey="iPhoneMirror.autoRenew.attempts.v1",resultKey="iPhoneMirror.autoRenew.result.v1"
     static var hasAutoRenew:Bool {!(UserDefaults.standard.stringArray(forKey:autoKey) ?? []).isEmpty}
     var autoAllowed:()->Bool = {false}
     var onRenewalSuccess:((RenewalNotice)->Void)?
+    var onRenewalFailure:((RenewalNotice)->Void)?
     var performanceAPI:NativeAPI?
     private var autoButton:NSButton!,duplicateButton:NSButton!,backupButton:NSButton!,crashButton:NSButton!,performanceButton:NSButton!
     private var metricCards=[ManagerMetricCard]()
@@ -704,6 +790,7 @@ private struct ManagerEvent: Decodable {
     private var selectedApp:ManagerApp? {visibleApps.indices.contains(table.selectedRow) ? visibleApps[table.selectedRow]:nil}
     private var renewableApps:[ManagerApp] {apps.filter(\.canRenew)}
     private var renewingBundles=Set<String>()
+    private var renewalReadbacks=[String:RenewalReadback]()
 
     override init(){super.init();makePanel()}
     private func label(_ field:NSTextField,_ frame:NSRect,_ size:CGFloat,weight:NSFont.Weight = .regular,secondary:Bool=false){
@@ -786,7 +873,9 @@ private struct ManagerEvent: Decodable {
         libraryButton=button("IPA Library…",NSRect(x:640,y:122,width:282,height:30),#selector(openLibrary(_:)),icon:"folder")
         duplicateButton=button("Duplicate…",NSRect(x:498,y:122,width:138,height:30),#selector(duplicateSelected(_:)),icon:"plus.square.on.square")
         autoButton=NSButton(checkboxWithTitle:"Auto Renew selected app",target:self,action:#selector(toggleAutoRenew(_:)));autoButton.frame=NSRect(x:278,y:86,width:216,height:25)
-        label(autoStatus,NSRect(x:500,y:90,width:422,height:18),11,secondary:true)
+        label(autoStatus,NSRect(x:500,y:90,width:294,height:18),11,secondary:true)
+        historyButton=button("History…",NSRect(x:802,y:83,width:120,height:30),#selector(openRenewalHistory(_:)),icon:"clock.arrow.circlepath")
+        historyButton.toolTip="View verified renewals and stopped attempts saved on this Mac"
         scroll.hasVerticalScroller=true;scroll.autohidesScrollers=true;scroll.borderType = .noBorder
         scroll.drawsBackground=false
         table.headerView=NSTableHeaderView();table.style = .inset;table.rowHeight=44;table.intercellSpacing=NSSize(width:6,height:2)
@@ -807,8 +896,8 @@ private struct ManagerEvent: Decodable {
         doneButton=button("Done",NSRect(x:854,y:12,width:86,height:30),#selector(done(_:)),icon:"checkmark")
         (doneButton as? ManagerActionButton)?.managerStyle = .accent
         (removeButton as? ManagerActionButton)?.managerStyle = .danger
-        for v in [refreshButton!,appInfoCard,countLabel,filter,search,scroll,emptyList,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,status,progress,managerErrorButton!,removeButton!,doneButton!] as [NSView] {root.addSubview(v)}
-        appWorkspaceViews += [countLabel,filter,search,scroll,emptyList,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus]
+        for v in [refreshButton!,appInfoCard,countLabel,filter,search,scroll,emptyList,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,historyButton!,status,progress,managerErrorButton!,removeButton!,doneButton!] as [NSView] {root.addSubview(v)}
+        appWorkspaceViews += [countLabel,filter,search,scroll,emptyList,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,historyButton!]
         // Keep the original 960 x 650 layout as the baseline. Extra vertical
         // space belongs to the table, not larger text, buttons or metric cards.
         root.autoresizesSubviews=true
@@ -994,6 +1083,39 @@ private struct ManagerEvent: Decodable {
             if alert.runModal() == .alertSecondButtonReturn {self.openAppleAccount(nil)}
         }
     }
+    @objc private func openRenewalHistory(_ sender:Any?){showRenewalHistory()}
+    func showRenewalHistory(){
+        guard !busy else{return}
+        let records=RenewalHistoryStore.load().reversed()
+        func format(_ seconds:Double?)->String {
+            guard let value=seconds,value.isFinite,abs(value)<253402300800 else{return "Unknown"}
+            return DateFormatter.localizedString(from:Date(timeIntervalSince1970:value),dateStyle:.medium,timeStyle:.short)
+        }
+        let summary=records.map{item in
+            let when=DateFormatter.localizedString(from:item.date,dateStyle:.medium,timeStyle:.short)
+            let mode=item.automatic ? "Auto Renew":"Manual Renew"
+            return "\(when) · \(mode) · \(item.outcome.rawValue)\n\(item.name) · v\(item.version)\nPrevious profile: \(format(item.previousExpiry))\nNew verified expiry: \(format(item.newExpiry))\n\(item.detail)"
+        }.joined(separator:"\n\n")
+        let alert=NSAlert();alert.messageText="Renewal History"
+        alert.informativeText="Last 200 renewal results stored on this Mac. No account details, device IDs, file paths or raw error logs are saved."
+        let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:540,height:340))
+        scroll.hasVerticalScroller=true;scroll.borderType = .bezelBorder
+        let detail=NSTextView(frame:scroll.bounds);detail.isEditable=false;detail.isSelectable=true
+        detail.font = .systemFont(ofSize:12);detail.string=summary.isEmpty ? "Renewal results will appear here after your first attempt.":summary
+        detail.isVerticallyResizable=true;detail.isHorizontallyResizable=false;detail.autoresizingMask=[.width]
+        detail.textContainer?.widthTracksTextView=true;scroll.documentView=detail;alert.accessoryView=scroll
+        alert.addButton(withTitle:"Done")
+        if !summary.isEmpty {alert.addButton(withTitle:"Copy History");alert.addButton(withTitle:"Clear History…")}
+        let response=alert.runModal()
+        if response == .alertSecondButtonReturn {
+            NSPasteboard.general.clearContents();NSPasteboard.general.setString(summary,forType:.string)
+        }else if response == .alertThirdButtonReturn {
+            let confirm=NSAlert();confirm.messageText="Clear renewal history?"
+            confirm.informativeText="Only saved history on this Mac will be cleared. Apps, signing data and automatic renewal preferences will not change."
+            confirm.addButton(withTitle:"Clear History");confirm.addButton(withTitle:"Cancel")
+            if confirm.runModal() == .alertFirstButtonReturn {RenewalHistoryStore.clear()}
+        }
+    }
     @objc private func operationDiagnostics(_ sender:Any?){
         let alert=NSAlert();alert.messageText="Operation diagnostics"
         let summary=operationHistory.isEmpty ? "No operations recorded in this session." : operationHistory.joined(separator:"\n")
@@ -1083,8 +1205,10 @@ private struct ManagerEvent: Decodable {
         autoButton.isEnabled = !busy && appsVisible && key != nil && (selectedApp?.canRenew==true || (key.map{Self.autoConsent.contains($0)} ?? false))
         autoButton.state = key.map{Self.autoConsent.contains($0)}==true ? .on:.off
         let last=UserDefaults.standard.string(forKey:Self.resultKey)
-        autoStatus.stringValue=last ?? "Opt in per app · renew when due in 24h"
-        autoStatus.toolTip=autoStatus.stringValue
+        let hours=AutoRenewPolicy.configuredHours
+        autoStatus.stringValue="Due within \(hours)h · "+(last ?? "Opt in per app")
+        autoStatus.toolTip=autoStatus.stringValue+"\nDevice → Auto Renew Settings…"
+        historyButton.isEnabled = !busy && appsVisible
         syncRowRenewButtons()
     }
     private func configureRowRenew(_ button:ManagerRenewButton,app:ManagerApp){
@@ -1291,7 +1415,7 @@ private struct ManagerEvent: Decodable {
         }
         return result
     }
-    private func startRenewal(_ selection:[ManagerApp],target:ManagerDevice,automatic:Bool=false,repair:Bool=false){
+    private func startRenewal(_ selection:[ManagerApp],target:ManagerDevice,automatic:Bool=false,repair:Bool=false,automaticHours:Int=24){
         guard !busy,device?.id==target.id,!selection.isEmpty,selection.count<=32,
               Set(selection.map(\.bundleID)).count==selection.count,
               selection.allSatisfy({chosen in
@@ -1301,25 +1425,34 @@ private struct ManagerEvent: Decodable {
         // after the actual provisioning attempt failed; never before cache lookup.
         renewalRepairTarget=nil
         renewingBundles=Set(selection.map(\.bundleID))
+        renewalReadbacks.removeAll()
         let action=selection.count==1 ? "renew":"renew-all"
         let items=selection.flatMap{[action=="renew" ? "--bundle":"--renew-bundle",$0.bundleID]}
-        run(action,arguments:["--device",target.id,"--approve-provisioning"]+items+(automatic ? ["--auto-renew"]:[])+(repair ? ["--repair-profile-folder"]:[])){[weak self] ok in
+        run(action,arguments:["--device",target.id,"--approve-provisioning"]+items+(automatic ? ["--auto-renew","--auto-renew-hours",String(automaticHours)]:[])+(repair ? ["--repair-profile-folder"]:[])){[weak self] ok in
             guard let self=self else{return}
             self.renewingBundles.removeAll()
+            let readbacks=self.renewalReadbacks
+            self.renewalReadbacks.removeAll()
+            let verified=ok && selection.allSatisfy{readbacks[$0.bundleID] != nil}
+            let historyCode=ok && !verified ? "missing_readback":self.lastErrorCode
+            RenewalHistoryStore.append(RenewalHistoryStore.entries(apps:selection,readbacks:readbacks,automatic:automatic,completed:ok,code:historyCode))
             let auth=self.lastErrorCode=="xcode_account_required"
             let environmentFailure=["xcode_coredevice_unavailable","xcode_destination_unavailable","xcode_setup_required","xcode_sdk_unavailable"].contains(self.lastErrorCode ?? "")
             let folder=self.lastErrorCode=="profile_folder_repair_required"
             let unchanged=self.lastErrorCode=="profile_not_extended"
             if auth || environmentFailure || self.lastErrorCode=="install_readback_unverified" {self.autoAuthPaused.insert(target.id)}
-            if ok && !automatic {self.autoAuthPaused.remove(target.id)}
+            if ok && !verified {self.autoAuthPaused.insert(target.id)}
+            if verified && !automatic {self.autoAuthPaused.remove(target.id)}
             if automatic {
-                let result=auth ? "Auto Renew paused · sign in to Xcode, then Renew manually":(unchanged ? "Auto Renew · Apple returned unchanged expiry":((ok ? "Auto Renew complete: ":"Auto Renew failed; retry manually: ")+selection.map(\.name).joined(separator:", ")))
+                let result=auth ? "Auto Renew paused · sign in to Xcode, then Renew manually":(unchanged ? "Auto Renew · Apple returned unchanged expiry":((verified ? "Auto Renew complete: ":"Auto Renew needs attention: ")+selection.map(\.name).joined(separator:", ")))
                 UserDefaults.standard.set(result,forKey:Self.resultKey)
             }
-            if let notice=RenewalNotice.success(appNames:selection.map(\.name),automatic:automatic,completed:ok) {
+            if let notice=RenewalNotice.success(appNames:selection.map(\.name),automatic:automatic,completed:verified) {
                 self.onRenewalSuccess?(notice)
+            }else if let notice=RenewalNotice.failure(appNames:selection.filter{readbacks[$0.bundleID]==nil}.map(\.name),automatic:automatic,code:historyCode) {
+                self.onRenewalFailure?(notice)
             }
-            if ok{self.refresh(note:"Renewal successful · launch app to confirm",success:true)}
+            if ok{self.refresh(note:verified ? "Renewal successful · launch app to confirm":"Renewal finished · verify profile in App Manager",success:verified)}
             else if selection.count==1 && (auth || folder || unchanged || environmentFailure) {
                 // Structured preflight failures have not touched this app.
                 // Keep its row visible; the helper verifies the device again
@@ -1362,7 +1495,7 @@ private struct ManagerEvent: Decodable {
         else {
             guard app.canRenew else{syncControls();return}
             let alert=NSAlert();alert.messageText="Enable Auto Renew for \(app.name)?"
-            alert.informativeText="While Unimirror is open and this trusted iPhone is connected, automatically refresh the development profile (or use a matching cached IPA if necessary) when the known profile has 24 hours or less remaining. No uninstall. Apple may refuse a new profile. One automatic attempt per expiry; retry manually if it fails. Back up important data. Disable this checkbox to stop future attempts."
+            alert.informativeText="While Unimirror is open and this trusted iPhone is connected, automatically refresh the development profile (or use a matching cached IPA if necessary) when the known profile has \(AutoRenewPolicy.configuredHours) hours or less remaining. No uninstall. Apple may refuse a new profile. One automatic attempt per expiry; retry manually if it fails. Back up important data. Disable this checkbox to stop future attempts."
             alert.addButton(withTitle:"Enable Auto Renew");alert.addButton(withTitle:"Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else{syncControls();return}
             if !allowed.contains(key){allowed.append(key)}
@@ -1374,14 +1507,15 @@ private struct ManagerEvent: Decodable {
         let allowed=Set(Self.autoConsent)
         let defaults=UserDefaults.standard
         var attempts=defaults.stringArray(forKey:Self.attemptKey) ?? []
-        let due=renewableApps.filter{AutoRenewPolicy.due($0)}.sorted{($0.knownExpiry ?? .infinity)<($1.knownExpiry ?? .infinity)}
+        let hours=AutoRenewPolicy.configuredHours
+        let due=renewableApps.filter{AutoRenewPolicy.due($0,hours:hours)}.sorted{($0.knownExpiry ?? .infinity)<($1.knownExpiry ?? .infinity)}
         for app in due {
             let key=AutoRenewPolicy.key(device:target.id,bundle:app.bundleID)
             guard allowed.contains(key),let expiry=app.knownExpiry else{continue}
             let token=key+":"+String(expiry)
             guard !attempts.contains(token) else{continue}
             attempts.append(token);defaults.set(Array(attempts.suffix(1024)),forKey:Self.attemptKey)
-            startRenewal([app],target:target,automatic:true);return
+            startRenewal([app],target:target,automatic:true,automaticHours:hours);return
         }
     }
     @objc private func duplicateSelected(_ sender:Any?){
@@ -1806,7 +1940,7 @@ private struct ManagerEvent: Decodable {
             if !edits.version.isEmpty || !edits.build.isEmpty {alert.informativeText += "\nVersion: \(edits.version.isEmpty ? package.version:edits.version) · Build: \(edits.build.isEmpty ? (package.buildVersion ?? "original"):edits.build)"}
             if newCopy {alert.informativeText += "\n\nInstall as a separate copy with a new Bundle ID and fresh data."}
             if reduced {alert.informativeText += "\n\nUnsupported capabilities may be removed with your approval."}
-            if auto {alert.informativeText += "\n\nAuto Renew: while iPhoneMirror is open and this iPhone is connected, attempt one renewal per expiry when due within 24 hours."}
+            if auto {alert.informativeText += "\n\nAuto Renew: while iPhoneMirror is open and this iPhone is connected, attempt one renewal per expiry when due within \(AutoRenewPolicy.configuredHours) hours."}
             alert.addButton(withTitle:"Sign & Install");alert.addButton(withTitle:"Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else{return}
             var arguments=["--path",url.path,"--device",target.id,"--bundle",package.bundleID,"--team",team.id,"--preferred-identity",team.identity,"--approve-provisioning"]
@@ -1955,6 +2089,11 @@ private struct ManagerEvent: Decodable {
             guard let list=event.teams else{return};teams=list;receivedResult=true
         case "installed":
             if event.librarySaved==true{installedBundle=event.installedBundle}
+        case "renewal-readback":
+            if let bundle=event.installedBundle,renewingBundles.contains(bundle),renewalReadbacks[bundle]==nil,
+               let evidence=RenewalReadback(previousExpiry:event.previousExpiry,renewedExpiry:event.renewedExpiry) {
+                renewalReadbacks[bundle]=evidence
+            }
         case "ipa":
             guard let package=event.ipa else{return};ipa=package;receivedResult=true
             ipaLabel.stringValue="\(package.name) · \(package.version)";ipaLabel.toolTip=ipaLabel.stringValue
@@ -2140,6 +2279,7 @@ private struct ManagerEvent: Decodable {
         guard let root=panel.contentView else{return checks+[("manager-layout",false)]}
         root.layoutSubtreeIfNeeded()
         checks.append(("manager-dashboard-size",root.bounds.width>=960 && root.bounds.height>=650))
+        checks.append(("manager-history-accessible",historyButton.isEnabled && historyButton.frame.minX>autoStatus.frame.maxX && !historyButton.frame.intersects(libraryButton.frame)))
         let baselineSearch=search.frame,baselineCard=metricCards.first?.frame,baselineTable=table.enclosingScrollView?.frame,baselineDone=doneButton.frame
         panel.setContentSize(NSSize(width:960,height:ManagerMetricLayout.maximumHeight));root.layoutSubtreeIfNeeded()
         let delta=ManagerMetricLayout.maximumHeight-ManagerMetricLayout.baseHeight
@@ -2148,13 +2288,13 @@ private struct ManagerEvent: Decodable {
         checks.append(("manager-metrics-offline",metricCards.count==3 && metricCards.allSatisfy{$0.displayedValue=="—" && $0.displayedStatus=="Offline"}))
         for appearance in [NSAppearance.Name.aqua,.darkAqua] {
             root.appearance=NSAppearance(named:appearance);root.layoutSubtreeIfNeeded()
-            let views:[NSView]=[search,countLabel,filter,appInfoCard,refreshButton!,copyBundleButton!,deviceToolsButton!,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,backupButton!,crashButton!,performanceButton!,removeButton!,doneButton!,status,progress,errorButton]
+            let views:[NSView]=[search,countLabel,filter,appInfoCard,refreshButton!,copyBundleButton!,deviceToolsButton!,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,historyButton!,backupButton!,crashButton!,performanceButton!,removeButton!,doneButton!,status,progress,errorButton]
             checks.append(("manager-\(appearance.rawValue)-controls-fit",views.allSatisfy{root.bounds.contains($0.convert($0.bounds,to:root))}))
             checks.append(("manager-\(appearance.rawValue)-separate-columns",appInfoCard.frame.maxX < search.frame.minX))
             let cards=metricCards.map(\.frame)
             checks.append(("manager-\(appearance.rawValue)-metrics-aligned",cards.count==3 && cards.allSatisfy{root.bounds.contains($0) && $0.size==cards[0].size && $0.minY==cards[0].minY} && zip(cards,cards.dropFirst()).allSatisfy{$0.1.minX-$0.0.maxX==ManagerMetricLayout.gap} && cards.last?.maxX==search.frame.maxX))
             checks.append(("manager-\(appearance.rawValue)-metric-content-fit",metricCards.allSatisfy{$0.contentFits && !$0.frame.intersects(search.frame) && !$0.frame.intersects(filter.frame)}))
-            let managerActions=[refreshButton!,copyBundleButton!,deviceToolsButton!,backupButton!,crashButton!,performanceButton!,renewButton!,renewAllButton!,duplicateButton!,libraryButton!,removeButton!,doneButton!]
+            let managerActions=[refreshButton!,copyBundleButton!,deviceToolsButton!,backupButton!,crashButton!,performanceButton!,renewButton!,renewAllButton!,duplicateButton!,libraryButton!,historyButton!,removeButton!,doneButton!]
             checks.append(("manager-\(appearance.rawValue)-centered-actions",managerActions.allSatisfy{$0.alignment == .center && $0.imageHugsTitle}))
             let installerActions=[installerRefresh!,accountButton!,setupButton!,advancedButton!,quickButton!,installerDone!,chooseButton!,renameIPAButton!]
             checks.append(("installer-\(appearance.rawValue)-centered-actions",installerActions.allSatisfy{$0.alignment == .center && $0.imageHugsTitle}))

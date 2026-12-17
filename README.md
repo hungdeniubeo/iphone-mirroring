@@ -83,7 +83,7 @@ The viewer uses native compressed-video presentation and a separate acknowledged
 
 Use **Device → IPA Installer** to install an already-signed archive or sign an authorized, compatible IPA using your own Apple Account and Xcode development identity. Personal Team profiles typically expire after seven days.
 
-**App Manager** provides installed-app search, profile expiry, eligible renewal, saved IPA management and supported device diagnostics. Auto Renew is optional and only runs while the app is open with the trusted device connected.
+**App Manager** provides installed-app search, profile expiry, eligible renewal, saved IPA management and supported device diagnostics. Auto Renew is optional and only runs while the app is open with the trusted device connected. Choose the 24/48/72-hour window and view Renewal History from the Device menu.
 
 See the [full user guide](docs/USER_GUIDE.md#quick-install-free-local-ipa-signing) for signing setup, limitations, renewal and recovery.
 
@@ -98,7 +98,7 @@ bash test.sh
 bash build.sh
 ```
 
-Use `bash build.sh --build-only` to build without launching. CI checks native compilation, portable packaging and automated regression tests; physical-device compatibility still requires the [device QA checklist](tests/DEVICE_QA.md).
+Use `bash build.sh --build-only` to build without launching. To run all tests, build, and verify both distribution archives locally, use `bash scripts/release-local.sh --build`. An authenticated maintainer on a clean, up-to-date `main` may explicitly publish with `bash scripts/release-local.sh --publish`; existing releases are not overwritten. CI checks native compilation, portable packaging and automated regression tests; physical-device compatibility still requires the [device QA checklist](tests/DEVICE_QA.md).
 
 ## Documentation & support
 

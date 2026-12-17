@@ -37,31 +37,7 @@ jobs:
       - name: Build portable Apple Silicon app
         run: bash build.sh --build-only
       - name: Package and test extracted release
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$(uname -m)" == arm64 ]]
-          mkdir -p dist
-          ditto -c -k --sequesterRsrc --keepParent 'Unimirror.app' dist/Unimirror-macos-arm64.zip
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-          ditto -x -k dist/Unimirror-macos-arm64.zip "$tmp"
-          app="$tmp/Unimirror.app"
-          codesign --verify --strict --deep "$app"
-          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$app/Contents/Info.plist")" == Unimirror ]]
-          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$app/Contents/Info.plist")" == UnimirrorIcon ]]
-          [[ "$(shasum -a 256 "$app/Contents/Resources/UnimirrorIcon.icns" | cut -d' ' -f1)" == fa9e78593004fd5b73774f60d914046e9547cbc578a6ae21db0ce124021416a0 ]]
-          env -u PYTHONHOME -u PYTHONPATH PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 "$app/Contents/Resources/runtime/bin/python3.13" -I -B "$app/Contents/Resources/bridge.py" --check
-          env -u PYTHONHOME -u PYTHONPATH PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 "$app/Contents/Resources/runtime/bin/python3.13" -I -B "$app/Contents/Resources/device_tools.py" check
-          # v2.1.x updater requires the legacy zip and bundle filename.
-          mv "$app" "$tmp/iPhoneMirror Unified.app"
-          ditto -c -k --sequesterRsrc --keepParent "$tmp/iPhoneMirror Unified.app" dist/iPhoneMirror-macos-arm64.zip
-          mkdir "$tmp/legacy"
-          ditto -x -k dist/iPhoneMirror-macos-arm64.zip "$tmp/legacy"
-          codesign --verify --strict --deep "$tmp/legacy/iPhoneMirror Unified.app"
-          cmp "$tmp/iPhoneMirror Unified.app/Contents/Resources/UnimirrorIcon.icns" "$tmp/legacy/iPhoneMirror Unified.app/Contents/Resources/UnimirrorIcon.icns"
-          cd dist
-          shasum -a 256 Unimirror-macos-arm64.zip iPhoneMirror-macos-arm64.zip > SHA256SUMS.txt
+        run: bash scripts/package-release.sh
       - uses: actions/upload-artifact@v4
         with:
           name: iPhoneMirror-macos-arm64

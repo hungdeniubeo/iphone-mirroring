@@ -270,3 +270,11 @@ A release is not considered hardware-validated until these results are recorded.
 - Test healthy Xcode, Command Line Tools only, missing SDK, first launch incomplete, CoreDevice plug-in error, wrong UDID, My Mac-only destination and two phones. Confirm no generic registration or wrong-device install; verify the original profile's UDID and signer.
 - Test known/unknown renew, interrupted verified upload and managed upgrade on disposable apps with test data; confirm actual launch and profile expiry after Apple provisioning. Verify Auto Renew pauses and the operation diagnostics exclude device IDs and account details.
 - Test ten physical reconnect cycles, 10-minute motion, latency and CPU/RAM; record measurements, not assumptions.
+
+
+## v2.2.4 — Auto Renew settings and verified history
+
+- On a physical Mac/iPhone, enable Auto Renew for one disposable authorized development app. Check default 24h, then 48h/72h settings. Verify each setting changes only the eligibility window, preserves per-app consent and does not reset the one-attempt marker. Restore the default and confirm no unknown expiry is eligible automatically.
+- Test successful profile-only renewal and cached-IPA fallback; compare history's previous/new dates to the actual installed profiles. Verify manual recovery leaves previous expiry Unknown if not visible, and launch the app after the previous expiry. For a multi-app manual batch that stops partway through, check verified successes and first stopped row only; no false success notification for the full batch.
+- Simulate Apple returning unchanged expiry, a rejected Xcode account, USB disconnect/readback interruption and unavailable notification permission. Confirm failure history, no newly verified expiry, no automatic retry, and one opt-in failure notification when appropriate. Manual failures still show existing diagnostics. Test history offline, copy and clear with confirmation, restart persistence and independent notification toggles.
+- Verify real embedded app/extension signing and renewal on a disposable IPA; only authorized per-bundle profiles, matching original identity and verified launch. Check that source and installed data remain intact. Test local release packaging and both legacy and current update paths from a writable Applications location.
