@@ -884,10 +884,14 @@ private final class MirrorPhoneStage:NSView {
         NSLayoutConstraint.activate([line.widthAnchor.constraint(equalToConstant:1),line.heightAnchor.constraint(equalToConstant:16)])
         return line
     }
-    private func setStatus(_ text:String,ready:Bool=false) {
+    private func showDeviceOperationWait() {
+        setStatus("Waiting for the device operation before reconnecting…",help:.deviceBusy)
+    }
+    private func setStatus(_ text:String,ready:Bool=false,help:ConnectionHelpState?=nil) {
         let lower=text.lowercased()
         let title:String
         if ready {title="Connected"}
+        else if help == .deviceBusy {title="Device busy"}
         else if lower.contains("developer mode required") {title="Developer Mode required"}
         else if lower.contains("developer disk image setup failed") || lower.contains("developer disk image setup timed out") {title="Setup required"}
         else if lower.contains("preparing developer services") {title="Preparing iPhone"}
@@ -897,7 +901,7 @@ private final class MirrorPhoneStage:NSView {
         else if lower.contains("paused") {title="Paused"}
         else if lower.contains("connect") || lower.contains("starting") {title="Connecting"}
         else {title="Connection issue"}
-        let compactTitles=["Connected":"Ready","Developer Mode required":"Setup","Setup required":"Setup","Preparing iPhone":"Setup","Reconnecting":"Retrying","Recovering":"Recover","Waiting for iPhone":"Waiting","Paused":"Paused","Connecting":"Linking","Connection issue":"Issue"]
+        let compactTitles=["Connected":"Ready","Developer Mode required":"Setup","Setup required":"Setup","Preparing iPhone":"Setup","Reconnecting":"Retrying","Recovering":"Recover","Waiting for iPhone":"Waiting","Paused":"Paused","Device busy":"Busy","Connecting":"Linking","Connection issue":"Issue"]
         statusLabel.stringValue=compactTitles[title] ?? title
         statusLabel.toolTip=text;statusDot.toolTip=text
         statusChip.toolTip=text;statusChip.setAccessibilityLabel("Connection status: "+text)
@@ -910,19 +914,20 @@ private final class MirrorPhoneStage:NSView {
         case "Developer Mode required":hint="Enable Developer Mode, then reconnect."
         case "Preparing iPhone":hint="Setting up developer services…"
         case "Reconnecting", "Recovering":hint="Restoring the USB connection…"
+        case "Device busy":hint="Keep your iPhone connected while the current operation finishes."
         case "Paused":hint="Unlock your iPhone to resume."
         case "Connecting":hint="Unlock your iPhone and follow any prompts."
-        default:hint="Check USB and click Reconnect."
+        default:hint="Open Connection Help for the next step."
         }
         if ready || title=="Setup required" || title=="Developer Mode required" {holdLastFrame=false}
         if holdLastFrame && !ready {
             showingUSBRecovery=true
-            setClipStatus("USB interrupted · reconnecting automatically")
+            setClipStatus(help == .deviceBusy ? "USB interrupted · waiting for device operation" : "USB interrupted · reconnecting automatically")
         }else if showingUSBRecovery {
             showingUSBRecovery=false
             setClipStatus(ready ? (clipboardEnabled ? "Clipboard sync on · ⌘C / ⌘V" : "Clipboard sync off") : hint)
         }
-        connectionHelpState=ConnectionHelpState(title:title,heldPreview:holdLastFrame)
+        connectionHelpState=help ?? ConnectionHelpState(title:title,heldPreview:holdLastFrame)
         phoneStage.setLive(ready || holdLastFrame,title:title,subtitle:hint,detail:text)
     }
     private func setClipStatus(_ text:String) {
@@ -1746,7 +1751,7 @@ private final class MirrorPhoneStage:NSView {
         // stream lock may be wedged. No physical USB detach is required.
         guard warmAckAt==nil else{return}
         if deviceManager?.isDeviceOperationRunning==true {
-            warmLossAt=nil;setStatus("Waiting for the device operation before reconnecting…");return
+            warmLossAt=nil;showDeviceOperationWait();return
         }
         let now=ProcessInfo.processInfo.systemUptime
         if let since=warmLossAt {
@@ -1777,7 +1782,7 @@ private final class MirrorPhoneStage:NSView {
                 // Fence all old input before allowing Python to open the next
                 // tunnel. Never interrupt an active IPA/device operation.
                 if deviceManager?.isDeviceOperationRunning==true {
-                    setStatus("Waiting for the device operation before reconnecting…")
+                    showDeviceOperationWait()
                     return
                 }
                 let now=ProcessInfo.processInfo.systemUptime
@@ -1846,7 +1851,7 @@ private final class MirrorPhoneStage:NSView {
         if connected {setStatus(text,ready:true);return}
         guard inputHandshakeTask==nil,let api=api else{return}
         recordDiagnostic(.videoReady)
-        setStatus("Connecting iPhone controls…");setLiveActivity(true)
+        setStatus("Connecting iPhone controls…",help:.controlsPending);setLiveActivity(true)
         let epoch=inputHandshakeEpoch
         let body=Data("{\"op\":\"release-all\"}".utf8)
         // No new clicks, macros, menu shortcuts or keyboard actions are
@@ -1885,7 +1890,7 @@ private final class MirrorPhoneStage:NSView {
     private func finishBridgeRestartRequest(_ process:Process,generation:Int,confirmedLoss:Bool) {
         guard !closing,restartRequested,bridgeGeneration==generation,bridge===process else{return}
         if deviceManager?.isDeviceOperationRunning==true {
-            setStatus("Waiting for the device operation before reconnecting…")
+            showDeviceOperationWait()
             let work=DispatchWorkItem{[weak self,weak process] in
                 guard let self=self,let process=process else{return}
                 self.finishBridgeRestartRequest(process,generation:generation,confirmedLoss:confirmedLoss)
@@ -1927,7 +1932,7 @@ private final class MirrorPhoneStage:NSView {
         guard !closing,bridge==nil else{return}
         restartWork?.cancel();restartWork=nil
         if deviceManager?.isDeviceOperationRunning==true {
-            setStatus("Waiting for the device operation before reconnecting…")
+            showDeviceOperationWait()
             let g=bridgeGeneration
             let work=DispatchWorkItem{[weak self] in
                 guard let self=self,!self.closing,self.bridgeGeneration==g,self.bridge==nil else{return};self.launchBridge()
@@ -2108,6 +2113,19 @@ private final class MirrorPhoneStage:NSView {
         test("standby-help-action",calledHelp)
         helpFixture.frame.size=NSSize(width:110,height:112);helpFixture.layout()
         test("standby-help-small-no-clipping",!helpFixture.helpVisible && helpFixture.contentFits)
+        for held in [false,true] {
+            holdLastFrame=held
+            showDeviceOperationWait()
+            let help=connectionHelpState.steps.joined(separator:" ").lowercased()
+            test("help-device-busy-\(held)",statusLabel.stringValue=="Busy" && help.contains("leave the iphone connected") && !help.contains("cable") && !help.contains("port") && holdLastFrame==held)
+        }
+        holdLastFrame=false
+        setStatus("Connecting iPhone controls…",help:.controlsPending)
+        test("help-controls-pending-not-offline",connectionHelpState.title=="Connecting iPhone controls" && connectionHelpState.steps.first?.contains("iPhone is connected")==true)
+        setStatus("Missing embedded runtime — reinstall app")
+        test("help-missing-runtime-not-offline",connectionHelpState.title=="Connection needs attention" && statusChip.toolTip?.contains("reinstall app")==true)
+        setStatus("Waiting for iPhone…")
+        test("help-disconnected-still-offers-usb",connectionHelpState.steps.first?.contains("USB cable")==true)
         test("app-menu-update-recovery",NSApp.mainMenu?.items.first?.submenu?.items.contains{$0.action == #selector(showUpdateRecovery(_:))}==true)
         for (name,passed) in UpdateRecovery.smokeChecks() {test(name,passed)}
         if let path=ProcessInfo.processInfo.environment["MIRROR_RECOVERY_IDENTITY_FIXTURE"] {

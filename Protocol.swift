@@ -446,7 +446,7 @@ struct WarmRecoveryGate {
 }
 
 enum ConnectionHelpState {
-    case waiting, retrying, setup, developerMode, paused, connected
+    case waiting, retrying, deviceBusy, controlsPending, issue, setup, developerMode, paused, connected
     init(title:String,heldPreview:Bool=false) {
         switch title {
         case "Connected":self = .connected
@@ -454,6 +454,7 @@ enum ConnectionHelpState {
         case "Setup required","Preparing iPhone":self = .setup
         case "Developer Mode required":self = .developerMode
         case "Reconnecting","Recovering":self = .retrying
+        case "Connection issue":self = .issue
         default:self = heldPreview ? .retrying:.waiting
         }
     }
@@ -461,6 +462,9 @@ enum ConnectionHelpState {
         switch self {
         case .waiting:return "Connect an iPhone"
         case .retrying:return "Unimirror is trying to reconnect"
+        case .deviceBusy:return "Wait for the device operation to finish"
+        case .controlsPending:return "Connecting iPhone controls"
+        case .issue:return "Connection needs attention"
         case .setup:return "Complete developer service setup"
         case .developerMode:return "Developer Mode needs attention"
         case .paused:return "Resume the iPhone screen"
@@ -477,6 +481,16 @@ enum ConnectionHelpState {
             return ["The last image may stay visible. Wait for new video and controls before tapping.",
                     "Keep the same iPhone connected. If it keeps dropping, try another cable or direct USB port.",
                     "Open Stream Diagnostics to see whether USB, video or controls are still waiting."]
+        case .deviceBusy:
+            return ["Leave the iPhone connected while the current device operation finishes.",
+                    "Unimirror will continue reconnecting when it can safely do so."]
+        case .controlsPending:
+            return ["The iPhone is connected. Keep it unlocked and follow any prompts.",
+                    "Wait for fresh video and controls before tapping.",
+                    "If this does not progress, open Stream Diagnostics."]
+        case .issue:
+            return ["Check the current status for details.",
+                    "Open Stream Diagnostics to see what Unimirror observed."]
         case .setup:
             return ["Keep the iPhone connected, unlocked and trusted.",
                     "First-time developer setup may need Internet; let it finish before retrying.",

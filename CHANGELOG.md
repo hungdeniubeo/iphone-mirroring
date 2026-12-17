@@ -1,3 +1,8 @@
+# 2.2.11
+
+- Keep the iPhone connected when the app is waiting for a device operation instead of suggesting a cable change.
+- Distinguish controls that are still connecting and app issues from a missing iPhone. Reconnect behavior is unchanged.
+
 # 2.2.10
 
 - Add Connection Help with steps tailored to the current USB, setup, paused or recovering state.
