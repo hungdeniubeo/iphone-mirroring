@@ -564,8 +564,14 @@ def code_to_sign(app, info):
     nested = []
     for path in app.rglob('*'):
         suffix = path.suffix.casefold()
-        if path.is_dir() and suffix in ('.app', '.appex', '.xpc', '.plugin', '.systemextension'):
-            raise DeviceError('Nested apps and extensions require their own profiles and are not supported by this version.')
+        if path.is_dir() and suffix in ('.app', '.appex'):
+            plist = path / 'Info.plist'
+            if not plist.is_file() or plist.stat().st_size > MAX_PLIST:
+                raise DeviceError('Invalid embedded app or extension Info.plist.')
+            expected.add(executable_path(path, plistlib.loads(plist.read_bytes())))
+            nested.append(path)
+        elif path.is_dir() and suffix in ('.xpc', '.plugin', '.systemextension'):
+            raise DeviceError('Unsupported embedded executable bundle: ' + path.name)
         if path.is_dir() and suffix == '.framework':
             plist = path / 'Info.plist'
             if not plist.is_file() or plist.stat().st_size > MAX_PLIST:
@@ -1365,7 +1371,7 @@ async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, r
         nested = code_to_sign(app, info)
         original = await existing_entitlements(app)
         for path in nested:
-            if await existing_entitlements(path):
+            if path.suffix.casefold() not in ('.app', '.appex') and await existing_entitlements(path):
                 raise DeviceError('An embedded library or framework has its own entitlements; this signing workflow does not change them.')
         profile_path = Path(await profile_provider(work)) if profile_provider is not None else Path(args.profile)
         if not profile_path.is_file() or profile_path.suffix.lower() != '.mobileprovision' or not 0 < profile_path.stat().st_size <= MAX_PROFILE:
@@ -1408,6 +1414,54 @@ async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, r
             # Xcode may choose another valid certificate. Do not silently use an
             # unauthorized key or claim that its Keychain approval was remembered.
             emit('progress', text='The profile requires another signing key. macOS may ask for its access permission.')
+        # Obtain and validate every embedded profile before modifying any bundle.
+        embedded = {}
+        used_ids = {new_bundle}
+        for index, path in enumerate(nested):
+            if path.suffix.casefold() not in ('.app', '.appex'):
+                continue
+            child_info = plistlib.loads((path / 'Info.plist').read_bytes())
+            old_child = validate_bundle_id(child_info.get('CFBundleIdentifier'))
+            if not old_child.startswith(args.bundle + '.'):
+                raise DeviceError('Embedded bundle ID is not prefixed by the main app ID: ' + old_child)
+            child_id = validate_bundle_id(new_bundle + old_child[len(args.bundle):])
+            if child_id in used_ids:
+                raise DeviceError('Duplicate embedded bundle identifier: ' + child_id)
+            used_ids.add(child_id)
+            child_work = work / ('embedded-profile-' + str(index))
+            child_work.mkdir()
+            def compatible(value):
+                try:
+                    _, t, _, certs = signing_profile(value, child_id, serial)
+                    return t == team and identity in certs
+                except DeviceError:
+                    return False
+            emit('progress', text='Preparing profile for ' + child_id)
+            if profile_provider is None:
+                child_profile = await matching_cached_profile(child_id, team, serial, preferred=identity, compatible=compatible)
+                if child_profile is None:
+                    raise DeviceError('No cached development profile for ' + child_id)
+            else:
+                child_profile = await get_quick_profile(child_work, child_id, team, serial, preferred=identity, compatible=compatible)
+            child_data = Path(child_profile).read_bytes()
+            if not 0 < len(child_data) <= MAX_PROFILE:
+                raise DeviceError('Invalid embedded provisioning profile size.')
+            child_copy = child_work / 'selected.mobileprovision'
+            child_copy.write_bytes(child_data)
+            child_value = plistlib.loads(await apple_tool(SECURITY, 'cms', '-D', '-i', child_copy))
+            child_identifier, child_team, child_grants, child_certs = signing_profile(child_value, child_id, serial)
+            if child_team != team or identity not in child_certs:
+                raise DeviceError('Embedded profile does not authorize the main signing identity: ' + child_id)
+            child_entitlements, child_omitted = make_entitlements(await existing_entitlements(path), child_identifier, team, child_grants, args.allow_reduced)
+            omitted.extend(child_omitted)
+            child_info['CFBundleIdentifier'] = child_id
+            for key in ('WKCompanionAppBundleIdentifier', 'WKAppBundleIdentifier'):
+                value = child_info.get(key)
+                if isinstance(value, str) and (value == args.bundle or value.startswith(args.bundle + '.')):
+                    child_info[key] = new_bundle + value[len(args.bundle):]
+            child_entitlements_path = child_work / 'entitlements.plist'
+            child_entitlements_path.write_bytes(plistlib.dumps(child_entitlements))
+            embedded[path] = (child_info, child_data, child_entitlements_path, child_entitlements)
         await apply_display_name(app,info,getattr(args,'display_name',None))
         version=validated_version(getattr(args,'version_override',None));build=validated_version(getattr(args,'build_override',None))
         apply_version_overrides(info,version,build)
@@ -1418,7 +1472,16 @@ async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, r
         entitlements_path.write_bytes(plistlib.dumps(entitlements))
         emit('progress', text='Signing frameworks and application with Apple Development…')
         for path in nested:
-            await apple_tool(CODESIGN, '--force', '--sign', identity, '--timestamp=none', path)
+            if path in embedded:
+                child_info, child_data, child_entitlements_path, child_entitlements = embedded[path]
+                (path / 'Info.plist').write_bytes(plistlib.dumps(child_info, fmt=plistlib.FMT_BINARY))
+                (path / 'embedded.mobileprovision').write_bytes(child_data)
+                await apple_tool(CODESIGN, '--force', '--sign', identity, '--timestamp=none', '--generate-entitlement-der', '--entitlements', child_entitlements_path, path)
+                await apple_tool(CODESIGN, '--verify', '--strict', path)
+                if await existing_entitlements(path) != child_entitlements:
+                    raise DeviceError('Embedded signed entitlements differ from approved set.')
+            else:
+                await apple_tool(CODESIGN, '--force', '--sign', identity, '--timestamp=none', path)
         await apple_tool(CODESIGN, '--force', '--sign', identity, '--timestamp=none', '--generate-entitlement-der', '--entitlements', entitlements_path, app)
         await apple_tool(CODESIGN, '--verify', '--deep', '--strict', app)
         if await existing_entitlements(app) != entitlements:
