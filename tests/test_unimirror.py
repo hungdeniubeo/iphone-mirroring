@@ -29,6 +29,15 @@ class Destination(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(dt.matching_xcode_destination(good.replace('Available','Ineligible'),SERIAL))
         self.assertIsNone(dt.matching_xcode_destination(good.replace(SERIAL,'00008120-0000000000000000'),SERIAL))
         self.assertIsNone(dt.matching_xcode_destination(good.replace('platform:iOS','platform:iOS Simulator'),SERIAL))
+
+    def test_xcode_27_destination_headings(self):
+        compatible='Destinations compatible with the "QuickProvision" scheme:\n'
+        incompatible='Destinations incompatible with the "QuickProvision" scheme:\n'
+        mac='{ platform:macOS, arch:arm64e, id:00008132-0000000000000000, name:My Mac }\n'
+        phone='{ platform:iOS, arch:arm64, id:'+SERIAL+', name:iPhone }\n'
+        self.assertEqual(dt.matching_xcode_destination(compatible+mac+phone+incompatible+mac,SERIAL),SERIAL)
+        self.assertIsNone(dt.matching_xcode_destination(compatible+mac+incompatible+phone,SERIAL))
+
     def test_real_error_classified(self):
         error='Details: No locator class for device extension Xcode.Device.CoreDevice DVTPlugInErrorDomain DVTCoreDeviceCore\nxcodebuild: error: Unable to find a device matching the provided destination specifier:\n{ platform:macOS, name:My Mac }'
         self.assertIs(dt.xcode_provisioning_blocker(error),dt.XcodeCoreDeviceUnavailable)

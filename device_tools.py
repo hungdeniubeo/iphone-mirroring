@@ -305,9 +305,10 @@ def matching_xcode_destination(output, serial):
     """Use only the exact connected iOS device in the available section."""
     active=False;matches=set()
     for line in output.splitlines():
-        if 'Ineligible destinations' in line or 'Unavailable destinations' in line:
+        heading=line.lstrip()
+        if heading.startswith(('Ineligible destinations', 'Unavailable destinations', 'Destinations incompatible with')):
             active=False
-        elif 'Available destinations' in line:
+        elif heading.startswith(('Available destinations', 'Destinations compatible with')):
             active=True
         if not active:continue
         platform=re.search(r'(?:\{|,)\s*platform\s*:\s*([^,}]+)',line)
