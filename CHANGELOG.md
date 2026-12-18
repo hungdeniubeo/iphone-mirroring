@@ -1,3 +1,7 @@
+# 2.2.15
+
+- Name a separate app copy before installing it with Duplicate. The original stays installed, and its app data is not copied.
+
 # 2.2.14
 
 - Refreshed the mirror window with a violet palette, a quieter connection screen, and larger toolbar icons.
