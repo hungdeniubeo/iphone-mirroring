@@ -1758,10 +1758,21 @@ private struct ManagerEvent: Decodable {
     @objc private func duplicateSelected(_ sender:Any?){
         guard !busy,let target=device,let app=selectedApp,app.librarySaved==true else{return}
         let alert=NSAlert();alert.messageText="Duplicate \(app.name)?"
-        alert.informativeText="Install the saved original IPA as a separate app with a new Bundle ID and empty app data. The source stays installed. Apple development app limits and app capabilities still apply. Both apps may have the same display name."
+        alert.informativeText="Install a separate copy with a new Bundle ID and no data from the original. The original stays installed and unchanged. Apple development app limits and capabilities still apply."
+        let base=app.name.unicodeScalars.prefix(50).map{String($0)}.joined().trimmingCharacters(in:.whitespacesAndNewlines)
+        let names=Set(apps.map{$0.name.lowercased()})
+        var number=2
+        while names.contains("\(base) (\(number))".lowercased()){number+=1}
+        let field=NSTextField(string:"\(base) (\(number))")
+        field.frame=NSRect(x:0,y:0,width:360,height:25);field.setAccessibilityLabel("Copy display name")
+        field.placeholderString="Copy display name";alert.accessoryView=field
         alert.addButton(withTitle:"Duplicate & Install");alert.addButton(withTitle:"Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else{return}
-        run("duplicate",arguments:["--device",target.id,"--bundle",app.bundleID,"--approve-provisioning"]){[weak self] ok in
+        alert.window.initialFirstResponder=field
+        guard alert.runModal() == .alertFirstButtonReturn,!busy,device?.id==target.id else{return}
+        let name=field.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+        let edits=InstallerEdits(name:name,bundle:"",version:"",build:"")
+        if let error=edits.error{recordFailure("duplicate",error);return}
+        run("duplicate",arguments:["--device",target.id,"--bundle",app.bundleID,"--approve-provisioning"]+edits.signingArguments){[weak self] ok in
             if ok{self?.refresh(note:"Separate copy installed")}else{self?.invalidateDevice()}
         }
     }

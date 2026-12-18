@@ -1,4 +1,6 @@
 import argparse
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 import hashlib
 import pathlib
 import tempfile
@@ -50,6 +52,35 @@ class LibraryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(path.read_bytes(),self.original.read_bytes())
         self.assertEqual(self.install.await_args.args[0].display_name,'QA Copy')
         self.assertIsNone(dt.library_entry(SERIAL,TARGET))
+
+    async def test_duplicate_saves_custom_name_without_changing_source(self):
+        self.args.display_name='Original'
+        await self.run_install()
+        original_record,original_archive=dt.library_entry(SERIAL,TARGET)
+        clone='b'*32
+        target=dt.quick_bundle_id(BUNDLE,TEAM,clone)
+        self.install.return_value=dict(signingIdentity=IDENTITY,signingIdentifier=TEAM+'.'+target)
+
+        @asynccontextmanager
+        async def device():
+            yield SimpleNamespace(udid=SERIAL,has_developer_mode=False)
+
+        @asynccontextmanager
+        async def proxy(**kwargs):
+            yield SimpleNamespace(get_apps=AsyncMock(return_value={
+                TARGET:{'CFBundleShortVersionString':original_record['version']}
+            }))
+
+        args=argparse.Namespace(bundle=TARGET,approve_provisioning=True,display_name='  Bản sao  ')
+        with patch.object(dt.uuid,'uuid4',return_value=SimpleNamespace(hex=clone)):
+            await dt.duplicate_app(args,SERIAL,None,AsyncMock(return_value=device()),proxy,None)
+
+        record,archive=dt.library_entry(SERIAL,target)
+        self.assertEqual(record['displayName'],'Bản sao')
+        self.assertEqual(self.install.await_args.args[0].display_name,'Bản sao')
+        self.assertEqual(dt.library_entry(SERIAL,TARGET),(original_record,original_archive))
+        self.assertEqual(archive.read_bytes(),self.original.read_bytes())
+        self.assertEqual(original_archive.read_bytes(),self.original.read_bytes())
 
     async def test_custom_bundle_and_versions_persist(self):
         custom='com.example.custom';self.args.new_bundle=custom

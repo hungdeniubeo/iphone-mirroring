@@ -2919,7 +2919,8 @@ async def duplicate_app(args, serial, list_devices, connect, proxy_type, progres
         raise DeviceError('Clone ID collision. Nothing was installed.')
     new=argparse.Namespace(path=str(archive),bundle=record['original'],team=record['team'],
                            preferred_identity=record['identity'],allow_reduced=record['allowReduced'],
-                           approve_provisioning=True,remember=True,clone=clone,display_name=record.get('displayName'),
+                           approve_provisioning=True,remember=True,clone=clone,
+                           display_name=validated_display_name(getattr(args,'display_name',None)) or record.get('displayName'),
                            version_override=record.get('versionOverride'),build_override=record.get('buildOverride'))
     await install_and_remember(new,serial,list_devices,connect,progress)
 
@@ -3591,7 +3592,7 @@ def main(argv=None):
             if args.action == 'sign' and not (args.profile and args.output and args.new_bundle):
                 raise DeviceError('Choose a profile, new IPA output and matching bundle identifier.')
             if args.display_name is not None:
-                if args.action not in ('quick-install','sign','rename-app'):raise DeviceError('Display name applies only when signing an IPA.')
+                if args.action not in ('quick-install','sign','rename-app','duplicate'):raise DeviceError('Display name applies only when signing an IPA.')
                 args.display_name=validated_display_name(args.display_name)
             if args.version_override is not None or args.build_override is not None:
                 if args.action not in ('quick-install','sign'):raise DeviceError('Version overrides apply only when signing an IPA.')
