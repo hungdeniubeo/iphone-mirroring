@@ -1,6 +1,7 @@
 import Foundation
 #if !MIRROR_PORTABLE_TESTS
 import AppKit
+import CryptoKit
 #endif
 
 private struct ManagerDevice: Decodable {
@@ -184,6 +185,8 @@ struct RenewalHistoryEntry:Codable,Equatable {
     let date:Date, name:String, version:String, automatic:Bool
     let previousExpiry:Double?, newExpiry:Double?
     let outcome:RenewalOutcome, detail:String
+    var appKey:String? = nil
+    var nextStep:String? = nil
 }
 
 struct RenewalHistoryStore {
@@ -227,7 +230,30 @@ struct RenewalHistoryStore {
         default:return "Renewal stopped. Refresh and inspect the iPhone before retrying."
         }
     }
-    static func entries(apps:[ManagerApp],readbacks:[String:RenewalReadback],automatic:Bool,completed:Bool,code:String?,date:Date=Date())->[RenewalHistoryEntry] {
+    static func latestByApp(_ entries:[RenewalHistoryEntry])->[String:RenewalHistoryEntry] {
+        var latest=[String:RenewalHistoryEntry]()
+        for entry in entries {if let key=entry.appKey {latest[key]=entry}}
+        return latest
+    }
+    static func shortNextStep(_ code:String?)->String {
+        switch code {
+        case "xcode_account_required":return "Sign in to Xcode"
+        case "xcode_coredevice_unavailable","xcode_destination_unavailable","xcode_setup_required","xcode_sdk_unavailable":return "Open Signing Doctor"
+        case "profile_not_extended":return "Expiry unchanged"
+        case "profile_folder_repair_required":return "Review profiles"
+        case "install_readback_unverified","missing_readback":return "Refresh to verify"
+        case "app_id_limit_reached":return "App ID limit reached"
+        case "bundle_id_unavailable":return "Check app identifier"
+        default:return "Refresh and check iPhone"
+        }
+    }
+    static func rowStatus(enrolled:Bool,result:RenewalHistoryEntry?)->String {
+        let mode=enrolled ? "Auto Renew On":"Auto Renew Off"
+        guard let result=result else {return mode+" · No linked result"}
+        let last=result.outcome == .verified ? "Last: verified":"Last: "+(result.nextStep ?? "Needs review")
+        return mode+" · "+last
+    }
+    static func entries(apps:[ManagerApp],readbacks:[String:RenewalReadback],automatic:Bool,completed:Bool,code:String?,date:Date=Date(),appKeys:[String:String]=[:])->[RenewalHistoryEntry] {
         func tidy(_ value:String)->String {String(value.split(whereSeparator: { $0.isNewline }).joined(separator:" ").prefix(160))}
         var result=[RenewalHistoryEntry]()
         for (index,app) in apps.enumerated() {
@@ -245,7 +271,8 @@ struct RenewalHistoryStore {
             }
             result.append(.init(id:UUID(),date:date,name:tidy(app.name),version:tidy(app.version),automatic:automatic,
                                 previousExpiry:evidence != nil ? evidence?.previousExpiry:app.knownExpiry,
-                                newExpiry:evidence?.renewedExpiry,outcome:outcome,detail:detail))
+                                newExpiry:evidence?.renewedExpiry,outcome:outcome,detail:detail,appKey:appKeys[app.bundleID],
+                                nextStep:evidence != nil ? nil:shortNextStep(completed || laterVerified ? "missing_readback":code)))
             // The helper stops at the first unsuccessful target. Later apps
             // were not attempted and must not appear as failed or renewed.
             if evidence==nil && !completed && !laterVerified {break}
@@ -727,6 +754,9 @@ private struct ManagerEvent: Decodable {
         if isEnabled {addCursorRect(bounds,cursor:.pointingHand)}
     }
 }
+@MainActor private final class ManagerRenewalStatusButton:NSButton {
+    var recordID:UUID?
+}
 @MainActor private final class ManagerRenameButton:ManagerActionButton {
     var renameTarget:ManagerRenewalTarget?
 }
@@ -749,6 +779,7 @@ private struct ManagerEvent: Decodable {
     private var copyButton:NSButton!
     private var clearButton:NSButton!
     private let scroll=NSScrollView()
+    var onClear:(()->Void)?
     override init(){
         super.init()
         panel.title="Renewal History";panel.isReleasedWhenClosed=false;panel.isFloatingPanel=false
@@ -849,7 +880,7 @@ private struct ManagerEvent: Decodable {
         let destructive=alert.addButton(withTitle:"Clear History");destructive.keyEquivalent=""
         let cancel=alert.addButton(withTitle:"Cancel");cancel.keyEquivalent="\r"
         alert.beginSheetModal(for:panel){[weak self] response in
-            if response == .alertFirstButtonReturn {RenewalHistoryStore.clear();self?.reload()}
+            if response == .alertFirstButtonReturn {RenewalHistoryStore.clear();self?.reload();self?.onClear?()}
         }
     }
     func numberOfRows(in tableView:NSTableView)->Int {shown.count}
@@ -904,6 +935,7 @@ private struct ManagerEvent: Decodable {
     private var renewButton:NSButton!, renewAllButton:NSButton!, libraryButton:NSButton!, historyButton:NSButton!
     private var backgroundRefresh=false
     private var historyBrowser:RenewalHistoryBrowser?
+    private var latestRenewals=[String:RenewalHistoryEntry]()
     private static let autoKey="iPhoneMirror.autoRenew.allowed.v1",attemptKey="iPhoneMirror.autoRenew.attempts.v1",resultKey="iPhoneMirror.autoRenew.result.v1"
     static var hasAutoRenew:Bool {!(UserDefaults.standard.stringArray(forKey:autoKey) ?? []).isEmpty}
     var autoAllowed:()->Bool = {false}
@@ -1064,7 +1096,7 @@ private struct ManagerEvent: Decodable {
         historyButton.toolTip="View verified renewals and stopped attempts saved on this Mac"
         scroll.hasVerticalScroller=true;scroll.autohidesScrollers=true;scroll.borderType = .noBorder
         scroll.drawsBackground=false
-        table.headerView=NSTableHeaderView();table.style = .inset;table.rowHeight=44;table.intercellSpacing=NSSize(width:6,height:2)
+        table.headerView=NSTableHeaderView();table.style = .inset;table.rowHeight=58;table.intercellSpacing=NSSize(width:6,height:2)
         table.backgroundColor = .clear;table.usesAlternatingRowBackgroundColors=false;table.allowsMultipleSelection=false
         table.allowsEmptySelection=true;table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         for (id,title,width) in [("app","Application",330.0),("version","Version",80.0),("expiry","Profile expiry",204.0)] {
@@ -1271,8 +1303,22 @@ private struct ManagerEvent: Decodable {
     }
     @objc private func openRenewalHistory(_ sender:Any?){showRenewalHistory()}
     func showRenewalHistory(recordID:UUID?=nil){
-        if historyBrowser==nil {historyBrowser=RenewalHistoryBrowser()}
+        if historyBrowser==nil {
+            historyBrowser=RenewalHistoryBrowser()
+            historyBrowser?.onClear={[weak self] in self?.reloadRenewalStatuses()}
+        }
         historyBrowser?.show(recordID:recordID)
+    }
+    private func renewalAppKey(_ app:ManagerApp,deviceID:String)->String {
+        SHA256.hash(data:Data((deviceID+"\u{0}"+app.bundleID).utf8)).map{String(format:"%02x",$0)}.joined()
+    }
+    private func reloadRenewalStatuses(){
+        latestRenewals=RenewalHistoryStore.latestByApp(RenewalHistoryStore.load())
+        table.reloadData()
+    }
+    @objc private func openRowRenewalStatus(_ sender:ManagerRenewalStatusButton){
+        guard let id=sender.recordID else{return}
+        showRenewalHistory(recordID:id)
     }
     @objc private func operationDiagnostics(_ sender:Any?){
         let alert=NSAlert();alert.messageText="Operation diagnostics"
@@ -1415,7 +1461,7 @@ private struct ManagerEvent: Decodable {
         let choice=max(0,filter.indexOfSelectedItem)
         visibleApps=ManagerApp.arranged(apps,query:search.stringValue,filter:choice,sortByExpiry:choice==5)
         countLabel.toolTip="\(apps.filter{$0.knownExpiry != nil}.count) known profiles · \(renewableApps.count) renewable"
-        table.reloadData()
+        reloadRenewalStatuses()
         if let previous=previous,let row=visibleApps.firstIndex(where:{$0.bundleID==previous}) {
             table.selectRowIndexes(IndexSet(integer:row),byExtendingSelection:false)
         }
@@ -1435,10 +1481,10 @@ private struct ManagerEvent: Decodable {
         if column.identifier.rawValue=="expiry" {
             let expiry=NSTextField(labelWithString:app.expiryLabel())
             let textWidth=max(0,width-104)
-            label(expiry,NSRect(x:3,y:24,width:textWidth,height:17),12,weight:.medium,secondary:true)
+            label(expiry,NSRect(x:3,y:31,width:textWidth,height:17),12,weight:.medium,secondary:true)
             expiry.autoresizingMask = [.width]
             let detail=NSTextField(labelWithString:"")
-            label(detail,NSRect(x:3,y:7,width:textWidth,height:14),10,secondary:true)
+            label(detail,NSRect(x:3,y:13,width:textWidth,height:14),10,secondary:true)
             detail.autoresizingMask = [.width]
             if let seconds=app.profileExpiry,expiry.stringValue != "Unknown" {
                 let date=Date(timeIntervalSince1970:seconds)
@@ -1447,13 +1493,13 @@ private struct ManagerEvent: Decodable {
                 detail.stringValue=DateFormatter.localizedString(from:date,dateStyle:.short,timeStyle:.none)
                 expiry.toolTip="Matching device profile: "+DateFormatter.localizedString(from:date,dateStyle:.medium,timeStyle:.short)+" · Not a signature or revocation check."
             }else{
-                expiry.frame.origin.y=13
+                expiry.frame.origin.y=20
                 expiry.toolTip=app.canRecoverRenewal ? app.renewalHint : "No unambiguous matching device profile available. Store apps, inaccessible profiles and ambiguous matches are not assigned an expiry."
             }
             detail.toolTip=expiry.toolTip;cell.toolTip=expiry.toolTip
             cell.addSubview(expiry);cell.addSubview(detail);cell.textField=expiry
             if app.showsRenew {
-                let renew=ManagerRenewButton(frame:NSRect(x:width-94,y:8,width:90,height:28))
+                let renew=ManagerRenewButton(frame:NSRect(x:width-94,y:(table.rowHeight-28)/2,width:90,height:28))
                 renew.setButtonType(.momentaryPushIn);renew.bezelStyle = .rounded;renew.controlSize = .small
                 renew.font = .systemFont(ofSize:11,weight:.semibold)
                 renew.image=NSImage(systemSymbolName:"arrow.clockwise",accessibilityDescription:nil)?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:10,weight:.semibold));renew.imagePosition = .imageLeading
@@ -1468,23 +1514,23 @@ private struct ManagerEvent: Decodable {
         }
         if column.identifier.rawValue=="version" {
             let version=NSTextField(labelWithString:app.version)
-            label(version,NSRect(x:3,y:13,width:max(0,width-8),height:18),11,secondary:true)
+            label(version,NSRect(x:3,y:20,width:max(0,width-8),height:18),11,secondary:true)
             version.alignment = .right;version.autoresizingMask = [.width];version.toolTip=app.version
             cell.addSubview(version);cell.textField=version;return cell
         }
-        let icon=symbol("shippingbox.fill",NSRect(x:6,y:7,width:30,height:30),size:17)
+        let icon=symbol("shippingbox.fill",NSRect(x:6,y:14,width:30,height:30),size:17)
         icon.wantsLayer=true;icon.layer?.cornerRadius=7;icon.layer?.masksToBounds=true
         icon.layer?.backgroundColor=NSColor.systemBlue.withAlphaComponent(0.10).cgColor;icon.contentTintColor = .systemBlue
         if let encoded=app.iconPNG,let data=Data(base64Encoded:encoded),data.count<=131072,let image=NSImage(data:data){icon.image=image;icon.contentTintColor=nil;icon.layer?.backgroundColor=NSColor.clear.cgColor}
         let autoEnabled=device.map{Self.autoConsent.contains(AutoRenewPolicy.key(device:$0.id,bundle:app.bundleID))} ?? false
         let name=NSTextField(labelWithString:app.name)
-        let bundle=ManagerBundleButton(frame:NSRect(x:44,y:6,width:max(0,width-82),height:16))
-        label(name,NSRect(x:44,y:24,width:max(0,width-82),height:17),12,weight:.semibold)
+        let bundle=ManagerBundleButton(frame:NSRect(x:44,y:22,width:max(0,width-82),height:16))
+        label(name,NSRect(x:44,y:39,width:max(0,width-82),height:17),12,weight:.semibold)
         bundle.setButtonType(.momentaryChange);bundle.isBordered=false
         bundle.bezelStyle = .regularSquare;bundle.alignment = .left;bundle.imagePosition = .noImage
         bundle.font = .systemFont(ofSize:10)
         let paragraph=NSMutableParagraphStyle();paragraph.alignment = .left;paragraph.lineBreakMode = .byTruncatingTail
-        bundle.attributedTitle=NSAttributedString(string:(autoEnabled ? "Auto Renew · ":"")+app.bundleID,
+        bundle.attributedTitle=NSAttributedString(string:app.bundleID,
             attributes:[.font:NSFont.systemFont(ofSize:10),.foregroundColor:NSColor.controlAccentColor,.paragraphStyle:paragraph])
         bundle.cell?.lineBreakMode = .byTruncatingTail
         bundle.target=self;bundle.action=#selector(copyRowBundle(_:))
@@ -1495,7 +1541,28 @@ private struct ManagerEvent: Decodable {
         name.toolTip=app.name;bundle.toolTip=app.bundleID+"\nClick to copy · Right-click to view full ID"
         if let key=bundle.bundleTarget {bundle.menu=bundleMenu(key);cell.menu=bundle.menu}
         cell.addSubview(icon);cell.addSubview(name);cell.addSubview(bundle);cell.textField=name;cell.imageView=icon
-        let rename=ManagerRenameButton(frame:NSRect(x:width-32,y:8,width:28,height:28))
+        let result=device.flatMap{latestRenewals[renewalAppKey(app,deviceID:$0.id)]}
+        let renewalStatus=RenewalHistoryStore.rowStatus(enrolled:autoEnabled,result:result)
+        if app.knownExpiry != nil || app.showsRenew || autoEnabled || result != nil {
+            let frame=NSRect(x:44,y:5,width:max(0,width-82),height:16)
+            if let result=result,let id=result.id {
+                let summary=ManagerRenewalStatusButton(frame:frame)
+                summary.title=renewalStatus;summary.isBordered=false;summary.alignment = .left
+                summary.font = .systemFont(ofSize:10,weight:.medium);summary.cell?.lineBreakMode = .byTruncatingTail
+                summary.contentTintColor=result.outcome == .verified ? .secondaryLabelColor:.systemOrange
+                summary.target=self;summary.action=#selector(openRowRenewalStatus(_:));summary.recordID=id
+                summary.toolTip=RenewalHistoryStore.detailText(result)
+                summary.setAccessibilityLabel(renewalStatus+" for "+app.name+". View renewal details.")
+                summary.autoresizingMask = [.width];cell.addSubview(summary)
+            }else{
+                let summary=NSTextField(labelWithString:renewalStatus)
+                label(summary,frame,10,secondary:true);summary.autoresizingMask = [.width]
+                summary.setAccessibilityElement(true);summary.setAccessibilityRole(.staticText)
+                summary.toolTip="New renewal results will appear here. Older records are in Renewal History."
+                cell.addSubview(summary)
+            }
+        }
+        let rename=ManagerRenameButton(frame:NSRect(x:width-32,y:(table.rowHeight-28)/2,width:28,height:28))
         rename.title="";rename.image=NSImage(systemSymbolName:"pencil",accessibilityDescription:nil);rename.imagePosition = .imageOnly
         rename.autoresizingMask=[.minXMargin];rename.managerStyle = .plain
         rename.target=self;rename.action=#selector(renameRow(_:))
@@ -1593,8 +1660,9 @@ private struct ManagerEvent: Decodable {
             self.renewalReadbacks.removeAll()
             let verified=ok && selection.allSatisfy{readbacks[$0.bundleID] != nil}
             let historyCode=ok && !verified ? "missing_readback":self.lastErrorCode
-            let history=RenewalHistoryStore.entries(apps:selection,readbacks:readbacks,automatic:automatic,completed:ok,code:historyCode)
-            RenewalHistoryStore.append(history)
+            let keys=Dictionary(uniqueKeysWithValues:selection.map{($0.bundleID,self.renewalAppKey($0,deviceID:target.id))})
+            let history=RenewalHistoryStore.entries(apps:selection,readbacks:readbacks,automatic:automatic,completed:ok,code:historyCode,appKeys:keys)
+            RenewalHistoryStore.append(history);self.reloadRenewalStatuses()
             let recordID=selection.count==1 ? history.first?.id:nil
             let auth=self.lastErrorCode=="xcode_account_required"
             let environmentFailure=["xcode_coredevice_unavailable","xcode_destination_unavailable","xcode_setup_required","xcode_sdk_unavailable"].contains(self.lastErrorCode ?? "")
@@ -2486,7 +2554,16 @@ private struct ManagerEvent: Decodable {
         updateFilteredApps(preserveSelection:false)
         checks.append(("manager-metrics-live-counts",metricCards.map(\.displayedValue)==["2","1","2"] && metricCards.map(\.displayedStatus)==["Needs renew","Overdue","Ready"]))
         checks.append(("manager-metrics-live-content-fit",metricCards.allSatisfy{$0.contentFits}))
+        let fixtureRecord=RenewalHistoryStore.entries(apps:[apps[0]],readbacks:[:],automatic:true,completed:false,
+            code:"xcode_account_required",appKeys:[apps[0].bundleID:renewalAppKey(apps[0],deviceID:"fixture")])[0]
+        latestRenewals=RenewalHistoryStore.latestByApp([fixtureRecord])
         let renameCells=(0..<3).compactMap{tableView(table,viewFor:table.tableColumns[0],row:$0) as? NSTableCellView}
+        let statusButton=renameCells.first?.subviews.compactMap{$0 as? ManagerRenewalStatusButton}.first
+        checks.append(("manager-renewal-status-exact-app",statusButton?.recordID==fixtureRecord.id && renameCells.dropFirst().allSatisfy{!$0.subviews.contains{$0 is ManagerRenewalStatusButton}}))
+        checks.append(("manager-renewal-status-actionable",statusButton?.title.contains("Sign in to Xcode")==true && statusButton?.action==#selector(openRowRenewalStatus(_:))))
+        checks.append(("manager-renewal-status-fits",statusButton.map{button in
+            renameCells.first?.bounds.contains(button.frame)==true && renameCells.first?.subviews.filter{$0 !== button}.allSatisfy{!$0.frame.intersects(button.frame)}==true
+        }==true))
         let renameButtons=renameCells.compactMap{$0.subviews.compactMap{$0 as? ManagerRenameButton}.first}
         checks.append(("manager-rename-row-aligned",renameButtons.count==3 && renameButtons.allSatisfy{$0.frame==renameButtons.first?.frame}))
         checks.append(("manager-rename-only-matching-archive",renameButtons.count==3 && renameButtons[0].isEnabled && !renameButtons[1].isEnabled && !renameButtons[2].isEnabled))

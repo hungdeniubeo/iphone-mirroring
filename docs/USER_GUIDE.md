@@ -107,7 +107,7 @@ Choose **View → Start Screen Recording** (⌘⇧R). The original compressed HE
 ## Touch gestures and shortcuts (v2.0.0)
 
 - **Device → Record Touch Gestures** captures manual taps and drags (not keyboard, clipboard, scroll wheel or passwords) in memory. Stop recording, return to the expected device screen, then choose **Play Recorded Touch Gestures…** and confirm a single replay. Same connection and geometry only, bounded to 120 seconds/1024 events; any manual input, focus loss or connection change cancels playback. A disconnect clears the recording. Use only on apps and workflows you are authorized to test.
-- **iPhoneMirror Unified → Keyboard Shortcuts…** configures Command-Option-letter/number shortcuts for Home, Lock, Rotate, Screenshot, Recording and App Manager. Blank fields preserve the original defaults; duplicates are rejected.
+- **Shortcuts** groups Home (⌘⇧H), Lock (⌘⇧L), Rotate Right (⌘⇧O), Screenshot (⌘⇧S), Recording (⌘⇧R), and App Manager (⌘⇧A). **Customize Shortcuts…** lets you assign Command-Option-letter/number keys. Blank fields use the defaults; duplicate custom keys are rejected.
 - The app is intentionally USB-only and connects to one trusted iPhone. No wireless or simultaneous multi-device mode is planned.
 
 ## IPA Installer & App Manager (2.1.1)
@@ -130,7 +130,7 @@ Open **Renewal History…** from Device or the App Manager History button to see
 
 In the Unimirror menu bar, enable **Keep Auto Renew Running in Background** to keep checks going after closing the main window. The Mac must be awake and the trusted iPhone connected by USB. **Quit Unimirror** stops checks. **Launch at Login** and **Start with Main Window Hidden** are optional; neither enrolls an app in Auto Renew.
 
-The menu shows the last profile check and the first due enrolled app, if any. **Check Profiles Now** reads an already-trusted iPhone without pairing, signing, reinstalling, or triggering a renewal. Click a single-app renewal notification to open its exact saved result in **Renewal History…**. Batch, older, and cleared results open the history list instead. Search by app or version and filter **Needs Review** or **Verified**. Choosing a row shows the previous expiry, verified expiry (if any), and next step. History is local and does not connect to your iPhone.
+The menu shows the last profile check and the first due enrolled app, if any. **Check Profiles Now** reads an already-trusted iPhone without pairing, signing, reinstalling, or triggering a renewal. Click a single-app renewal notification to open its exact saved result in **Renewal History…**. Batch, older, and cleared results open the history list instead. Search by app or version and filter **Needs Review** or **Verified**. Choosing a row shows the previous expiry, verified expiry (if any), and next step. History is local and does not connect to your iPhone. App Manager shows Auto Renew enrollment and the latest linked result on each supported app row. Click the result for details and the next step. Older records without an exact device and app link stay visible in History only.
 
 ### Connection Help
 

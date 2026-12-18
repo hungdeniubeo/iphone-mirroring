@@ -798,11 +798,12 @@ private final class MirrorPhoneStage:NSView {
         viewMenu.addItem(actionItem("Reconnect",#selector(reconnect(_:))))
         viewMenu.addItem(.separator())
         let capture=actionItem("Capture iPhone Screenshot",#selector(captureScreenshot(_:)))
-        capture.keyEquivalent="s";capture.keyEquivalentModifierMask=[.command,.shift];viewMenu.addItem(capture)
+        viewMenu.addItem(actionItem(capture.title,#selector(captureScreenshot(_:))))
         viewMenu.addItem(actionItem("Copy Last Screenshot",#selector(copyScreenshot(_:))))
         viewMenu.addItem(actionItem("Show Last Screenshot in Finder",#selector(revealScreenshot(_:))))
         viewMenu.addItem(actionItem("Edit Last Screenshot in Preview",#selector(editScreenshot(_:))))
-        let record=actionItem("Start Screen Recording",#selector(toggleRecording(_:)));record.keyEquivalent="r";record.keyEquivalentModifierMask=[.command,.shift];viewMenu.addItem(record)
+        let record=actionItem("Start Screen Recording",#selector(toggleRecording(_:)))
+        viewMenu.addItem(actionItem(record.title,#selector(toggleRecording(_:))))
         viewMenu.addItem(actionItem("Show Last Recording in Finder",#selector(revealRecording(_:))))
         viewMenu.addItem(actionItem("Open Screenshots Folder",#selector(openScreenshots(_:))))
         viewMenu.addItem(.separator())
@@ -811,11 +812,10 @@ private final class MirrorPhoneStage:NSView {
         let deviceItem=NSMenuItem();main.addItem(deviceItem)
         let deviceMenu=NSMenu(title:"Device")
         let manager=actionItem("App Manager…",#selector(showDeviceManager(_:)))
-        manager.keyEquivalent="a";manager.keyEquivalentModifierMask=[.command,.shift]
-        deviceMenu.addItem(manager)
+        deviceMenu.addItem(actionItem(manager.title,#selector(showDeviceManager(_:))))
         let installer=actionItem("IPA Installer…",#selector(showIPAInstaller(_:)));installer.keyEquivalent="i";installer.keyEquivalentModifierMask=[.command,.shift];deviceMenu.addItem(installer)
         let home=actionItem("Home",#selector(shortcutHome(_:))),lock=actionItem("Lock",#selector(shortcutLock(_:))),rotate=actionItem("Rotate Right",#selector(rotateRight(_:)))
-        deviceMenu.addItem(home);deviceMenu.addItem(lock);deviceMenu.addItem(rotate)
+        for item in [home,lock,rotate] {deviceMenu.addItem(actionItem(item.title,item.action!))}
         deviceMenu.addItem(.separator())
         for item in systemMenuItems(){deviceMenu.addItem(item)}
         deviceMenu.addItem(.separator())
@@ -832,8 +832,14 @@ private final class MirrorPhoneStage:NSView {
         deviceMenu.addItem(.separator())
         for item in audioMenuItems()+[siriMenuItem()] {deviceMenu.addItem(item)}
         deviceItem.submenu=deviceMenu
-        NSApp.mainMenu=main
+        let shortcutsItem=NSMenuItem()
+        let shortcutsMenu=NSMenu(title:"Shortcuts")
         shortcutItems=[home,lock,rotate,capture,record,manager]
+        for item in shortcutItems {shortcutsMenu.addItem(item)}
+        shortcutsMenu.addItem(.separator())
+        shortcutsMenu.addItem(actionItem("Customize Shortcuts…",#selector(editShortcuts(_:))))
+        shortcutsItem.submenu=shortcutsMenu;main.addItem(shortcutsItem)
+        NSApp.mainMenu=main
         applyShortcuts(UserDefaults.standard.stringArray(forKey:shortcutPreference) ?? [])
     }
     private func label(_ text:String, size:CGFloat=11,mono:Bool=false)->NSTextField {
@@ -1187,7 +1193,7 @@ private final class MirrorPhoneStage:NSView {
         chromeViews.forEach{$0.isHidden=miniMode};window.contentView?.layoutSubtreeIfNeeded();window.makeFirstResponder(phone)
     }
     private func applyShortcuts(_ values:[String]){
-        let defaults=["","","","s","r","a"]
+        let defaults=["h","l","o","s","r","a"]
         let keys=(values.count==shortcutNames.count ? ShortcutPolicy.normalized(values):nil) ?? Array(repeating:"",count:shortcutNames.count)
         for i in shortcutItems.indices {
             shortcutItems[i].keyEquivalent=keys[i].isEmpty ? defaults[i]:keys[i]
@@ -1438,7 +1444,7 @@ private final class MirrorPhoneStage:NSView {
         if menuItem.action == #selector(checkProfilesNow(_:)){
             return canCheckProfiles && !expiryCheckRunning && deviceManager?.isDeviceOperationRunning != true
         }
-        if menuItem.action == #selector(showManagerFromStatusMenu(_:)){
+        if menuItem.action == #selector(showManagerFromStatusMenu(_:)) || menuItem.action == #selector(showDeviceManager(_:)){
             return window.attachedSheet==nil && deviceManager?.isDeviceOperationRunning != true
         }
         if menuItem.action == #selector(toggleBackgroundRenewal(_:)){
@@ -1466,7 +1472,7 @@ private final class MirrorPhoneStage:NSView {
         if menuItem.action == #selector(toggleTouchRecording(_:)){menuItem.title=phone.recordingTouches ? "Stop Touch Recording":"Record Touch Gestures";return connected && window.attachedSheet==nil && !phone.playingTouches}
         if menuItem.action == #selector(playTouchMacro(_:)){return connected && window.attachedSheet==nil && phone.hasTouchMacro && !phone.playingTouches && !phone.recordingTouches}
         if menuItem.action == #selector(stopTouchMacro(_:)){return phone.playingTouches}
-        if menuItem.action == #selector(shortcutHome(_:)) || menuItem.action == #selector(shortcutLock(_:)){return connected && window.attachedSheet==nil}
+        if menuItem.action == #selector(shortcutHome(_:)) || menuItem.action == #selector(shortcutLock(_:)) || menuItem.action == #selector(rotateRight(_:)){return connected && window.attachedSheet==nil}
         if menuItem.action == #selector(toggleMiniMode(_:)){menuItem.state=miniMode ? .on:.off;return window.attachedSheet==nil}
         if menuItem.action == #selector(toggleLiveStats(_:)){menuItem.state=showLiveStats ? .on:.off;return true}
         if menuItem.action == #selector(toggleLowLatency(_:)){menuItem.state=lowLatencyMode ? .on:.off;return true}
@@ -2112,6 +2118,15 @@ private final class MirrorPhoneStage:NSView {
             else{failed+=1;print("FAIL ui/\(name)")}
         }
         test("one-window",phone.window === window)
+        let shortcutMenu=NSApp.mainMenu?.items.compactMap(\.submenu).first{$0.title=="Shortcuts"}
+        test("shortcuts-dedicated-menu",shortcutMenu?.items.prefix(6).map(\.title)==["Home","Lock","Rotate Right","Capture iPhone Screenshot","Start Screen Recording","App Manager…"])
+        applyShortcuts([])
+        test("shortcuts-defaults-and-unique-bindings",shortcutItems.map(\.keyEquivalent)==["h","l","o","s","r","a"] && shortcutItems.allSatisfy{$0.keyEquivalentModifierMask==[.command,.shift]})
+        let primary=Set(shortcutItems.compactMap(\.action))
+        test("shortcuts-legacy-menu-actions-no-double-bindings",NSApp.mainMenu?.items.compactMap(\.submenu).filter{$0.title != "Shortcuts"}.flatMap(\.items).filter{$0.action.map{primary.contains($0)}==true}.allSatisfy{$0.keyEquivalent.isEmpty}==true)
+        applyShortcuts(["1","","","","",""])
+        test("shortcuts-custom-binding",shortcutItems.first?.keyEquivalent=="1" && shortcutItems.first?.keyEquivalentModifierMask==[.command,.option])
+        applyShortcuts(UserDefaults.standard.stringArray(forKey:shortcutPreference) ?? [])
         let helpFixture=MirrorStandbyView(frame:NSRect(x:0,y:0,width:200,height:360))
         helpFixture.layout()
         test("standby-help-visible-and-contained",helpFixture.helpVisible && helpFixture.contentFits)
