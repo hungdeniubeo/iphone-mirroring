@@ -1,3 +1,7 @@
+# 2.2.16
+
+- Fix a signing preflight error on Xcode 27.3 that could report a ready USB iPhone as unavailable when duplicating an app.
+
 # 2.2.15
 
 - Name a separate app copy before installing it with Duplicate. The original stays installed, and its app data is not copied.
