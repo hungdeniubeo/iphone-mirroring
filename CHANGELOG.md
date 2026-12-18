@@ -1,3 +1,8 @@
+# 2.2.13
+
+- See profile expiry, Auto Renew enrollment, and the latest linked renewal result or next step in each supported App Manager row. Click a result to open its exact history entry.
+- Open Shortcuts for Home, Lock, Rotate, screenshots, recording, and App Manager. Existing custom bindings are preserved.
+
 # 2.2.12
 
 - Expose the complete numbered Connection Help checklist as readable text to macOS accessibility tools.
