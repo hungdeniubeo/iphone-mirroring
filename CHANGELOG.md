@@ -1,3 +1,8 @@
+# 2.2.14
+
+- Refreshed the mirror window with a violet palette, a quieter connection screen, and larger toolbar icons.
+- Grouped Notifications, Settings and Network above the evenly spaced device controls; kept all actions and shortcuts.
+
 # 2.2.13
 
 - See profile expiry, Auto Renew enrollment, and the latest linked renewal result or next step in each supported App Manager row. Click a result to open its exact history entry.

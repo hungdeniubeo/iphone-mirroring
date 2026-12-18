@@ -20,6 +20,23 @@ private enum UnimirrorBrand {
             ? NSColor(srgbRed:0.72,green:0.65,blue:1,alpha:1)
             : NSColor(srgbRed:0.34,green:0.23,blue:0.77,alpha:1)
     }
+    static let chrome = adaptive(0xf5f3fa,0x222034)
+    static let panel = adaptive(0xfdfcff,0x2b283f)
+    static let quickStrip = adaptive(0xebe8f5,0x38334e)
+    static let outline = adaptive(0xe0dced,0x48415c)
+    static let glyph = adaptive(0x242042,0xeae6fa)
+    static let updateFill = adaptive(0x5132ed,0x6445ea)
+    static let standby = rgb(0x17132a)
+    static let standbyText = rgb(0xd1c6f2)
+    static func rgb(_ value:UInt32)->NSColor {
+        NSColor(srgbRed:CGFloat((value>>16)&255)/255,green:CGFloat((value>>8)&255)/255,
+                blue:CGFloat(value&255)/255,alpha:1)
+    }
+    private static func adaptive(_ light:UInt32,_ dark:UInt32)->NSColor {
+        NSColor(name:nil){ appearance in
+            rgb(appearance.bestMatch(from:[.darkAqua,.aqua]) == .darkAqua ? dark:light)
+        }
+    }
     private static let skip="--skip-unimirror-name-migration"
     private static let mode="--unimirror-migrate-name"
     static func beginMigration()->Bool {
@@ -87,7 +104,7 @@ private final class MirrorWindowFrame:NSView {
         let full = fullScreen ?? (window?.styleMask.contains(.fullScreen) ?? false)
         guard let surface=layer else{return}
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            surface.backgroundColor=NSColor.windowBackgroundColor.cgColor
+            surface.backgroundColor=UnimirrorBrand.chrome.cgColor
             // AppKit already draws the native window edge. Do not add a second accent outline.
         }
         surface.cornerRadius=full ? 0 : Self.radius
@@ -101,12 +118,13 @@ private final class MirrorWindowFrame:NSView {
 private class MirrorSurface: NSView {
     var radius: CGFloat = 12
     var outlined = true
+    var outline: NSColor = .separatorColor
     var fill: NSColor = .controlBackgroundColor
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
         fill.setFill(); path.fill()
-        if outlined { NSColor.separatorColor.setStroke(); path.lineWidth = 1; path.stroke() }
+        if outlined { outline.setStroke(); path.lineWidth = 1; path.stroke() }
     }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
 }
@@ -118,7 +136,7 @@ private final class MirrorStatusChip:MirrorSurface {
     init(dot:NSView,text:NSTextField){
         self.dot=dot;self.text=text
         super.init(frame:.zero)
-        radius=10;outlined=false;fill = .quaternaryLabelColor
+        radius=12;outlined=false;fill = .quaternaryLabelColor
         addSubview(dot);addSubview(text)
     }
     required init?(coder:NSCoder){fatalError("init(coder:) not supported")}
@@ -253,8 +271,8 @@ private enum MirrorDockGlyph:String,CaseIterable {
                 rounded(3,3,7,7,1.6);rounded(14,3,7,7,1.6)
                 rounded(3,14,7,7,1.6);rounded(14,14,7,7,1.6)
             case .update:
-                path.appendOval(in:box(3,3,18,18))
-                move(12,7);line(12,16);move(8,12);line(12,16);line(16,12)
+                move(12,3);line(12,15);move(7,10);line(12,15);line(17,10)
+                move(5,20);line(19,20)
             case .more:
                 for x:CGFloat in [5,12,19] {
                     path.appendOval(in:box(x-1.4,10.6,2.8,2.8))
@@ -278,7 +296,7 @@ private final class MirrorToolButton: MirrorFrameButton {
     var headerTile = false {didSet{needsDisplay=true}}
     var dockTile = false {didSet{needsDisplay=true;updateTrackingAreas()}}
     private var dockFeedback:DockFeedback {
-        DockFeedback.make(enabled:isEnabled,hovered:hovering,pressed:pressing,selected:accent || primary,primary:circular)
+        DockFeedback.make(enabled:isEnabled,hovered:hovering,pressed:pressing,selected:accent || primary,primary:primary)
     }
     override var isEnabled:Bool {
         didSet {
@@ -338,13 +356,19 @@ private final class MirrorToolButton: MirrorFrameButton {
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
     override func draw(_ dirtyRect: NSRect) {
         if dockTile {
-            let state=dockFeedback,tint=accent ? NSColor.controlAccentColor:NSColor.labelColor
+            let state=dockFeedback,tint=(accent || identifier?.rawValue=="home") ? UnimirrorBrand.accent:UnimirrorBrand.glyph
             let rect=bounds.insetBy(dx:1,dy:1)
             if state.fill>0 && rect.width>0 && rect.height>0 {
                 let path=circular ? NSBezierPath(ovalIn:rect):NSBezierPath(roundedRect:rect,xRadius:9,yRadius:9)
                 tint.withAlphaComponent(state.fill).setFill();path.fill()
                 tint.withAlphaComponent(state.outline).setStroke();path.lineWidth=1;path.stroke()
             }
+            super.draw(dirtyRect);return
+        }
+        if identifier?.rawValue=="update" {
+            let rect=bounds.insetBy(dx:0.5,dy:0.5)
+            UnimirrorBrand.updateFill.withAlphaComponent(isEnabled ? (pressing ? 0.79 : 1):0.57).setFill()
+            NSBezierPath(roundedRect:rect,xRadius:rect.height/2,yRadius:rect.height/2).fill()
             super.draw(dirtyRect);return
         }
         // Neutral header controls stay unfilled until hovered or pressed.
@@ -380,7 +404,7 @@ private final class MirrorDockPanel:MirrorSurface {
     init(buttons:[NSButton],quick:[NSButton]){
         self.buttons=buttons;self.quick=quick
         super.init(frame:.zero)
-        radius=15;outlined=true;fill=NSColor.controlBackgroundColor.withAlphaComponent(0.90)
+        radius=14;outlined=true;fill=UnimirrorBrand.panel;outline=UnimirrorBrand.outline
         for button in buttons+quick {
             button.translatesAutoresizingMaskIntoConstraints=true;button.autoresizingMask=[]
             (button as? MirrorToolButton)?.dockTile=true
@@ -403,8 +427,10 @@ private final class MirrorDockPanel:MirrorSurface {
     }
     override func draw(_ dirtyRect:NSRect){
         super.draw(dirtyRect)
-        if let frame=MirrorWindowLayout.lowerChromeFrames(in:bounds)?.divider {
-            NSColor.separatorColor.withAlphaComponent(0.65).setFill();NSBezierPath(rect:frame).fill()
+        if let frames=MirrorWindowLayout.lowerChromeFrames(in:bounds) {
+            let row=frames.quick.first!.union(frames.quick.last!).insetBy(dx:-1.5,dy:0)
+            UnimirrorBrand.quickStrip.setFill()
+            NSBezierPath(roundedRect:row,xRadius:9,yRadius:9).fill()
         }
     }
 }
@@ -437,19 +463,14 @@ private final class MirrorDockHost:NSView {
 // Standby is a separate native view: its rounded corners never mask the video.
 private final class MirrorStandbyView:NSView {
     private let symbol=NSImageView()
-    private let backdrop=CAGradientLayer()
     private let help=NSButton()
     var onHelp:(()->Void)?
     private let brand=NSTextField(labelWithString:"Unimirror")
     private let headline=NSTextField(labelWithString:"Waiting for iPhone")
+    private var detailHint="Connect via USB. Unlock and trust this Mac."
     private let hint=NSTextField(labelWithString:"Connect via USB. Unlock and trust this Mac.")
     override init(frame:NSRect) {
         super.init(frame:frame);wantsLayer=true
-        layer?.cornerRadius=3;layer?.cornerCurve = .continuous;layer?.masksToBounds=true
-        backdrop.colors=[NSColor(srgbRed:0.17,green:0.13,blue:0.29,alpha:1).cgColor,
-                         NSColor(srgbRed:0.061,green:0.050,blue:0.116,alpha:1).cgColor]
-        backdrop.startPoint=CGPoint(x:0.18,y:1);backdrop.endPoint=CGPoint(x:0.72,y:0)
-        layer?.addSublayer(backdrop)
         let icon=UnimirrorBrand.icon
         symbol.image=icon ?? NSImage(systemSymbolName:"iphone",accessibilityDescription:"iPhone")?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:38,weight:.light))
         if icon==nil {symbol.contentTintColor=NSColor.white.withAlphaComponent(0.80)}
@@ -461,9 +482,13 @@ private final class MirrorStandbyView:NSView {
             field.alignment = .center;field.lineBreakMode = .byWordWrapping;field.isSelectable=false
             addSubview(field)
         }
-        headline.textColor=NSColor.white.withAlphaComponent(0.94);headline.maximumNumberOfLines=2
+        headline.textColor=UnimirrorBrand.standbyText;headline.maximumNumberOfLines=2
         hint.textColor=NSColor.white.withAlphaComponent(0.76);hint.maximumNumberOfLines=3
-        help.title="Connection Help…";help.bezelStyle = .inline
+        help.title="Connection help";help.bezelStyle = .regularSquare;help.isBordered=false;help.wantsLayer=true
+        help.layer?.cornerRadius=12
+        help.layer?.backgroundColor=NSColor.white.withAlphaComponent(0.07).cgColor
+        help.layer?.borderColor=UnimirrorBrand.standbyText.withAlphaComponent(0.37).cgColor
+        help.layer?.borderWidth=1
         help.font = .systemFont(ofSize:11,weight:.semibold)
         help.contentTintColor=NSColor.white.withAlphaComponent(0.9)
         help.toolTip="See what to check for the current USB connection"
@@ -474,26 +499,24 @@ private final class MirrorStandbyView:NSView {
     required init?(coder:NSCoder){fatalError("init(coder:) not supported")}
     @objc private func openHelp(_ sender:Any?){onHelp?()}
     func update(title:String,subtitle:String,detail:String){
-        let changed=headline.stringValue != title || hint.stringValue != subtitle
-        if changed {headline.stringValue=title;hint.stringValue=subtitle;needsLayout=true}
+        let changed=headline.stringValue != title || detailHint != subtitle
+        if changed {headline.stringValue=title;detailHint=subtitle;needsLayout=true}
         if toolTip != detail {toolTip=detail;headline.toolTip=detail;hint.toolTip=detail}
     }
     override func layout(){
         super.layout()
-        CATransaction.begin();CATransaction.setDisableActions(true)
-        backdrop.frame=bounds
-        CATransaction.commit()
         // Compact text at minimum window size and in landscape. All frames
         // remain inside this screen rather than spanning the whole window.
         let compact=bounds.width<148 || bounds.height<170
         let width=max(0,min(248,bounds.width-20))
         let showBrand=width>=116 && bounds.height>=230
         let icon:CGFloat=showBrand ? 76:(compact ? 28:44)
-        let titleH:CGFloat=compact ? 32:38,hintH:CGFloat=compact ? 36:44
+        let titleH:CGFloat=compact ? 32:38,hintH:CGFloat=44
         let iconSize=max(0,min(icon,min(bounds.width,bounds.height)))
         let brandH:CGFloat=showBrand ? 28:0
         headline.font = .systemFont(ofSize:compact ? 12:15,weight:.semibold)
         hint.font = .systemFont(ofSize:compact ? 10:11)
+        hint.stringValue=compact && headline.stringValue=="Connecting" ? "Unlock your iPhone to continue.":detailHint
         let brandSpace=showBrand ? brandH+8:0
         let showText=bounds.height>=iconSize+brandSpace+titleH+12 && width>=54
         let showHint=showText && bounds.height>=iconSize+brandSpace+titleH+hintH+22
@@ -526,6 +549,7 @@ private final class MirrorPhoneStage:NSView {
     let phone:PhoneView
     let shell=NSView(frame:.zero)
     let standby=MirrorStandbyView(frame:.zero)
+    let standbyBackground=MirrorSurface(frame:.zero)
     private(set) var screenRect=CGRect.zero
     init(phone:PhoneView){
         self.phone=phone
@@ -534,7 +558,8 @@ private final class MirrorPhoneStage:NSView {
         shell.layer?.borderWidth=0.5;shell.layer?.masksToBounds=false
         shell.layer?.shadowOpacity=0
         phone.autoresizingMask=[.width,.height]
-        addSubview(shell);addSubview(phone);addSubview(standby)
+        standbyBackground.radius=13;standbyBackground.outlined=false;standbyBackground.fill=UnimirrorBrand.standby
+        addSubview(shell);addSubview(phone);addSubview(standbyBackground);addSubview(standby)
         refreshAppearance()
     }
     required init?(coder:NSCoder){fatalError("init(coder:) not supported")}
@@ -549,7 +574,7 @@ private final class MirrorPhoneStage:NSView {
     func updateGeometry(_ value:VideoGeometry){phone.geometry=value;needsLayout=true}
     func setLive(_ live:Bool,title:String,subtitle:String,detail:String){
         // Switching the overlay does not resize the screen or interrupt decoding.
-        phone.showsVideo=live;standby.isHidden=live
+        phone.showsVideo=live;standby.isHidden=live;standbyBackground.isHidden=live
         if !live {standby.update(title:title,subtitle:subtitle,detail:detail)}
     }
     override func layout(){
@@ -559,6 +584,7 @@ private final class MirrorPhoneStage:NSView {
         CATransaction.begin();CATransaction.setDisableActions(true)
         shell.frame=PhoneStageLayout.shell(for:screenRect)
         phone.frame=bounds;phone.needsLayout=true
+        standbyBackground.frame=bounds
         standby.frame=screenRect;standby.needsLayout=true
         CATransaction.commit()
     }
@@ -847,10 +873,10 @@ private final class MirrorPhoneStage:NSView {
         l.textColor = .secondaryLabelColor;l.lineBreakMode = .byTruncatingTail;l.maximumNumberOfLines=1;return l
     }
     // Native symbols share one optical scale; retain a known symbol on older systems.
-    private func toolImage(_ symbol:String,_ title:String,fallback:String?=nil)->NSImage? {
+    private func toolImage(_ symbol:String,_ title:String,fallback:String?=nil,pointSize:CGFloat=14)->NSImage? {
         let image=NSImage(systemSymbolName:symbol,accessibilityDescription:title)
             ?? fallback.flatMap{NSImage(systemSymbolName:$0,accessibilityDescription:title)}
-        return image.flatMap{$0.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:14,weight:.medium,scale:.medium)) ?? $0}
+        return image.flatMap{$0.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize:pointSize,weight:.medium,scale:.medium)) ?? $0}
     }
     private func iconButton(_ title:String,_ symbol:String,_ action:Selector,_ id:String="",size:CGFloat=28,fallback:String?=nil,glyphSize:CGFloat=18,manualLayout:Bool=false)->MirrorToolButton {
         let b=MirrorToolButton(title:"",target:self,action:action)
@@ -862,7 +888,7 @@ private final class MirrorPhoneStage:NSView {
             b.image=image
             b.imagePosition = .imageOnly
         } else {b.title=String(title.prefix(1))}
-        b.contentTintColor = .labelColor
+        b.contentTintColor = UnimirrorBrand.glyph
         b.translatesAutoresizingMaskIntoConstraints=manualLayout
         if manualLayout {
             b.frame=NSRect(x:0,y:0,width:size,height:size)
@@ -875,8 +901,8 @@ private final class MirrorPhoneStage:NSView {
         let b=MirrorToolButton(title:title,target:self,action:action)
         b.isBordered=false;b.bezelStyle = .regularSquare;b.controlSize = .small;b.wantsLayer=true
         b.refusesFirstResponder=true;b.setButtonType(.momentaryChange)
-        b.font = .systemFont(ofSize:11,weight:.medium);b.contentTintColor = .labelColor
-        b.image=toolImage(symbol,title,fallback:"gearshape");b.imagePosition = .imageLeading
+        b.font = .systemFont(ofSize:11,weight:.medium);b.contentTintColor = UnimirrorBrand.glyph
+        b.image=toolImage(symbol,title,fallback:"gearshape",pointSize:16);b.imagePosition = .imageLeading
         b.imageHugsTitle=true;b.alignment = .center
         b.identifier=NSUserInterfaceItemIdentifier(id);b.toolTip=tip;b.setAccessibilityLabel(title)
         b.translatesAutoresizingMaskIntoConstraints=true
@@ -971,18 +997,18 @@ private final class MirrorPhoneStage:NSView {
         let capture=iconButton("Capture screenshot (⌘⇧S)","camera.fill",#selector(captureScreenshot(_:)),"capture",size:MirrorWindowLayout.headerButtonSize,fallback:"camera",glyphSize:MirrorWindowLayout.headerGlyphSize,manualLayout:true)
         capture.primary=true;captureButton=capture
         managerButton=iconButton("App Manager (⌘⇧A)","square.grid.2x2",#selector(showDeviceManager(_:)),"manager",size:MirrorWindowLayout.headerButtonSize,glyphSize:MirrorWindowLayout.headerGlyphSize,manualLayout:true)
-        managerButton.contentTintColor = .labelColor
+        managerButton.contentTintColor = UnimirrorBrand.glyph
         ipaButton=iconButton("IPA Installer (⌘⇧I)","shippingbox",#selector(showIPAInstaller(_:)),"ipa",size:MirrorWindowLayout.headerButtonSize,glyphSize:MirrorWindowLayout.headerGlyphSize,manualLayout:true)
         pinButton=iconButton("Keep window on top","pin",#selector(togglePin(_:)),"pin",size:MirrorWindowLayout.headerButtonSize,glyphSize:MirrorWindowLayout.headerGlyphSize,manualLayout:true)
         for button in [retry,capture,pinButton!,ipaButton!,managerButton!] {
             (button as? MirrorToolButton)?.headerTile=true
         }
         let update=MirrorToolButton(title:"Update",target:self,action:#selector(checkUpdate(_:)))
-        update.accent=true;update.headerTile=true;update.wantsLayer=true;update.isBordered=false;update.contentTintColor = UnimirrorBrand.accent
+        update.accent=true;update.headerTile=true;update.wantsLayer=true;update.isBordered=false;update.contentTintColor = .white
         updateButton=update
         updateButton.bezelStyle = .regularSquare;updateButton.controlSize = .small;updateButton.refusesFirstResponder=true
         updateButton.font = .systemFont(ofSize:11,weight:.medium)
-        updateButton.image=MirrorDockGlyph.update.image(size:14)
+        updateButton.image=MirrorDockGlyph.update.image(size:17)
         updateButton.identifier=NSUserInterfaceItemIdentifier("update")
         updateButton.setAccessibilityLabel("Check for updates")
         updateButton.imagePosition = .imageLeading
@@ -991,10 +1017,10 @@ private final class MirrorPhoneStage:NSView {
         updateButton.toolTip="Check GitHub for a new version"
         let header=MirrorHeaderView(status:chip,actions:[retry,capture,pinButton,ipaButton,managerButton,updateButton])
         header.translatesAutoresizingMaskIntoConstraints=false
-        header.heightAnchor.constraint(equalToConstant:28).isActive=true
+        header.heightAnchor.constraint(equalToConstant:32).isActive=true
 
         let home=iconButton("Home","house.fill",#selector(hardware(_:)),"home",size:MirrorWindowLayout.dockMaximumButtonSize,fallback:"house",glyphSize:MirrorWindowLayout.dockGlyphSize,manualLayout:true)
-        home.circular=true;home.primary=true;home.contentTintColor = .labelColor
+        home.primary=true;home.contentTintColor = UnimirrorBrand.accent
         controlButtons.append(home)
         let lock=control("Lock","lock","lock.fill")
         appSwitcherButton=iconButton("App Switcher · swipe app cards up to close","rectangle.on.rectangle",#selector(openAppSwitcher(_:)),"app-switcher",size:MirrorWindowLayout.dockMaximumButtonSize,fallback:"square.stack",glyphSize:MirrorWindowLayout.dockGlyphSize,manualLayout:true)
@@ -1033,8 +1059,8 @@ private final class MirrorPhoneStage:NSView {
         root.addSubview(clipLabel)
         chromeViews=[header,dockHost,clipLabel]
         normalStageConstraints=[
-            phoneStage.topAnchor.constraint(equalTo:header.bottomAnchor,constant:1),
-            dockHost.topAnchor.constraint(equalTo:phoneStage.bottomAnchor,constant:1)
+            phoneStage.topAnchor.constraint(equalTo:header.bottomAnchor,constant:4),
+            dockHost.topAnchor.constraint(equalTo:phoneStage.bottomAnchor,constant:7)
         ]
         miniStageConstraints=[phoneStage.topAnchor.constraint(equalTo:contentTop,constant:1),phoneStage.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-2)]
         NSLayoutConstraint.activate(normalStageConstraints+[
@@ -2217,8 +2243,8 @@ private final class MirrorPhoneStage:NSView {
             frame.refreshFrame(fullScreen:false)
             test("exit-fullscreen-restores-exterior",frame.layer?.cornerRadius == MirrorWindowFrame.radius && frame.layer?.borderWidth == 0)
         } else {test("fullscreen-frame-backing",false)}
-        test("first-connection-placeholder",!phoneStage.standby.isHidden && phone.displayLayer.superlayer?.isHidden==true)
-        test("standby-separate-from-video",phoneStage.standby.superview === phoneStage && phone.superview === phoneStage && phoneStage.standby.layer?.cornerRadius == 3)
+        test("first-connection-placeholder",!phoneStage.standby.isHidden && !phoneStage.standbyBackground.isHidden && phone.displayLayer.superlayer?.isHidden==true)
+        test("standby-separate-from-video",phoneStage.standby.superview === phoneStage && phone.superview === phoneStage && phoneStage.standbyBackground.radius == 13 && !phoneStage.standbyBackground.isHidden)
         test("standby-uses-default-portrait",abs(phoneStage.screenRect.width/phoneStage.screenRect.height-390.0/844.0)<0.0001)
         test("offline-device-controls",controlButtons.allSatisfy{!$0.isEnabled})
         test("offline-update-available",updateButton.isEnabled)
@@ -2236,7 +2262,7 @@ private final class MirrorPhoneStage:NSView {
         test("header-outline-artwork",headerIcons.compactMap{$0.identifier?.rawValue}==["reconnect","capture","pin","ipa","manager"] && headerIcons.allSatisfy{
             $0.image?.isTemplate==true && $0.image?.size==NSSize(width:MirrorWindowLayout.headerGlyphSize,height:MirrorWindowLayout.headerGlyphSize) && ($0 as? MirrorToolButton)?.headerTile==true
         })
-        test("header-update-artwork",updateButton.image?.isTemplate==true && updateButton.image?.size==NSSize(width:14,height:14) && (updateButton as? MirrorToolButton)?.headerTile==true)
+        test("header-update-artwork",updateButton.image?.isTemplate==true && updateButton.image?.size==NSSize(width:17,height:17) && (updateButton as? MirrorToolButton)?.headerTile==true)
         let direct=controlButtons.filter{$0.action == #selector(hardware(_:))}.compactMap{$0.identifier?.rawValue}
         let menuHardware=audioMenuItems()+[siriMenuItem()]
         test("hardware-commands",Set(direct+menuHardware.compactMap{$0.representedObject as? String}) == Set(["home","lock","volume-up","volume-down","mute","siri"]))
@@ -2247,7 +2273,7 @@ private final class MirrorPhoneStage:NSView {
             guard let id=button.identifier?.rawValue,MirrorDockGlyph(rawValue:id) != nil,let image=button.image else{return false}
             return image.isTemplate && image.size == NSSize(width:MirrorWindowLayout.dockGlyphSize,height:MirrorWindowLayout.dockGlyphSize) && (button as? MirrorToolButton)?.dockTile==true
         })
-        test("home-round-primary",(dockButtons[3] as? MirrorToolButton)?.circular == true && (dockButtons[3] as? MirrorToolButton)?.primary == true && dockButtons[3].action == #selector(hardware(_:)))
+        test("home-violet-rounded-primary",(dockButtons[3] as? MirrorToolButton)?.circular == false && dockButtons[3].contentTintColor == UnimirrorBrand.accent && (dockButtons[3] as? MirrorToolButton)?.primary == true && dockButtons[3].action == #selector(hardware(_:)))
         test("capture-outside-dock",!dockButtons.contains{$0 === captureButton} && captureButton.superview !== dockButtons[3].superview)
         test("performance-button-action",ramButton.action == #selector(toggleSmartPerformance(_:)) && ramButton.target === self && !ramButton.isEnabled)
         let savedPerformance=smartPerformance
@@ -2261,7 +2287,7 @@ private final class MirrorPhoneStage:NSView {
         test("system-shortcut-order",quickButtons.compactMap{$0.identifier?.rawValue}==["notifications","settings","network"])
         test("system-shortcut-icons",quickButtons.allSatisfy{$0.image != nil && !($0.toolTip ?? "").isEmpty && !$0.isEnabled})
         test("offline-system-menu-disabled",systemMenuItems().allSatisfy{!$0.isEnabled && !validateMenuItem($0)})
-        test("camera-neutral-emphasis",captureButton.primary && !captureButton.accent && captureButton.contentTintColor == .labelColor)
+        test("camera-neutral-emphasis",captureButton.primary && !captureButton.accent && captureButton.contentTintColor == UnimirrorBrand.glyph)
         test("accessible-device-controls",controlButtons.allSatisfy{!($0.toolTip ?? "").isEmpty})
         test("phone-accepts-keyboard",phone.acceptsFirstResponder)
         test("all-chrome-controls-attached",chromeButtons.count == 17 && chromeButtons.allSatisfy{$0.window === window})
@@ -2317,7 +2343,7 @@ private final class MirrorPhoneStage:NSView {
                 test("\(label)-shell-centered",abs(screen.midX-phoneStage.bounds.midX)<0.5 && abs(screen.midY-phoneStage.bounds.midY)<0.5 && shell.insetBy(dx:-0.5,dy:-0.5).contains(screen) && phoneStage.bounds.insetBy(dx:-0.5,dy:-0.5).contains(shell))
                 test("\(label)-hairline-bezel",abs(shell.width-screen.width-2*PhoneStageLayout.bezel)<0.5 && phoneStage.shell.layer?.shadowOpacity==0)
                 test("\(label)-standby-contained",phoneStage.standby.frame==screen && phoneStage.standby.contentFits)
-                test("\(label)-standby-layer-visibility",!phoneStage.standby.isHidden && phone.displayLayer.superlayer?.isHidden==true)
+                test("\(label)-standby-layer-visibility",!phoneStage.standby.isHidden && !phoneStage.standbyBackground.isHidden && phone.displayLayer.superlayer?.isHidden==true)
                 let buttons=chromeButtons
                 let videoRect=phone.convert(phone.bounds,to:root)
                 let outside=buttons.filter{ $0.window !== window || $0.bounds.width<=0 || $0.bounds.height<=0 || !allowed.contains($0.convert($0.bounds,to:root)) }
@@ -2381,9 +2407,9 @@ private final class MirrorPhoneStage:NSView {
             let rect=phoneStage.screenRect
             test("rotation-\(r)-aligned-stage",rect==phone.contentRect && phoneStage.standby.frame==rect && phoneStage.shell.frame.insetBy(dx:-0.5,dy:-0.5).contains(rect) && phoneStage.standby.contentFits)
             setStatus("Connected · native HEVC",ready:true)
-            test("rotation-\(r)-live-visible",phoneStage.standby.isHidden && phone.displayLayer.superlayer?.isHidden==false)
+            test("rotation-\(r)-live-visible",phoneStage.standby.isHidden && phoneStage.standbyBackground.isHidden && phone.displayLayer.superlayer?.isHidden==false)
             setStatus("Reconnecting…",ready:false)
-            test("rotation-\(r)-stable-recovery",phoneStage.screenRect==rect && !phoneStage.standby.isHidden && phone.displayLayer.superlayer?.isHidden==true)
+            test("rotation-\(r)-stable-recovery",phoneStage.screenRect==rect && !phoneStage.standby.isHidden && !phoneStage.standbyBackground.isHidden && phone.displayLayer.superlayer?.isHidden==true)
             let frame=phone.displayLayer.frame
             test("rotation-\(r)-renderer-bounds",frame.width>0 && frame.height>0 && frame.width.isFinite && frame.height.isFinite)
             if let clip=phone.displayLayer.superlayer {
@@ -2424,6 +2450,24 @@ private final class MirrorPhoneStage:NSView {
         let manager=DeviceManager()
         for (name,ok) in manager.smokeChecks(){test(name,ok)}
         for (name,ok) in recordingAudioSmokeChecks(){test(name,ok)}
+        if let directory=ProcessInfo.processInfo.environment["UNIMIRROR_UI_PREVIEW_DIR"] {
+            holdLastFrame=false;showingUSBRecovery=false
+            setStatus("Connecting to iPhone…");setClipStatus("Clipboard sync off")
+            for (name,appearance,width,height) in [("Light",NSAppearance.Name.aqua,350.0,700.0),
+                                                   ("Dark",NSAppearance.Name.darkAqua,350.0,700.0),
+                                                   ("Compact",NSAppearance.Name.aqua,265.0,440.0)] {
+                window.appearance=NSAppearance(named:appearance);root.appearance=window.appearance;window.setContentSize(NSSize(width:width,height:height))
+                root.layoutSubtreeIfNeeded();root.displayIfNeeded()
+                let bitmap=root.bitmapImageRepForCachingDisplay(in:root.bounds)
+                if let bitmap {
+                    root.effectiveAppearance.performAsCurrentDrawingAppearance {root.cacheDisplay(in:root.bounds,to:bitmap)}
+                    let url=URL(fileURLWithPath:directory).appendingPathComponent("UniMirror-"+name+".png")
+                    let data=bitmap.representation(using:.png,properties:[:])
+                    try? data?.write(to:url)
+                }
+                test("ui-preview-"+name,bitmap != nil)
+            }
+        }
         print("AppKit smoke: \(passed) passed, \(failed) failed")
         return failed == 0
     }

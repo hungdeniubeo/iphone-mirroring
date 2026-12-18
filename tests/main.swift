@@ -438,13 +438,13 @@ test("phone-stage/slim-frame") {
     try expect(MirrorWindowLayout.dockPanelWidth(windowWidth:800)==420,"dock capped in wide windows")
     try expect(MirrorWindowLayout.headerMinimumWidth<=MirrorWindowLayout.minimumSize.width,"header fits with screenshot and compact status")
     try expect(MirrorWindowLayout.headerMinimumWidth<=MirrorWindowLayout.landscapeMinimumSize.width,"header fits in landscape")
-    try expect(MirrorWindowLayout.headerSpacing==6 && MirrorWindowLayout.headerGlyphSize<MirrorWindowLayout.headerButtonSize,"comfortable header gap and icon padding")
+    try expect(MirrorWindowLayout.headerSpacing==4 && MirrorWindowLayout.headerGlyphSize<MirrorWindowLayout.headerButtonSize,"comfortable header gap and icon padding")
     try expect(MirrorWindowLayout.headerActionsWidth+MirrorWindowLayout.headerStatusPreferred+MirrorWindowLayout.headerStatusGap+2*MirrorWindowLayout.headerSidePadding<=MirrorWindowLayout.defaultSize.width,"full status fits default portrait")
     try expect(MirrorWindowLayout.headerStatusMinimum<MirrorWindowLayout.headerStatusTextThreshold && MirrorWindowLayout.headerStatusTextThreshold<=MirrorWindowLayout.headerStatusPreferred,"compact status threshold")
 }
 test("window-layout/dock-panel-cap-is-local-to-host") {
     for width in 265...900 {
-        for height in 64...70 {
+        for height in 66...76 {
             let host=CGRect(x:7,y:11,width:CGFloat(width),height:CGFloat(height))
             guard let panel=MirrorWindowLayout.dockPanelFrame(in:host) else{throw TestFailure(description:"missing dock panel at \(width)x\(height)")}
             try expect(host.contains(panel) && panel.minY==host.minY && panel.height==host.height,"panel escaped host")
@@ -458,15 +458,15 @@ test("window-layout/dock-panel-cap-is-local-to-host") {
 }
 test("window-layout/dock-balanced-at-every-width-and_height") {
     for width in 265...900 {
-        for height in 64...70 {
+        for height in 66...76 {
             let panel=CGRect(x:0,y:0,width:MirrorWindowLayout.dockPanelWidth(windowWidth:CGFloat(width)),height:CGFloat(height))
             guard let f=MirrorWindowLayout.lowerChromeFrames(in:panel) else{throw TestFailure(description:"missing dock at \(width)x\(height)")}
             try expect(f.buttons.count==8 && f.quick.count==3,"all actions preserved")
             try expect((f.buttons+f.quick+[f.divider]).allSatisfy{panel.contains($0)},"dock escaped panel")
-            try expect(f.buttons.allSatisfy{$0.width>=26 && $0.height>=26 && $0.width>=MirrorWindowLayout.dockGlyphSize+4},"glyph/hit target too small")
+            try expect(f.buttons.allSatisfy{$0.width>=26 && $0.height>=26 && $0.width>=MirrorWindowLayout.dockGlyphSize+2},"glyph/hit target too small")
             let pitch=(panel.width-12)/8
             for (left,right) in zip(f.buttons,f.buttons.dropFirst()) {
-                try expect(abs(right.midX-left.midX-pitch)<0.0001 && right.minX-left.maxX>=2.999,"unequal or overlapping dock cells")
+                try expect(abs(right.midX-left.midX-pitch)<0.0001 && right.minX-left.maxX>=1.999,"unequal or overlapping dock cells")
             }
             try expect(abs(f.buttons.first!.midX+f.buttons.last!.midX-2*panel.midX)<0.0001,"asymmetric dock")
             try expect(f.buttons.allSatisfy{rect in rect.midY==f.buttons[0].midY && rect.maxY<=f.divider.minY && f.quick.allSatisfy{!rect.intersects($0)}},"vertical overlap")
@@ -476,8 +476,8 @@ test("window-layout/dock-balanced-at-every-width-and_height") {
             }
         }
     }
-    let narrow=MirrorWindowLayout.lowerChromeFrames(in:CGRect(x:0,y:0,width:249,height:70))!
-    let normal=MirrorWindowLayout.lowerChromeFrames(in:CGRect(x:0,y:0,width:334,height:70))!
+    let narrow=MirrorWindowLayout.lowerChromeFrames(in:CGRect(x:0,y:0,width:249,height:76))!
+    let normal=MirrorWindowLayout.lowerChromeFrames(in:CGRect(x:0,y:0,width:334,height:76))!
     try expect(!narrow.fullNotificationTitle && normal.fullNotificationTitle,"responsive Notifications title")
     try expect(normal.buttons[0].width>narrow.buttons[0].width && normal.buttons[0].width>30,"larger normal dock targets")
     try expect(MirrorWindowLayout.lowerChromeFrames(in:CGRect(x:0,y:0,width:200,height:70))==nil,"reject undersized panel")

@@ -109,15 +109,15 @@ struct MirrorWindowLayout {
     static let defaultSize=CGSize(width:350,height:700)
     static let minimumSize=CGSize(width:265,height:440)
     static let landscapeMinimumSize=CGSize(width:265,height:290)
-    static let stageSidePadding:CGFloat=1
+    static let stageSidePadding:CGFloat=8
     static let dockSidePadding:CGFloat=8
     static let dockMinimumWidth:CGFloat=249
     static let dockMaximumWidth:CGFloat=420
-    static let dockMinimumHeight:CGFloat=64
-    static let dockPreferredHeight:CGFloat=70
-    static let dockGlyphSize:CGFloat=22
-    static let dockMaximumButtonSize:CGFloat=36
-    static let quickRowHeight:CGFloat=26
+    static let dockMinimumHeight:CGFloat=66
+    static let dockPreferredHeight:CGFloat=76
+    static let dockGlyphSize:CGFloat=25
+    static let dockMaximumButtonSize:CGFloat=37
+    static let quickRowHeight:CGFloat=28
     static let quickFullTitleWidth:CGFloat=100
     struct LowerChromeFrames {
         let buttons:[CGRect], quick:[CGRect], divider:CGRect
@@ -135,15 +135,15 @@ struct MirrorWindowLayout {
         return CGRect(x:host.midX-width/2,y:host.minY,width:width,height:host.height)
     }
     // Eight equal cells preserve bilateral symmetry; Home has the same center
-    // pitch as its neighbors, and is distinguished by its circular treatment.
+    // pitch as its neighbors, and is distinguished by a violet tile.
     // All controls are laid out in assigned bounds, not intrinsic button widths.
     static func lowerChromeFrames(in bounds:CGRect)->LowerChromeFrames? {
         guard bounds.origin.x.isFinite,bounds.origin.y.isFinite,bounds.width.isFinite,bounds.height.isFinite,
               bounds.width>=dockMinimumWidth-0.5,bounds.height>=dockMinimumHeight-0.5 else{return nil}
         let padding:CGFloat=6,inner=bounds.width-2*padding
-        let quickY=bounds.maxY-3-quickRowHeight,dividerY=quickY-2
-        let bottomY=bounds.minY+2,bottomHeight=dividerY-bottomY-2
-        let pitch=inner/8,edge=min(dockMaximumButtonSize,min(pitch-3,bottomHeight))
+        let quickY=bounds.maxY-6-quickRowHeight,dividerY=quickY-2
+        let bottomY=bounds.minY+2,bottomHeight=dividerY-bottomY-1
+        let pitch=inner/8,edge=min(dockMaximumButtonSize,min(pitch-2,bottomHeight))
         let icons=(0..<8).map { i in
             CGRect(x:bounds.minX+padding+(CGFloat(i)+0.5)*pitch-edge/2,
                    y:bottomY+(bottomHeight-edge)/2,width:edge,height:edge)
@@ -154,15 +154,15 @@ struct MirrorWindowLayout {
         }
         return LowerChromeFrames(buttons:icons,quick:quick,divider:CGRect(x:bounds.minX+padding,y:dividerY,width:inner,height:1))
     }
-    static let headerButtonSize:CGFloat=22
-    static let headerGlyphSize:CGFloat=16
-    static let headerSpacing:CGFloat=6
-    static let headerSidePadding:CGFloat=6
+    static let headerButtonSize:CGFloat=24
+    static let headerGlyphSize:CGFloat=20
+    static let headerSpacing:CGFloat=4
+    static let headerSidePadding:CGFloat=9
     static let headerStatusGap:CGFloat=8
     static let headerStatusMinimum:CGFloat=26
     static let headerStatusPreferred:CGFloat=86
-    static let headerStatusTextThreshold:CGFloat=70
-    static let headerUpdateWidth:CGFloat=70
+    static let headerStatusTextThreshold:CGFloat=65
+    static let headerUpdateWidth:CGFloat=72
     static let headerActionsWidth:CGFloat=5*headerButtonSize+headerUpdateWidth+5*headerSpacing
     static let headerMinimumWidth:CGFloat=2*headerSidePadding+headerStatusMinimum+headerStatusGap+headerActionsWidth
     // Layout the header inside an already assigned rectangle. No preferred
@@ -178,7 +178,7 @@ struct MirrorWindowLayout {
         let icons=(0..<5).map { index in
             CGRect(x:start+CGFloat(index)*(headerButtonSize+headerSpacing),y:bounds.midY-headerButtonSize/2,width:headerButtonSize,height:headerButtonSize)
         }
-        let update=CGRect(x:bounds.maxX-headerUpdateWidth,y:bounds.midY-13,width:headerUpdateWidth,height:26)
+        let update=CGRect(x:bounds.maxX-headerUpdateWidth,y:bounds.midY-14,width:headerUpdateWidth,height:28)
         return (status,icons+[update])
     }
     static func preferredSize(visible:CGSize)->CGSize {
