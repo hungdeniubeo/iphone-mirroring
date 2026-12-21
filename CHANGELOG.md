@@ -1,3 +1,9 @@
+# 2.2.18
+
+- Inspect app extensions and choose exactly which to keep before signing. Removal applies only to the temporary signing copy, before requesting Apple development profiles.
+- Preserve each saved app's extension selection for renewals, rename, duplicate and managed updates, with an explicit override for updates.
+- Clarify Apple App ID quota recovery. Removing extensions can reduce required App IDs but does not reset the quota.
+
 # 2.2.17
 
 - Add manual Refresh for LiveContainer through SideStore on the connected iPhone. Verify a later compatible profile before reporting success.

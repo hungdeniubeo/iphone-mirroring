@@ -40,6 +40,16 @@ let managerApps=[
     ManagerApp(bundleID:"com.example.grocery",name:"Bách Hóa Xanh",version:"3.0.9"),
     ManagerApp(bundleID:"com.example.notes",name:"Notes",version:"1.0")
 ]
+test("ipa-extensions/explicit-selection-versus-saved-policy") {
+    let rows=[IPAExtension(bundleID:"com.example.share",name:"Share",point:"com.apple.share-services"),
+              IPAExtension(bundleID:"com.example.widget",name:"Widget",point:"com.apple.widgetkit-extension")]
+    var selection=IPAExtensionSelection()
+    try expect(selection.keptCount(rows)==2 && selection.arguments.isEmpty,"default keeps all and preserves saved update policies")
+    selection.removed=["com.example.share"]
+    try expect(selection.keptCount(rows)==1 && selection.arguments==["--extension-selection=[\"com.example.share\"]"],"only explicit ID removed")
+    selection.removed=[]
+    try expect(selection.keptCount(rows)==2 && selection.arguments==["--extension-selection=[]"],"explicit keep-all overrides saved policy")
+}
 test("managed-update/exact-origin-and-distinct-copies") {
     let original="com.example.demo"
     let first=ManagerApp(bundleID:"test.copy.a",name:"Demo",version:"6.34.0",updateOriginal:original,updateBuild:"1282.0.215",updateReady:true)

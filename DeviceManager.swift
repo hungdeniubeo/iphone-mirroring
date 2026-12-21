@@ -378,6 +378,31 @@ struct InstallerEdits {
     }
 }
 
+struct IPAExtension:Decodable,Equatable {
+    let bundleID:String,name:String,point:String
+}
+
+struct IPAExtensionSelection {
+    // nil means keep all for a new install, or preserve a managed app's saved
+    // policy for update. An explicit empty set resets a managed policy.
+    var removed:Set<String>? = nil
+    func keptCount(_ rows:[IPAExtension])->Int {
+        rows.filter{removed?.contains($0.bundleID) != true}.count
+    }
+    var arguments:[String] {
+        guard let removed=removed else{return []}
+        // Bundle IDs are validated ASCII identifiers by the IPA inspector.
+        // Encode the explicit selection as one argument, including [].
+        guard let data=try? JSONEncoder().encode(removed.sorted()),let json=String(data:data,encoding:.utf8) else{return ["--extension-selection=invalid"]}
+        return ["--extension-selection="+json]
+    }
+    var summary:String {
+        guard let removed=removed else{return "Keep all extensions for a new signing; managed updates use saved extension settings."}
+        if removed.isEmpty{return "Keep all selectable app extensions."}
+        return "Remove \(removed.count) selected app extension(s) from the signed copy. Related app features may stop working. The original IPA stays unchanged."
+    }
+}
+
 // Keep the comparison and exact target payload independent of AppKit.
 struct ManagedIPAUpdate {
     struct Target:Codable,Equatable {
@@ -409,6 +434,7 @@ private struct ManagerIPA: Decodable {
     let name:String, bundleID:String, version:String
     let size:Int64, profile:Bool, resources:Bool
     var buildVersion:String? = nil
+    var extensions:[IPAExtension]? = nil
 }
 
 private struct ManagerTeam: Decodable {
@@ -449,7 +475,7 @@ struct ManagerFailureHelp {
             return .init(title:"Profile expiry unchanged",guidance:"Apple has not issued a newer compatible profile. The current expiry is unchanged. Try Renew closer to expiration.")
         }
         if code=="app_id_limit_reached" {
-            return .init(title:"Apple App ID limit reached",guidance:"Apple rejected the registration because the account has reached its App ID limit. Avoid creating more IDs. Use an existing authorized ID when updating the same app, or wait until Apple allows new registrations. Do not remove an installed app just to free an App ID.")
+            return .init(title:"Apple App ID limit reached",guidance:"Apple rejected the registration because the account has reached its App ID limit. Avoid creating more IDs. For a new signing, open App Extensions… and uncheck unneeded extensions before retrying. This reduces profile requests but does not reset Apple’s quota. If a required ID is unavailable, wait until Apple allows new registrations. For updates keep the exact authorized ID; do not delete installed apps to free an App ID.")
         }
         if code=="bundle_id_unavailable" || (has("failed registering bundle identifier","cannot be registered to your development team") && has("not available","unavailable","unique string","already in use")) {
             if fresh {
@@ -1001,6 +1027,8 @@ private struct ManagerEvent: Decodable {
         let values=[displayNameField,bundleField,versionField,buildField].map{$0.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)}
         return InstallerEdits(name:values[0],bundle:copyOption?.state == .on ? "":values[1],version:values[2],build:values[3])
     }
+    private var extensionsButton:NSButton!
+    private var extensionSelection=IPAExtensionSelection()
     private var renameIPAButton:NSButton!,installerRefresh:NSButton!,installerDone:NSButton!,copyBundleButton:NSButton!,deviceToolsButton:NSButton!
     private var copyOption:NSButton!,rememberOption:NSButton!,autoOption:NSButton!,reducedOption:NSButton!
     private let activity=NSTextField(labelWithString:"Choose or drop an IPA to begin.")
@@ -1157,11 +1185,13 @@ private struct ManagerEvent: Decodable {
         label(ipaLabel,NSRect(x:58,y:72,width:490,height:21),14,weight:.semibold)
         label(ipaDetail,NSRect(x:58,y:36,width:490,height:33),11,secondary:true)
         ipaDetail.maximumNumberOfLines=2;ipaDetail.lineBreakMode = .byWordWrapping
+        extensionsButton=button("App Extensions…",NSRect(x:14,y:6,width:256,height:27),#selector(chooseExtensions(_:)),icon:"puzzlepiece.extension")
+        extensionsButton.setAccessibilityLabel("Choose app extensions to keep")
         renameIPAButton=button("Rename IPA…",NSRect(x:278,y:6,width:132,height:27),#selector(renameIPA(_:)),icon:"pencil")
         renameIPAButton.setAccessibilityLabel("Rename IPA file")
         chooseButton=button("Choose IPA…",NSRect(x:418,y:6,width:130,height:27),#selector(chooseIPA(_:)),icon:"folder")
         drop.accept={[weak self] url in self?.inspect(url)}
-        for v in [ipaLabel,renameIPAButton!,ipaDetail,chooseButton!] as [NSView] {drop.addSubview(v)}
+        for v in [ipaLabel,extensionsButton!,renameIPAButton!,ipaDetail,chooseButton!] as [NSView] {drop.addSubview(v)}
         root.addSubview(drop)
 
         let target=ManagerCard(frame:NSRect(x:18,y:301,width:564,height:109));root.addSubview(target)
@@ -1369,6 +1399,11 @@ private struct ManagerEvent: Decodable {
         renameIPAButton.toolTip=protected ? "Managed renewal archive · rename a separate copy":"Rename the selected local IPA file"
         let customize = !busy && ipa != nil && !preparedForManualInstall
         let update=managedUpdateMode
+        let extensionRows=ipa?.extensions ?? []
+        extensionsButton.isEnabled=customize && (!extensionRows.isEmpty || update)
+        let extensionTitle=update && extensionSelection.removed==nil ? "Saved settings":"\(extensionSelection.keptCount(extensionRows))/\(extensionRows.count) kept"
+        extensionsButton.title="App Extensions… · "+extensionTitle
+        extensionsButton.toolTip="Choose which optional extensions to keep before signing. Only supported directly embedded app extensions can be removed."
         let editMetadata=customize && !update
         for field in [displayNameField,versionField,buildField] where field.isEnabled != editMetadata {field.isEnabled=editMetadata}
         let editBundle=customize && !update && copyOption.state != .on
@@ -2078,6 +2113,59 @@ private struct ManagerEvent: Decodable {
             status.stringValue=destination==source ? "Filename unchanged":"IPA renamed";status.toolTip=destination.path;syncControls()
         }catch{recordFailure("rename-ipa",error.localizedDescription)}
     }
+    @objc private func chooseExtensions(_ sender:Any?){
+        guard !busy,!preparedForManualInstall,let package=ipa,let url=ipaURL else{return}
+        let rows=package.extensions ?? []
+        let update=managedUpdateMode
+        guard !rows.isEmpty || update else{return}
+        let alert=NSAlert();alert.messageText="App Extensions"
+        alert.informativeText="Checked extensions are kept. Uncheck only features you do not need (widgets, share extensions, etc.). Removed extensions will not request their own profiles. The main app and remaining code still require valid signing. Your original IPA is unchanged."
+        if update {alert.informativeText += "\n\nApply replaces the extension selection for all chosen update targets. Use Saved Settings preserves each app's previous selection."}
+        let width:CGFloat=510,rowHeight:CGFloat=58
+        let content=NSView(frame:NSRect(x:0,y:0,width:width-18,height:max(42,CGFloat(rows.count)*rowHeight)))
+        let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:width,height:min(content.frame.height,290)))
+        scroll.borderType = .bezelBorder;scroll.hasVerticalScroller=true;scroll.autohidesScrollers=true
+        let entries=rows.enumerated().map { index,row -> (IPAExtension,NSButton) in
+            let y=content.bounds.height-CGFloat(index+1)*rowHeight
+            let check=NSButton(checkboxWithTitle:row.name,target:nil,action:nil)
+            check.frame=NSRect(x:8,y:y+32,width:width-35,height:21)
+            check.font = .systemFont(ofSize:13,weight:.medium)
+            check.state=extensionSelection.removed?.contains(row.bundleID)==true ? .off:.on
+            check.setAccessibilityLabel("Keep "+row.name+" · "+row.bundleID)
+            check.toolTip=row.bundleID
+            content.addSubview(check)
+            let detail=NSTextField(labelWithString:row.bundleID)
+            label(detail,NSRect(x:29,y:y+17,width:width-56,height:15),11,secondary:true)
+            detail.toolTip=row.bundleID;content.addSubview(detail)
+            if !row.point.isEmpty {
+                let point=NSTextField(labelWithString:row.point)
+                label(point,NSRect(x:29,y:y+2,width:width-56,height:15),10,secondary:true)
+                point.toolTip=row.point;content.addSubview(point)
+            }
+            return (row,check)
+        }
+        if rows.isEmpty {
+            let empty=NSTextField(labelWithString:"No selectable extensions in this IPA.")
+            label(empty,NSRect(x:12,y:12,width:width-45,height:18),12,secondary:true);content.addSubview(empty)
+        }
+        scroll.documentView=content
+        let clip=scroll.contentView
+        clip.scroll(to:NSPoint(x:0,y:max(0,content.bounds.height-clip.bounds.height)));scroll.reflectScrolledClipView(clip)
+        alert.accessoryView=scroll
+        alert.addButton(withTitle:"Apply")
+        alert.addButton(withTitle:"Cancel")
+        if update {alert.addButton(withTitle:"Use Saved Settings")}
+        let result=alert.runModal()
+        guard !busy,ipaURL==url,ipa?.bundleID==package.bundleID else{return}
+        if result == .alertFirstButtonReturn {
+            let removed=entries.filter{$0.1.state != .on}.map{$0.0.bundleID}
+            guard removed.count<=64,removed.reduce(0,{$0+$1.utf8.count})<=8192 else{recordFailure("extension-selection","Choose at most 64 extensions with a total of 8192 identifier bytes.");return}
+            extensionSelection.removed=Set(removed)
+        }else if update,result == .alertThirdButtonReturn{
+            extensionSelection=IPAExtensionSelection()
+        }else{return}
+        syncControls()
+    }
     @objc private func chooseIPA(_ sender:Any?){
         guard !busy else{return};let picker=NSOpenPanel();picker.allowedFileTypes=["ipa"];picker.canChooseFiles=true;picker.canChooseDirectories=false;picker.allowsMultipleSelection=false;picker.prompt="Choose IPA"
         if picker.runModal() == .OK,let url=picker.url{inspect(url)}
@@ -2085,6 +2173,7 @@ private struct ManagerEvent: Decodable {
     private func inspect(_ url:URL,quick:Bool=false){
         guard !busy,url.isFileURL,url.pathExtension.lowercased()=="ipa" else{return}
         preparedForManualInstall=false
+        extensionSelection=IPAExtensionSelection()
         for field in [displayNameField,bundleField,versionField,buildField]{field.stringValue=""}
         copyOption.state = .off;autoOption.state = .off;reducedOption.state = .off;ipa=nil;ipaURL=nil;ipaLabel.stringValue=url.lastPathComponent;ipaLabel.toolTip=url.lastPathComponent;ipaDetail.stringValue="Reading IPA metadata…";ipaDetail.toolTip=nil
         run("inspect",arguments:["--path",url.path]){[weak self] ok in
@@ -2198,6 +2287,8 @@ private struct ManagerEvent: Decodable {
             alert.informativeText += "\n\nInterrupted update? Refresh App Manager, then right-click the pending app and choose Review Interrupted Update."
         }
         let ready=entries.contains{$0.1.isEnabled}
+        let extensionEdits=extensionSelection
+        alert.informativeText += "\n\n"+(extensionEdits.removed==nil ? "Preserve each app's saved extension settings.":"Apply to every selected copy: "+extensionEdits.summary)
         let reduced=reducedOption.state == .on
         if reduced {alert.informativeText += "\n\nYou enabled reduced capabilities. Unsupported entitlements may be removed; some app features or data access may be affected."}
         if ready {alert.addButton(withTitle:"Sign & Update Selected")}
@@ -2215,6 +2306,7 @@ private struct ManagerEvent: Decodable {
               }) else{recordFailure("update-apps","Installed apps changed. Refresh before updating.");return}
         var arguments=["--path",url.path,"--device",target.id,"--bundle",package.bundleID,"--app-version",package.version,"--source-build",build,"--approve-provisioning"]
         if reduced {arguments.append("--allow-reduced")}
+        arguments += extensionEdits.arguments
         for entry in selected {
             guard let data=try? JSONEncoder().encode(entry),let encoded=String(data:data,encoding:.utf8) else{
                 recordFailure("update-apps","Could not prepare exact update targets.");return
@@ -2235,6 +2327,7 @@ private struct ManagerEvent: Decodable {
         withSigningTeam{[weak self] team in
             guard let self=self,self.canChangeIPA,self.device?.id==target.id,self.ipaURL==url else{return}
             let edits=self.installerEdits,customName=edits.name
+            let extensionEdits=self.extensionSelection
             if let error=edits.error{self.recordFailure("quick-install",error);return}
             if !edits.bundle.isEmpty && self.copyOption.state == .on {self.recordFailure("quick-install","Choose either a custom Bundle ID or an automatically generated separate copy.");return}
             let newCopy=self.copyOption.state == .on,remember=self.rememberOption.state == .on,reduced=self.reducedOption.state == .on,auto=remember && self.autoOption.state == .on
@@ -2247,6 +2340,7 @@ private struct ManagerEvent: Decodable {
             if !edits.version.isEmpty || !edits.build.isEmpty {alert.informativeText += "\nVersion: \(edits.version.isEmpty ? package.version:edits.version) · Build: \(edits.build.isEmpty ? (package.buildVersion ?? "original"):edits.build)"}
             if newCopy {alert.informativeText += "\n\nInstall as a separate copy with a new Bundle ID and fresh data."}
             if reduced {alert.informativeText += "\n\nUnsupported capabilities may be removed with your approval."}
+            if extensionEdits.removed != nil {alert.informativeText += "\n\n"+extensionEdits.summary}
             if auto {alert.informativeText += "\n\nAuto Renew: while Unimirror is running and this trusted iPhone is connected, attempt one renewal per expiry when due within \(AutoRenewPolicy.configuredHours) hours."}
             alert.addButton(withTitle:"Sign & Install");alert.addButton(withTitle:"Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else{return}
@@ -2254,7 +2348,7 @@ private struct ManagerEvent: Decodable {
             if reduced {arguments.append("--allow-reduced")}
             if remember {arguments.append("--remember")}
             if newCopy {arguments.append("--new-copy")}
-            arguments += edits.signingArguments
+            arguments += edits.signingArguments + extensionEdits.arguments
             if !edits.bundle.isEmpty{arguments.append("--new-bundle="+edits.bundle)}
             let approvedArguments=arguments
             self.authorizeSigning(team){[weak self] in
@@ -2301,8 +2395,10 @@ private struct ManagerEvent: Decodable {
             }
         }
         guard profilePicker.runModal() == .OK,let profileURL=profilePicker.url else{return}
+        let extensionEdits=extensionSelection
         let alert=NSAlert();alert.messageText="Sign a copy of \(package.name)?"
         alert.informativeText="Use the Apple Development identity matching the selected profile for \(target.name). Enter the exact bundle identifier authorized by the profile. A different identifier creates a separate app and may change access to app data. No Apple Account password is collected. Only unencrypted apps you are authorized to sign are supported."
+        if extensionEdits.removed != nil {alert.informativeText += "\n\n"+extensionEdits.summary}
         let accessory=NSView(frame:NSRect(x:0,y:0,width:320,height:66))
         let edits=installerEdits
         if let error=edits.error{recordFailure("sign",error);return}
@@ -2319,11 +2415,11 @@ private struct ManagerEvent: Decodable {
         var arguments=["--path",url.path,"--device",target.id,"--bundle",package.bundleID,"--new-bundle",identifier,"--profile",profileURL.path,"--output",output.path]
         let reducedApproved=reduced.state == .on
         if reducedApproved{arguments.append("--allow-reduced")}
-        arguments += edits.signingArguments
+        arguments += edits.signingArguments + extensionEdits.arguments
         run("sign",arguments:arguments){[weak self] ok in
             guard let self=self else{return}
             if ok,let signed=self.ipa,signed.bundleID==identifier {
-                self.ipaURL=output;self.developerPackage=true;self.preparedForManualInstall=true;self.showIPAFileName(output)
+                self.ipaURL=output;self.developerPackage=true;self.preparedForManualInstall=true;self.extensionSelection=IPAExtensionSelection();self.showIPAFileName(output)
                 self.status.stringValue="Signed copy saved · ready to install"
                 self.status.toolTip="The signed IPA was saved locally. iOS still verifies its signature and provisioning."+(reducedApproved ? " Unsupported capabilities may have been removed with your approval.":"")
             }else{
@@ -2337,6 +2433,7 @@ private struct ManagerEvent: Decodable {
         guard !busy,let target=device,let package=ipa,let url=ipaURL else{return}
         let alert=NSAlert();alert.messageText="Install \(package.name)?"
         alert.informativeText="Install \(package.bundleID) on \(target.name) (\(target.model), iOS \(target.ios)). The original IPA will be uploaded and checked by SHA-256 before iOS receives the install request. It must already have a valid iOS signature and provisioning for this device. Existing app data may be affected if replacing an app."
+        if !preparedForManualInstall,extensionSelection.removed?.isEmpty==false {alert.informativeText += "\n\nThis installs the already-signed IPA unchanged. Your extension removal selection only applies when signing a new copy."}
         if !package.profile || !package.resources {
             alert.alertStyle = .warning
             if !package.profile { alert.informativeText += "\n\nNo embedded provisioning profile was found. Developer Mode does not supply a profile or sign the IPA." }
@@ -2610,13 +2707,13 @@ private struct ManagerEvent: Decodable {
             checks.append(("manager-\(appearance.rawValue)-metric-content-fit",metricCards.allSatisfy{$0.contentFits && !$0.frame.intersects(search.frame) && !$0.frame.intersects(filter.frame)}))
             let managerActions=[refreshButton!,copyBundleButton!,deviceToolsButton!,backupButton!,crashButton!,performanceButton!,renewButton!,renewAllButton!,duplicateButton!,libraryButton!,historyButton!,removeButton!,doneButton!]
             checks.append(("manager-\(appearance.rawValue)-centered-actions",managerActions.allSatisfy{$0.alignment == .center && $0.imageHugsTitle}))
-            let installerActions=[installerRefresh!,accountButton!,setupButton!,advancedButton!,quickButton!,installerDone!,chooseButton!,renameIPAButton!]
+            let installerActions=[installerRefresh!,accountButton!,setupButton!,advancedButton!,quickButton!,installerDone!,chooseButton!,renameIPAButton!,extensionsButton!]
             checks.append(("installer-\(appearance.rawValue)-centered-actions",installerActions.allSatisfy{$0.alignment == .center && $0.imageHugsTitle}))
             guard let installRoot=installerPanel.contentView else{return checks+[("installer-layout",false)]}
             installRoot.appearance=NSAppearance(named:appearance);installRoot.layoutSubtreeIfNeeded()
-            let installerViews:[NSView]=[resetBundleButton!,drop,chooseButton!,quickButton!,setupButton!,advancedButton!,renameIPAButton!,installerRefresh!,installerDone!,accountButton!,displayNameField,bundleField,versionField,buildField,copyOption!,rememberOption!,reducedOption!,autoOption!,installerStatus,installerProgress,installerErrorButton!]
+            let installerViews:[NSView]=[resetBundleButton!,drop,chooseButton!,quickButton!,setupButton!,advancedButton!,renameIPAButton!,extensionsButton!,installerRefresh!,installerDone!,accountButton!,displayNameField,bundleField,versionField,buildField,copyOption!,rememberOption!,reducedOption!,autoOption!,installerStatus,installerProgress,installerErrorButton!]
             checks.append(("installer-\(appearance.rawValue)-controls-fit",installerViews.allSatisfy{installRoot.bounds.contains($0.convert($0.bounds,to:installRoot))}))
-            let buttons=[chooseButton!,renameIPAButton!]
+            let buttons=[chooseButton!,renameIPAButton!,extensionsButton!]
             checks.append(("manager-\(appearance.rawValue)-quick-buttons-fit",buttons.allSatisfy{drop.bounds.contains($0.convert($0.bounds,to:drop))}))
             checks.append(("manager-\(appearance.rawValue)-quick-buttons-disjoint",buttons.enumerated().allSatisfy{index,button in buttons.dropFirst(index+1).allSatisfy{!button.frame.intersects($0.frame)}}))
         }
@@ -2713,6 +2810,14 @@ private struct ManagerEvent: Decodable {
         ipa=ManagerIPA(name:"Demo",bundleID:"test.demo",version:"1",size:1024,profile:false,resources:false)
         ipaURL=URL(fileURLWithPath:"/tmp/fixture.ipa");syncControls()
         checks.append(("manager-quick-ready-with-ipa",quickButton.isEnabled && canChangeIPA))
+        checks.append(("installer-no-extensions-disabled",!extensionsButton.isEnabled))
+        ipa?.extensions=[IPAExtension(bundleID:"test.demo.share",name:"Share",point:"com.apple.share-services"),IPAExtension(bundleID:"test.demo.widget",name:"Widget",point:"com.apple.widgetkit-extension")]
+        syncControls()
+        checks.append(("installer-extension-default-all-kept",extensionsButton.isEnabled && extensionsButton.title.contains("2/2 kept")))
+        extensionSelection.removed=["test.demo.share"];syncControls()
+        checks.append(("installer-extension-summary",extensionsButton.title.contains("1/2 kept")))
+        extensionSelection=IPAExtensionSelection()
+
         checks.append(("installer-rename-ready",renameIPAButton.isEnabled && renameIPAButton.title=="Rename IPA…"))
         checks.append(("installer-metadata-ready",bundleField.isEnabled && versionField.isEnabled && buildField.isEnabled && accountButton.isEnabled && quickButton.title=="Sign & Install"))
         bundleField.stringValue="hungden";syncControls()
@@ -2742,7 +2847,7 @@ private struct ManagerEvent: Decodable {
         let previousURL=ipaURL;ipaURL=libraryURL.appendingPathComponent("fixture.ipa");syncControls()
         checks.append(("installer-managed-rename-disabled",!renameIPAButton.isEnabled));ipaURL=previousURL;syncControls()
         busy=true;syncControls()
-        checks.append(("installer-busy-rename-lock",!renameIPAButton.isEnabled))
+        checks.append(("installer-busy-rename-lock",!renameIPAButton.isEnabled && !extensionsButton.isEnabled))
         checks.append(("installer-busy-metadata-lock",!bundleField.isEnabled && !versionField.isEnabled && !buildField.isEnabled && !accountButton.isEnabled))
         checks.append(("manager-busy-mutation-lock",!removeButton.isEnabled && !quickButton.isEnabled && !setupButton.isEnabled && !advancedButton.isEnabled && !search.isEnabled && !drop.allowed))
         busy=false;invalidateDevice()
