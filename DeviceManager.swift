@@ -40,9 +40,17 @@ struct ManagerApp: Decodable {
     // A device profile can be renewed even when no local IPA was saved.
     var canRenew:Bool {renewable==true && knownExpiry != nil && (profileRenewable==true || librarySaved==true)}
     var canRecoverRenewal:Bool {knownExpiry==nil && librarySaved==true && renewalMethod=="recover" && updatePending != true}
-    var canManualRenew:Bool {canRenew || canRecoverRenewal}
+    // A handoff requires an unlocked phone and an explicit choice every time.
+    // Keep it out of the Mac's Renew All, Auto Renew and ready count.
+    var canRefreshOnPhone:Bool {
+        renewalMethod=="iphone" && !canRenew && updatePending != true &&
+            (knownExpiry ?? 0)>Date().timeIntervalSince1970
+    }
+    var canManualRenew:Bool {canRenew || canRecoverRenewal || canRefreshOnPhone}
+    var manualButtonTitle:String {canRefreshOnPhone ? "Refresh…":"Renew"}
     var renewalLabel:String {
         if updatePending==true && profileRenewable != true {return "Update needs verification"}
+        if canRefreshOnPhone {return "Refresh on iPhone · SideStore"}
         if profileRenewable==true && canRenew {return "Profile renewal · no IPA needed"}
         if canRenew {return "Cached IPA renewal"}
         if canRecoverRenewal {return "Expiry unknown · manual Renew"}
@@ -225,6 +233,7 @@ struct RenewalHistoryStore {
         case "profile_not_extended":return "Apple did not issue a newer profile; retry manually when appropriate."
         case "profile_folder_repair_required":return "Review the Xcode profile folder before renewing manually."
         case "install_readback_unverified","missing_readback":return "Refresh App Manager and inspect the app before retrying."
+        case "phone_refresh_unverified":return "Check SideStore on iPhone, then use Reload List to check the profile expiry."
         case "app_id_limit_reached":return "Apple reported an app identifier limit."
         case "bundle_id_unavailable":return "Apple refused the application identifier."
         default:return "Renewal stopped. Refresh and inspect the iPhone before retrying."
@@ -242,6 +251,7 @@ struct RenewalHistoryStore {
         case "profile_not_extended":return "Expiry unchanged"
         case "profile_folder_repair_required":return "Review profiles"
         case "install_readback_unverified","missing_readback":return "Refresh to verify"
+        case "phone_refresh_unverified":return "Check SideStore"
         case "app_id_limit_reached":return "App ID limit reached"
         case "bundle_id_unavailable":return "Check app identifier"
         default:return "Refresh and check iPhone"
@@ -266,7 +276,8 @@ struct RenewalHistoryStore {
             }else if completed || laterVerified {
                 outcome = .unverified;detail=failureDetail("missing_readback")
             }else {
-                outcome = code=="profile_not_extended" ? .unchanged:(code=="install_readback_unverified" ? .unverified:.failed)
+                let unverified=code=="install_readback_unverified" || code=="phone_refresh_unverified"
+                outcome = code=="profile_not_extended" ? .unchanged:(unverified ? .unverified:.failed)
                 detail=failureDetail(code)
             }
             result.append(.init(id:UUID(),date:date,name:tidy(app.name),version:tidy(app.version),automatic:automatic,
@@ -412,6 +423,9 @@ struct ManagerFailureHelp {
     let title:String, guidance:String
     var editBundle=false
     static func resolve(action:String,message:String,code:String?)->ManagerFailureHelp? {
+        if code=="phone_refresh_unverified" {
+            return .init(title:"Check LiveContainer on iPhone",guidance:"Open SideStore → My Apps and check for a VPN or signing error. In App Manager, use Reload List to check the expiry before trying again.")
+        }
         let m=message.lowercased()
         func has(_ terms:String...)->Bool {terms.contains{m.contains($0)}}
         let fresh=action=="quick-install", renewal=action=="renew" || action=="renew-all"
@@ -1040,7 +1054,8 @@ private struct ManagerEvent: Decodable {
         mark.contentTintColor = .systemBlue;root.addSubview(mark)
         label(title,NSRect(x:67,y:606,width:450,height:33),28,weight:.semibold)
         root.addSubview(title);let subtitle=caption("Installed apps · renewal · device diagnostics",NSRect(x:68,y:586,width:460,height:18),in:root)
-        refreshButton=button("Refresh",NSRect(x:824,y:602,width:116,height:32),#selector(refreshAction(_:)),icon:"arrow.clockwise")
+        refreshButton=button("Reload List",NSRect(x:824,y:602,width:116,height:32),#selector(refreshAction(_:)),icon:"arrow.clockwise")
+        refreshButton.toolTip="Read installed apps and expiry dates from the iPhone without renewing anything."
 
         let card=ManagerCard(frame:NSRect(x:20,y:426,width:224,height:148))
         root.addSubview(card)
@@ -1393,6 +1408,7 @@ private struct ManagerEvent: Decodable {
         quickButton.title=preparedForManualInstall ? "Install Signed":(update ? "Sign & Update…":"Sign & Install")
         quickButton.toolTip=preparedForManualInstall ? "Install the signed copy you just saved":(update ? "Choose existing app copies to update; no new Bundle ID":"Automatically provision, sign and install the selected IPA on this iPhone")
         filter.isEnabled = !busy && appsVisible;libraryButton.isEnabled = !busy && appsVisible
+        renewButton.title=selected?.manualButtonTitle ?? "Renew"
         renewButton.isEnabled = !busy && appsVisible && device != nil && selectedApp?.canManualRenew==true
         renewButton.toolTip=selectedApp?.renewalHint ?? "Select an app with a compatible development profile or saved IPA"
         renewAllButton.isEnabled = !busy && appsVisible && device != nil && !renewableApps.isEmpty
@@ -1417,7 +1433,8 @@ private struct ManagerEvent: Decodable {
     }
     private func configureRowRenew(_ button:ManagerRenewButton,app:ManagerApp){
         let active=busy && renewingBundles.contains(app.bundleID)
-        button.title=active ? "Renewing…" : "Renew"
+        button.title=active ? "Renewing…" : app.manualButtonTitle
+        button.setAccessibilityLabel((app.canRefreshOnPhone ? "Refresh on iPhone: ":"Renew ")+app.name+" ("+app.bundleID+")")
         button.isEnabled=button.renewalTarget?.resolve(in:visibleApps,deviceID:device?.id,busy:busy) != nil
         button.managerStyle = .primary
         button.toolTip=active ? "Renewal in progress":(busy ? "Another device operation is in progress":app.renewalHint)
@@ -1506,7 +1523,6 @@ private struct ManagerEvent: Decodable {
                 renew.autoresizingMask = [.minXMargin]
                 renew.target=self;renew.action=#selector(renewRow(_:))
                 renew.renewalTarget=device.map{ManagerRenewalTarget(deviceID:$0.id,bundleID:app.bundleID,version:app.version)}
-                renew.setAccessibilityLabel("Renew \(app.name) (\(app.bundleID))")
                 configureRowRenew(renew,app:app)
                 cell.addSubview(renew)
             }
@@ -1542,7 +1558,9 @@ private struct ManagerEvent: Decodable {
         if let key=bundle.bundleTarget {bundle.menu=bundleMenu(key);cell.menu=bundle.menu}
         cell.addSubview(icon);cell.addSubview(name);cell.addSubview(bundle);cell.textField=name;cell.imageView=icon
         let result=device.flatMap{latestRenewals[renewalAppKey(app,deviceID:$0.id)]}
-        let renewalStatus=RenewalHistoryStore.rowStatus(enrolled:autoEnabled,result:result)
+        let renewalStatus=app.canRefreshOnPhone && result==nil
+            ? "Manual refresh via SideStore"
+            : RenewalHistoryStore.rowStatus(enrolled:autoEnabled,result:result)
         if app.knownExpiry != nil || app.showsRenew || autoEnabled || result != nil {
             let frame=NSRect(x:44,y:5,width:max(0,width-82),height:16)
             if let result=result,let id=result.id {
@@ -1558,7 +1576,7 @@ private struct ManagerEvent: Decodable {
                 let summary=NSTextField(labelWithString:renewalStatus)
                 label(summary,frame,10,secondary:true);summary.autoresizingMask = [.width]
                 summary.setAccessibilityElement(true);summary.setAccessibilityRole(.staticText)
-                summary.toolTip="New renewal results will appear here. Older records are in Renewal History."
+                summary.toolTip=app.canRefreshOnPhone ? app.renewalHint:"New renewal results will appear here. Older records are in Renewal History."
                 cell.addSubview(summary)
             }
         }
@@ -1607,6 +1625,28 @@ private struct ManagerEvent: Decodable {
         renewManually(app,target:target)
     }
     private func renewManually(_ app:ManagerApp,target:ManagerDevice){
+        if app.canRefreshOnPhone {
+            let alert=NSAlert()
+            alert.messageText="Refresh LiveContainer on \(target.name)?"
+            alert.informativeText="""
+            Requires LiveContainer + SideStore. Unlock the USB-connected iPhone and connect to Wi-Fi and the SideStore VPN.
+
+            Open SideStore, then tap the days beside LiveContainer in My Apps. Or run your “Refresh IPA” shortcut on iPhone. Check its actions first. Refresh All Apps can renew other SideStore apps too.
+
+            Unimirror will check the profile for up to a minute.
+            """
+            alert.addButton(withTitle:"Open SideStore")
+            alert.addButton(withTitle:"Run Shortcut")
+            alert.addButton(withTitle:"Cancel").keyEquivalent="\u{1b}"
+            let route:PhoneRefreshRoute
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:route = .sideStore
+            case .alertSecondButtonReturn:route = .shortcut
+            default:return
+            }
+            startRenewal([app],target:target,phoneRoute:route)
+            return
+        }
         if app.canRecoverRenewal {
             let alert=NSAlert();alert.messageText="Recover renewal for \(app.name)?"
             alert.informativeText="The current expiry is unknown. Check the original saved IPA and key, installed version/build, app identity and available signing metadata. If iOS hides the certificate fingerprint, the original key and matching live entitlements can support a manual upgrade; iOS makes the final signature and upgrade decision. No uninstall or automatic retry. Back up important data first."
@@ -1640,20 +1680,35 @@ private struct ManagerEvent: Decodable {
         }
         return result
     }
-    private func startRenewal(_ selection:[ManagerApp],target:ManagerDevice,automatic:Bool=false,repair:Bool=false,automaticHours:Int=24){
+    private enum PhoneRefreshRoute:String {case sideStore="sidestore",shortcut}
+    private func startRenewal(_ selection:[ManagerApp],target:ManagerDevice,automatic:Bool=false,repair:Bool=false,automaticHours:Int=24,phoneRoute:PhoneRefreshRoute?=nil){
         guard !busy,device?.id==target.id,!selection.isEmpty,selection.count<=32,
               Set(selection.map(\.bundleID)).count==selection.count,
               selection.allSatisfy({chosen in
-                  apps.contains{$0.bundleID==chosen.bundleID && $0.version==chosen.version && ($0.canRenew || (!automatic && selection.count==1 && $0.canRecoverRenewal))}
+                  guard let current=apps.first(where:{$0.bundleID==chosen.bundleID && $0.version==chosen.version}) else{return false}
+                  if phoneRoute != nil {
+                      return !automatic && !repair && selection.count==1 && current.canRefreshOnPhone && current.knownExpiry==chosen.knownExpiry
+                  }
+                  return current.canRenew || (!automatic && selection.count==1 && current.canRecoverRenewal)
               }),!automatic || !repair else{return}
         // Normal Renew starts immediately. Folder repair is only offered
         // after the actual provisioning attempt failed; never before cache lookup.
         renewalRepairTarget=nil
         renewingBundles=Set(selection.map(\.bundleID))
         renewalReadbacks.removeAll()
-        let action=selection.count==1 ? "renew":"renew-all"
-        let items=selection.flatMap{[action=="renew" ? "--bundle":"--renew-bundle",$0.bundleID]}
-        run(action,arguments:["--device",target.id,"--approve-provisioning"]+items+(automatic ? ["--auto-renew","--auto-renew-hours",String(automaticHours)]:[])+(repair ? ["--repair-profile-folder"]:[])){[weak self] ok in
+        let action:String
+        var arguments=["--device",target.id]
+        if let route=phoneRoute {
+            action="refresh-iphone"
+            arguments += ["--phone-route",route.rawValue,"--bundle",selection[0].bundleID,"--app-version="+selection[0].version]
+        }else{
+            action=selection.count==1 ? "renew":"renew-all"
+            arguments.append("--approve-provisioning")
+            arguments += selection.flatMap{[action=="renew" ? "--bundle":"--renew-bundle",$0.bundleID]}
+            if automatic {arguments += ["--auto-renew","--auto-renew-hours",String(automaticHours)]}
+            if repair {arguments.append("--repair-profile-folder")}
+        }
+        run(action,arguments:arguments){[weak self] ok in
             guard let self=self else{return}
             self.renewingBundles.removeAll()
             let readbacks=self.renewalReadbacks
@@ -1668,9 +1723,11 @@ private struct ManagerEvent: Decodable {
             let environmentFailure=["xcode_coredevice_unavailable","xcode_destination_unavailable","xcode_setup_required","xcode_sdk_unavailable"].contains(self.lastErrorCode ?? "")
             let folder=self.lastErrorCode=="profile_folder_repair_required"
             let unchanged=self.lastErrorCode=="profile_not_extended"
-            if auth || environmentFailure || self.lastErrorCode=="install_readback_unverified" {self.autoAuthPaused.insert(target.id)}
-            if ok && !verified {self.autoAuthPaused.insert(target.id)}
-            if verified && !automatic {self.autoAuthPaused.remove(target.id)}
+            if phoneRoute==nil {
+                if auth || environmentFailure || self.lastErrorCode=="install_readback_unverified" {self.autoAuthPaused.insert(target.id)}
+                if ok && !verified {self.autoAuthPaused.insert(target.id)}
+                if verified && !automatic {self.autoAuthPaused.remove(target.id)}
+            }
             if automatic {
                 let result=auth ? "Auto Renew paused · sign in to Xcode, then Renew manually":(unchanged ? "Auto Renew · Apple returned unchanged expiry":((verified ? "Auto Renew complete: ":"Auto Renew needs attention: ")+selection.map(\.name).joined(separator:", ")))
                 UserDefaults.standard.set(result,forKey:Self.resultKey)
@@ -1686,6 +1743,8 @@ private struct ManagerEvent: Decodable {
                 // Keep its row visible; the helper verifies the device again
                 // on the next click. Never retry automatically on sign-in.
                 if folder && !automatic && !repair {self.renewalRepairTarget=(selection,target)}
+            }else if phoneRoute != nil {
+                self.updateFilteredApps()
             }else{self.invalidateDevice()}
         }
     }
@@ -2358,6 +2417,7 @@ private struct ManagerEvent: Decodable {
         case "update-apps":return "Update stopped · refresh App Manager"
         case "review-update":return "Interrupted update could not be verified"
         case "renew","renew-all":return "IPA renewal stopped"
+        case "refresh-iphone":return "LiveContainer refresh not verified"
         case "library":return "IPA library unavailable"
         case "file-list","file-upload","file-download":return "File operation failed"
         case "logs":return "Device log capture failed"
@@ -2619,6 +2679,13 @@ private struct ManagerEvent: Decodable {
         checks.append(("manager-selected-eligible-actions",duplicateButton.isEnabled && autoButton.isEnabled && backupButton.isEnabled && crashButton.isEnabled))
         table.selectRowIndexes(IndexSet(integer:1),byExtendingSelection:false);syncControls()
         checks.append(("manager-profile-only-controls",renewButton.isEnabled && autoButton.isEnabled && !duplicateButton.isEnabled && selectedArchive.stringValue.contains("no IPA")))
+        let originalProfileApp=apps[1]
+        apps[1]=ManagerApp(bundleID:"com.kdt.livecontainer.TESTTEAM01",name:"LiveContainer",version:"3.8.0",profileExpiry:Date().timeIntervalSince1970+86400,renewalMethod:"iphone")
+        updateFilteredApps(preserveSelection:false)
+        table.selectRowIndexes(IndexSet(integer:1),byExtendingSelection:false);syncControls()
+        checks.append(("manager-phone-refresh-manual-only",renewButton.title=="Refresh…" && renewButton.isEnabled && !autoButton.isEnabled && selectedArchive.stringValue.contains("SideStore") && renewableApps.count==1))
+        apps[1]=originalProfileApp;updateFilteredApps(preserveSelection:false)
+        table.selectRowIndexes(IndexSet(integer:1),byExtendingSelection:false);syncControls()
         search.stringValue="test.b";updateFilteredApps()
         checks.append(("manager-filter-keeps-selected-bundle",visibleApps.count==1 && table.selectedRow==0 && selectedApp?.bundleID=="test.b" && removeButton.isEnabled))
         search.stringValue="bach";updateFilteredApps()

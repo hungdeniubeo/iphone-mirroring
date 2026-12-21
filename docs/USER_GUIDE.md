@@ -118,6 +118,20 @@ Two separate native sheets share a single guarded device-operation coordinator. 
 
 The App Manager dashboard keeps device status, selected-app details, searchable apps, renewal buttons and profile counters together. v2.1.3 adds restrained light/dark cards, subtle borders and shadows, clear primary Renew actions, row and button hover, and a profile-only renewal status. v2.1.4 centers icon-and-label groups in all manager action buttons, including inline Renew, while preserving their hover and disabled states. Signing and installation are in the separate IPA Installer. Select an app to enable its **Auto Renew** checkbox (off by default, per device and bundle). When iPhoneMirror is open, connected and idle, it checks for known profiles due within the configured 24/48/72-hour window (24 hours by default) and attempts renewal once for each expiry, using the existing exact identity and newer-profile checks. Apple may decline a later profile; retry manually if needed. Quit stops automatic checks. Disable the checkbox to stop future attempts for that app.
 
+### Refresh LiveContainer through SideStore
+
+**Reload List** reads the apps and expiry dates from the connected iPhone. It does not renew any profiles.
+
+For a LiveContainer installation with a current, matching development profile and no eligible Mac renewal, **Refresh…** offers a manual handoff to the iPhone. Use this with the **LiveContainer + SideStore** edition. The bundle ID alone cannot confirm whether your copy includes SideStore.
+
+1. Connect one unlocked, trusted iPhone over USB. Enable Developer Mode and prepare the phone in Xcode. On iPhone, connect Wi-Fi and your working SideStore VPN.
+2. In **App Manager**, click **Refresh…** beside **LiveContainer**. Choose one of the following.
+   - **Open SideStore** asks the iPhone to open SideStore. In **My Apps**, tap the days next to **LiveContainer** to refresh just that app. If SideStore does not appear, open it inside LiveContainer yourself.
+   - **Run Shortcut** asks the iPhone to run your existing shortcut named exactly `Refresh IPA`. Check its actions first. The [LiveContainer shortcut](https://livecontainer.github.io/docs/installation/lc_sidestore) uses **Refresh All Apps** and can refresh other apps managed by SideStore. Only run a shortcut you trust.
+3. Keep the phone connected and respond to any prompts. Unimirror checks for a later compatible main profile for about a minute. A launch alone cannot produce a verified result. If the expiry is unchanged or cannot be checked, inspect SideStore and use **Reload List** before trying again.
+
+This option never runs in **Renew All** or **Auto Renew** on Mac. The **Renew ready** count covers Mac renewals. No IPA or signing key is transferred for this handoff. If the app has already expired, restore a working installation using its original installation method first.
+
 ### Auto Renew controls and history (v2.2.4)
 
 Open **Device → Auto Renew Settings…** to choose 24, 48 or 72 hours before expiry. This changes the window for already opted-in apps only; it does not enroll new apps or clear previous attempt markers. Apple may decline an early extension, so retry manually when appropriate. Auto Renew requires the application process to remain running, a trusted USB iPhone, and a compatible signing environment. The dashboard's “Due in 24h” metric remains a fixed urgency indicator independent of the selected window.

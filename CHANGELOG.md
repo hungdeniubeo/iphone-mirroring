@@ -1,3 +1,8 @@
+# 2.2.17
+
+- Add manual Refresh for LiveContainer through SideStore on the connected iPhone. Verify a later compatible profile before reporting success.
+- Rename the App Manager toolbar action to Reload List to distinguish it from renewal.
+
 # 2.2.16
 
 - Fix a signing preflight error on Xcode 27.3 that could report a ready USB iPhone as unavailable when duplicating an app.
