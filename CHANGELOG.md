@@ -1,3 +1,9 @@
+# 2.2.21
+
+- Select an installed app in App Manager and click Smart Renew. The check starts with the iPhone and Mac signing identities. No IPA selection is required to start.
+- Prefer profile-only refresh, offer eligible LiveContainer handoff, and verify existing managed or linked archives. Explain blockers before asking for an IPA.
+- For eligible external apps, check local recovery locations, Sideloadly caches and loose Downloads IPAs. Confirm a matching file before linking and review renewal separately. Recheck the build and archive digest before reuse.
+
 # 2.2.20
 
 - Smart Sign & Renewal automatically analyzes a selected IPA, local Apple Development identities, and matching installed apps on the trusted USB iPhone. Review recommended renewal, managed update, linked IPA, SideStore handoff, or explicitly separate installation routes.

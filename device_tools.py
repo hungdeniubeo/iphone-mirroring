@@ -2331,7 +2331,7 @@ async def recovery_lookup(proxy,bundle,raw):
     return dict(raw,**{bundle:merged})
 
 
-async def read_renewal_target(serial,bundle,list_devices,connect,proxy_type,*,profile_blobs=None,allow_unknown=False):
+async def read_renewal_target(serial,bundle,list_devices,connect,proxy_type,*,profile_blobs=None,allow_unknown=False,enrich=False):
     choose_usb(await asyncio.wait_for(list_devices(),5),serial)
     async with await asyncio.wait_for(connect(serial=serial,connection_type='USB',pair_timeout=20),30) as lockdown:
         if lockdown.udid!=serial:raise DeviceError('Device identity changed. Refresh App Manager.')
@@ -2339,6 +2339,7 @@ async def read_renewal_target(serial,bundle,list_devices,connect,proxy_type,*,pr
             raise DeviceError('Enable Developer Mode before renewing.')
         async with proxy_type(lockdown=lockdown) as proxy:
             raw=await proxy.get_apps(application_type='User')
+            if enrich:raw=await recovery_lookup(proxy,bundle,raw)
         try:
             profiles=await read_device_profiles(lockdown) if profile_blobs is None else await read_device_profiles(lockdown,profile_blobs)
         except Exception:
@@ -2346,7 +2347,7 @@ async def read_renewal_target(serial,bundle,list_devices,connect,proxy_type,*,pr
             profiles=[]
         rows=annotate_profile_expiry(normalize_apps(raw),raw,profiles,serial)
         row=next((r for r in rows if r['bundleID']==bundle),None)
-        if allow_unknown and row is not None and 'profileExpiry' not in row:
+        if allow_unknown and not enrich and row is not None and 'profileExpiry' not in row:
             # Only the manual recovery branch uses enriched metadata. Leave
             # known-expiry and profile-only renewal behavior unchanged.
             async with proxy_type(lockdown=lockdown) as proxy:
@@ -2357,7 +2358,7 @@ async def read_renewal_target(serial,bundle,list_devices,connect,proxy_type,*,pr
     return row,raw[bundle],profiles
 
 
-async def install_profile_refresh(serial,bundle,version,old,data,new,list_devices,connect,proxy_type):
+async def install_profile_refresh(serial,bundle,version,old,data,new,list_devices,connect,proxy_type,*,expected_build=None):
     from pymobiledevice3.services.misagent import MisagentService
     choose_usb(await asyncio.wait_for(list_devices(),5),serial)
     # Re-open USB after Xcode provisioning; verify exact app and profile
@@ -2368,10 +2369,11 @@ async def install_profile_refresh(serial,bundle,version,old,data,new,list_device
             raise DeviceError('Developer Mode is no longer enabled.')
         async with proxy_type(lockdown=lockdown) as proxy:
             raw=await proxy.get_apps(application_type='User')
+            if expected_build:raw=await recovery_lookup(proxy,bundle,raw)
         row=next((r for r in normalize_apps(raw) if r['bundleID']==bundle),None)
         profiles=await read_device_profiles(lockdown)
-        if row is None or row['version']!=version:
-            raise DeviceError('Installed app version changed. Nothing was renewed.')
+        if row is None or row['version']!=version or (expected_build and text_value(raw[bundle].get('CFBundleVersion'),'Unknown')!=expected_build):
+            raise DeviceError('Installed app version or build changed. Nothing was renewed.')
         current,_,_=direct_profile_choice(bundle,raw[bundle],profiles,serial,await local_renewal_identities())
         if not same_profile_family(old,current,bundle,serial) or profile_date(current)!=profile_date(old) or old.get('UUID')!=current.get('UUID'):
             raise DeviceError('Installed profile changed during provisioning. Refresh before renewing.')
@@ -2456,8 +2458,10 @@ def unknown_renewal_evidence(bundle, metadata, profiles, serial, record, local_s
     return grants,max(profile_date(p).timestamp() for p in eligible),None
 
 
-async def recover_unknown_renewal(bundle,row,metadata,profiles,serial,list_devices,connect,proxy_type,progress,repair=False):
+async def recover_unknown_renewal(bundle,row,metadata,profiles,serial,list_devices,connect,proxy_type,progress,repair=False,reviewed=None):
     saved=library_entry(serial,bundle)
+    if reviewed is not None and reviewed!=saved:
+        raise DeviceError('The reviewed archive changed. Run Smart Renew again.')
     if not saved:
         raise DeviceError('Unknown expiry: a matching saved original IPA is required. No app was changed.')
     record,archive=saved
@@ -2631,14 +2635,21 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
     for bundle in targets:
         try:
             manual_single=args.action=='renew' and not getattr(args,'auto_renew',False)
-            row,metadata,profiles=await read_renewal_target(serial,bundle,list_devices,connect,proxy_type,allow_unknown=manual_single)
+            scan_guard={'enrich':True} if getattr(args,'profile_only',False) or getattr(args,'renewal_sha256',None) else {}
+            row,metadata,profiles=await read_renewal_target(serial,bundle,list_devices,connect,proxy_type,allow_unknown=manual_single,**scan_guard)
+            reviewed=None
+            if getattr(args,'renewal_sha256',None):
+                reviewed=library_entry(serial,bundle)
+                if (not reviewed or reviewed[0]['sha256']!=args.renewal_sha256 or row['version']!=args.app_version
+                        or text_value(metadata.get('CFBundleVersion'),'Unknown')!=args.source_build or record_build(*reviewed)!=args.source_build):
+                    raise DeviceError('The reviewed archive or installed build changed. Run Smart Renew again.')
             if getattr(args,'profile_only',False) and (row['version']!=args.app_version or text_value(metadata.get('CFBundleVersion'),'Unknown')!=args.source_build or args.source_build=='Unknown' or 'profileExpiry' not in row):
                 raise DeviceError('Installed version/build or profile changed. Nothing was renewed.')
             if 'profileExpiry' not in row:
                 if not manual_single:
                     raise DeviceError('Unknown expiry requires individual manual Renew. Nothing was installed.')
                 renewed_expiry=await recover_unknown_renewal(bundle,row,metadata,profiles,serial,list_devices,connect,proxy_type,progress,
-                                             repair=getattr(args,'repair_profile_folder',False))
+                                             repair=getattr(args,'repair_profile_folder',False),reviewed=reviewed)
                 emit_renewal_readback(bundle,None,renewed_expiry)
                 completed+=1
                 continue
@@ -2665,6 +2676,8 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
                 if not saved:
                     raise DeviceError('Profile renewal could not finish. No app was reinstalled.\n\n'+str(exc)+'\n\nA newer Apple profile is required even when an IPA is available. No original IPA is required for direct profile renewal.') from exc
                 record,archive=saved
+                if getattr(args,'renewal_sha256',None) and saved!=reviewed:
+                    raise DeviceError('The saved archive changed. Run Smart Renew again.')
                 if row['version']!=record['version'] or file_digest(archive)!=record['sha256']:
                     raise DeviceError('Cached IPA version or integrity changed. Nothing was installed.')
                 matches=matching_device_profiles(bundle,metadata,profiles)
@@ -2678,7 +2691,7 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
                     raise DeviceError('Cached IPA signing identity differs from the installed profile. Nothing was installed.')
                 # Xcode may have changed the device state while preparing;
                 # re-read it before falling back to the existing signing flow.
-                fresh,fresh_meta,fresh_profiles=await read_renewal_target(serial,bundle,list_devices,connect,proxy_type)
+                fresh,fresh_meta,fresh_profiles=await read_renewal_target(serial,bundle,list_devices,connect,proxy_type,**scan_guard)
                 fresh_profile=latest_matching_profile(matching_device_profiles(bundle,fresh_meta,fresh_profiles),bundle,serial,fresh_meta)
                 if fresh['version']!=row['version'] or fresh['profileExpiry']!=row['profileExpiry'] or fresh_profile is None or not same_profile_family(current,fresh_profile,bundle,serial):
                     raise DeviceError('App or profile changed during provisioning. Refresh before retrying.')
@@ -2702,7 +2715,8 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
                 except (DeviceError,OSError,ValueError,TimeoutError) as fallback:
                     raise DeviceError(str(exc)+'\n\nCached IPA fallback: '+str(fallback)) from fallback
             else:
-                await install_profile_refresh(serial,bundle,row['version'],old,data,new,list_devices,connect,proxy_type)
+                build_guard={'expected_build':args.source_build} if getattr(args,'profile_only',False) or getattr(args,'renewal_sha256',None) else {}
+                await install_profile_refresh(serial,bundle,row['version'],old,data,new,list_devices,connect,proxy_type,**build_guard)
                 proof=issued_profile_evidence(new)
                 remember_profile_evidence(serial,bundle,proof)
                 renewed_expiry=proof['expiry']
@@ -2874,14 +2888,18 @@ def external_target(bundle,raw,profiles,serial):
     return row,meta,old,identifier,team,next(iter(signers)),build
 
 
-async def read_external_target(serial,bundle,list_devices,connect,proxy_type):
+async def read_external_target(serial,bundle,list_devices,connect,proxy_type,*,check_source=None):
     choose_usb(await asyncio.wait_for(list_devices(),5),serial)
     async with await asyncio.wait_for(connect(serial=serial,connection_type='USB',pair_timeout=20),30) as lockdown:
         if lockdown.udid!=serial:raise DeviceError('Device identity changed.')
         async with proxy_type(lockdown=lockdown) as proxy:
             raw=await asyncio.wait_for(proxy.get_apps(application_type='User'),15)
             raw=await recovery_lookup(proxy,bundle,raw)
-        return external_target(bundle,raw,await read_device_profiles(lockdown),serial)
+        profiles=await read_device_profiles(lockdown)
+        state=external_target(bundle,raw,profiles,serial)
+        if check_source is not None:
+            linked_entitlements(bundle,state[1],state[2],profiles,serial,check_source)
+        return state
 
 
 async def link_existing_ipa(args,serial,list_devices,connect,proxy_type):
@@ -2889,10 +2907,16 @@ async def link_existing_ipa(args,serial,list_devices,connect,proxy_type):
     folder=library_folder(serial,bundle)
     if os.path.lexists(folder/'entry.json') or has_pending_update(serial,bundle):
         raise DeviceError('This app already has a managed or pending installation. Existing records were not changed.')
-    row,meta,old,identifier,team,identity,build=await read_external_target(serial,bundle,list_devices,connect,proxy_type)
-    if row['version']!=args.app_version:
-        raise DeviceError('The selected app version changed. Refresh App Manager.')
     source=inspect_ipa(args.path)
+    check_source=source['bundleID'] if getattr(args,'renewal_sha256',None) else None
+    row,meta,old,identifier,team,identity,build=await read_external_target(serial,bundle,list_devices,connect,proxy_type,check_source=check_source)
+    if row['version']!=args.app_version or (getattr(args,'source_build',None) and build!=args.source_build):
+        raise DeviceError('The selected app version or build changed. Refresh App Manager.')
+    if getattr(args,'renewal_sha256',None):
+        if not any(t['id']==team for t in await signing_teams(identity)):
+            raise DeviceError('The signing key for the original Team is unavailable. Check Smart Renew again.')
+        _,omitted=renewal_source(args.path,bundle,row['version'],build,team)
+        if omitted and not args.omit_linked_extensions:raise DeviceError('Review source extensions in Smart Renew first.')
     if not external_source_matches(source['bundleID'],bundle,team):
         raise DeviceError('IPA Bundle ID does not match the installed app or its Team-suffixed ID. Choose the exact original or signed IPA.')
     if source['version']!=row['version'] or source['buildVersion']!=build:
@@ -2906,6 +2930,8 @@ async def link_existing_ipa(args,serial,list_devices,connect,proxy_type):
     committed=False
     try:
         digest=await copy_library_source(args.path,archive)
+        if getattr(args,'renewal_sha256',None) and digest!=args.renewal_sha256:
+            raise DeviceError('The reviewed IPA changed. No link was saved.')
         if inspect_ipa(archive)!=source:
             raise DeviceError('IPA changed while copying.')
         record=dict(bundle=bundle,original=source['bundleID'],customBundle=bundle,team=team,
@@ -2916,7 +2942,7 @@ async def link_existing_ipa(args,serial,list_devices,connect,proxy_type):
             record['removedExtensions']=verify_extension_selection(source,[r['bundleID'] for r in source.get('extensions',[])])
         if not validate_library_record(record,folder,bundle):
             raise DeviceError('Linked IPA failed local validation.')
-        fresh=await read_external_target(serial,bundle,list_devices,connect,proxy_type)
+        fresh=await read_external_target(serial,bundle,list_devices,connect,proxy_type,check_source=check_source)
         if fresh!=(row,meta,old,identifier,team,identity,build) or os.path.lexists(folder/'entry.json') or has_pending_update(serial,bundle):
             raise DeviceError('Installed app or local record changed during linking. Refresh first.')
         write_private_json(staged,record)
@@ -2968,6 +2994,8 @@ async def renew_linked_ipa(args,serial,list_devices,connect,proxy_type,progress)
     if not saved or os.path.lexists(folder/'entry.json') or has_pending_update(serial,bundle):
         raise DeviceError('No eligible external IPA link. Refresh App Manager.')
     record,archive=saved
+    if getattr(args,'renewal_sha256',None) and (record['sha256']!=args.renewal_sha256 or record['linkedBuild']!=args.source_build):
+        raise DeviceError('The linked archive changed. Run Smart Renew again.')
     async def read_state(lockdown):
         if lockdown.udid!=serial:raise DeviceError('Device identity changed.')
         if lockdown.has_developer_mode and not await asyncio.wait_for(lockdown.get_developer_mode_status(),5):
@@ -3920,6 +3948,148 @@ async def read_smart_sign(args,serial,connect,proxy_type):
     emit('smart-sign',smartSign=report,apps=rows)
 
 
+def renewal_sources():
+    """Only the existing recovery/cache locations and loose Downloads IPAs."""
+    yield from cached_ipa_candidates()
+    downloads=Path.home()/'Downloads'
+    try:
+        if downloads.is_symlink() or not downloads.is_dir():return
+        count=0
+        for i,path in enumerate(downloads.iterdir()):
+            if i>=2048 or count>=64:break
+            if path.suffix.lower()=='.ipa' and not path.is_symlink() and path.is_file():
+                count+=1
+                yield path
+    except OSError:
+        return
+
+
+def renewal_source(path,bundle,version,build,team):
+    path=Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise DeviceError('Choose a regular IPA file.')
+    source=inspect_ipa(path)
+    if not external_source_matches(source['bundleID'],bundle,team) or (source['version'],source['buildVersion'])!=(version,build):
+        raise DeviceError('Choose the IPA matching this Bundle ID, version and build.')
+    failure=smart_ipa_executable_error(path)
+    if failure:raise DeviceError(failure)
+    omitted=verify_extension_selection(source,[r['bundleID'] for r in source.get('extensions',[])])
+    return source['bundleID'],omitted
+
+
+def smart_renewal_plan(serial,row,meta,profiles,identities,teams,mode=None,chosen=None):
+    """Assess one live installation. Only the last route can request an IPA."""
+    bundle=row['bundleID'];version=row['version']
+    build=text_value(meta.get('CFBundleVersion'),'Unknown')
+    team=None
+    def result(route,detail,**extra):
+        return dict(deviceID=serial,app=row,build=build,route=route,detail=detail,team=team,**extra)
+    if mode is False:
+        return result('blocked','Enable Developer Mode on the iPhone and try again.')
+    if meta.get('IsAppStoreVendable') is True or meta.get('iTunesMetadata'):
+        return result('blocked','This is an App Store installation. It does not need development-profile renewal.')
+    if has_pending_update(serial,bundle):
+        return result('blocked','Review the interrupted update in App Manager first. Both originals are retained.')
+    if version=='Unknown' or build=='Unknown':
+        return result('blocked','The installed version or build is unavailable. Unlock the iPhone and reload the list.')
+    if row.get('profileRenewable'):
+        _,team,_=direct_profile_choice(bundle,meta,profiles,serial,identities)
+        return result('profile','A compatible profile and signing key are available. Request a newer profile for this app only. No IPA is needed and the app will not be reinstalled.')
+    if row.get('renewalMethod')=='iphone' and row.get('profileExpiry',0)>datetime.now(timezone.utc).timestamp():
+        return result('phone','Refresh LiveContainer on the iPhone with its built-in SideStore. Connect to Wi-Fi and the SideStore VPN first.')
+    folder=library_folder(serial,bundle)
+    if folder.is_symlink() or library_root().is_symlink():
+        return result('blocked','The IPA Library path is a symbolic link. Restore its original folder before renewing.')
+    saved=library_entry(serial,bundle)
+    if saved:
+        record,archive=saved
+        team=record['team']
+        signer=next((t for t in teams if t['id']==team and t['identity']==record['identity']),None)
+        if not signer:
+            return result('blocked','Restore the original Apple Development certificate and private key in Keychain. The saved IPA cannot replace that key.')
+        try:
+            if record['version']!=version or record_build(record,archive)!=build or file_digest(archive)!=record['sha256']:
+                raise DeviceError('The managed archive differs from its saved checksum or the installed build. Restore the matching library record first.')
+            failure=smart_ipa_executable_error(archive)
+            if failure:raise DeviceError(failure)
+            if row.get('profileExpiry') is None:
+                unknown_renewal_evidence(bundle,meta,profiles,serial,record,signer)
+                return result('recover','Expiry is unknown. The original key, saved IPA and installed signing evidence match. Verify them again before requesting an iOS upgrade.',digest=record['sha256'])
+            ensure_managed_rename_identity(bundle,meta,profiles,serial,team,
+                dict(signingIdentity=record['identity'],signingIdentifier=record['identifier']))
+            return result('cached','The original signing key and saved IPA match this installation. Use the verified archive for renewal if the profile alone cannot be refreshed.',digest=record['sha256'])
+        except (DeviceError,OSError,ValueError) as exc:
+            return result('blocked',str(exc).removeprefix('Rename: '))
+    if os.path.lexists(folder/'entry.json'):
+        return result('blocked','The managed IPA or its record is missing or damaged. Restore the IPA Library backup before retrying.')
+    try:
+        _,_,old,identifier,team,identity,_=external_target(bundle,{bundle:meta},profiles,serial)
+        if not any(t['id']==team for t in teams):
+            return result('blocked','No usable Apple Development private key for Team '+team+'. Sign in to the original Team in Xcode or import its certificate and private key. Choosing an IPA cannot fix this.')
+        linked_entitlements(bundle,meta,old,profiles,serial)
+    except DeviceError as exc:
+        return result('blocked',str(exc))
+    linked=linked_ipa_entry(serial,bundle)
+    if linked and not chosen:
+        record,archive=linked
+        if (record['version'],record['linkedBuild'],record['identifier'],record['team'],record['identity'])==(version,build,identifier,team,identity):
+            try:
+                source,omitted=renewal_source(archive,bundle,version,build,team)
+                if source==record['original'] and file_digest(archive)==record['sha256']:
+                    linked_entitlements(bundle,meta,old,profiles,serial,source)
+                    if set(omitted)==set(record.get('removedExtensions') or []):
+                        return result('linked','The linked IPA, Apple Team and installed entitlements match. Re-sign the saved copy using a valid key from the original Team.',digest=record['sha256'])
+                    return result('found','The linked IPA needs your approval to omit source extensions before renewal.',path=str(archive),digest=record['sha256'],omissions=omitted)
+            except (DeviceError,OSError,ValueError):
+                pass
+    # A source file is useful only after verifying an external installation,
+    # a usable key from its original Team and compatible installed capabilities.
+    matches=[]
+    if not chosen:emit('progress',text='Looking for a matching IPA in local caches and Downloads…')
+    for path in ([Path(chosen)] if chosen else renewal_sources()):
+        try:
+            source,omitted=renewal_source(path,bundle,version,build,team)
+            try:linked_entitlements(bundle,meta,old,profiles,serial,source)
+            except DeviceError as exc:return result('blocked',str(exc))
+            matches.append((path,omitted))
+            if len(matches)>1:break
+        except (DeviceError,OSError,ValueError,TypeError,KeyError,zipfile.BadZipFile) as exc:
+            if chosen:return result('choose',str(exc))
+    if len(matches)==1:
+        path,omitted=matches[0]
+        return result('found','The Bundle ID, version and build match. Confirm this is the trusted IPA you used. Matching metadata alone cannot prove its origin.',path=str(path),digest=file_digest(path),omissions=omitted)
+    if matches:
+        return result('choose','Multiple IPA files match. Choose the one you originally installed before linking it.')
+    return result('choose','Profile-only renewal is unavailable. A key from the original Team can re-sign this app. No compatible local archive was found. Choose the exact IPA for this version and build.')
+
+
+async def read_smart_renewal(args,serial,connect,proxy_type):
+    bundle=validate_bundle_id(args.bundle)
+    emit('progress',text='Checking installed app, development profile and Keychain…')
+    async with await asyncio.wait_for(connect(serial=serial,connection_type='USB',pair_timeout=20,autopair=False),30) as lock:
+        if lock.udid!=serial:raise DeviceError('The connected iPhone changed. Reload App Manager.')
+        mode=await asyncio.wait_for(lock.get_developer_mode_status(),5) if lock.has_developer_mode else None
+        async with proxy_type(lockdown=lock) as proxy:
+            raw=await asyncio.wait_for(proxy.get_apps(application_type='User'),15)
+            raw=await recovery_lookup(proxy,bundle,raw)
+        profiles=await read_device_profiles(lock)
+    raw={bundle:raw.get(bundle)}
+    rows=normalize_apps(raw)
+    if not rows or rows[0]['version']!=args.app_version:
+        raise DeviceError('Selected app or version changed. Reload App Manager.')
+    if args.source_build and text_value(raw[bundle].get('CFBundleVersion'),'Unknown')!=args.source_build:
+        raise DeviceError('The installed build changed. Check the app again.')
+    identities=await local_renewal_identities()
+    row=annotate_library(annotate_profile_expiry(rows,raw,profiles,serial,identities),serial,raw)[0]
+    teams=[]
+    if (mode is not False and not row.get('profileRenewable') and row.get('renewalMethod')!='iphone'
+            and not row.get('updatePending') and not raw[bundle].get('IsAppStoreVendable') and not raw[bundle].get('iTunesMetadata')):
+        saved=library_entry(serial,bundle)
+        teams=await signing_teams(saved[0]['identity'] if saved else None)
+    plan=smart_renewal_plan(serial,row,raw[bundle],profiles,identities,teams,mode,args.path)
+    emit('smart-renew',smartRenewal=plan)
+
+
 async def run_action(args):
     if args.action == 'inspect':
         emit('ipa', ipa=inspect_ipa(args.path))
@@ -3937,6 +4107,11 @@ async def run_action(args):
     if args.action in ('install', 'uninstall', 'sign', 'quick-install', 'renew', 'renew-all', 'link-ipa', 'renew-linked', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'rename-app', 'update-apps', 'review-update', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export') and not args.device:
         raise DeviceError('Refresh device information before changing installed apps.')
     serial = choose_usb(await asyncio.wait_for(list_devices(), 5), args.device)
+    if args.action=='smart-renew':
+        if not args.device or not args.app_version or not args.bundle or args.approve_provisioning or args.auto_renew:
+            raise DeviceError('Smart Renew requires an installed app and a trusted iPhone. This check is read-only.')
+        await read_smart_renewal(args,serial,create_using_usbmux,InstallationProxyService)
+        return
     if args.action=='smart-sign':
         if not args.device:raise DeviceError('Refresh the trusted iPhone first.')
         await read_smart_sign(args,serial,create_using_usbmux,InstallationProxyService)
@@ -4152,7 +4327,7 @@ def describe_error(exc, action):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'smart-sign', 'signing-doctor', 'quick-install', 'authorize-signing', 'renew', 'renew-all', 'link-ipa', 'renew-linked', 'refresh-iphone', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'rename-app', 'update-apps', 'review-update', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export'])
+    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'smart-sign', 'smart-renew', 'signing-doctor', 'quick-install', 'authorize-signing', 'renew', 'renew-all', 'link-ipa', 'renew-linked', 'refresh-iphone', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'rename-app', 'update-apps', 'review-update', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export'])
     parser.add_argument('--phone-route',choices=('shortcut','sidestore'))
     parser.add_argument('--path')
     parser.add_argument('--device')
@@ -4177,6 +4352,7 @@ def main(argv=None):
     parser.add_argument('--repair-profile-folder',action='store_true')
     parser.add_argument('--app-version')
     parser.add_argument('--source-build')
+    parser.add_argument('--renewal-sha256')
     parser.add_argument('--update-target',action='append',default=[])
     parser.add_argument('--approve-restore',action='store_true')
     parser.add_argument('--icons', action='store_true')
@@ -4234,6 +4410,8 @@ def main(argv=None):
                 if not isinstance(selection,list):
                     raise DeviceError('Invalid extension selection.')
                 args.remove_extensions=validated_removed_extensions(selection)
+            if args.renewal_sha256 is not None and (args.action not in ('link-ipa','renew','renew-linked') or not re.fullmatch('[a-f0-9]{64}',args.renewal_sha256) or not args.app_version or not args.source_build or args.auto_renew or args.profile_only):
+                raise DeviceError('Invalid Smart Renew archive confirmation.')
             if args.profile_only and (args.action!='renew' or not args.approve_provisioning or not args.app_version or not args.source_build or args.auto_renew):
                 raise DeviceError('Profile-only renewal requires a confirmed installed version/build.')
             if args.repair_profile_folder and (args.action not in ('renew','renew-all') or args.auto_renew or not args.approve_provisioning):

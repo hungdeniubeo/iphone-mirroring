@@ -720,6 +720,31 @@ test("manager-renew/external-link-manual-only") {
     app.updatePending=false;app.linkedRenewal=false
     try expect(app.needsLink && !app.canManualRenew,"relink stale version")
 }
+test("smart-renew/profile-without-source-ipa") {
+    let json="""
+    {"deviceID":"phone","app":{"bundleID":"com.example.demo","name":"Demo","version":"1.2","profileExpiry":1800000000,"profileRenewable":true,"renewable":true},"build":"23","route":"profile","detail":"Renew profile"}
+    """
+    let report=try JSONDecoder().decode(SmartRenewalReport.self,from:Data(json.utf8))
+    let key=ManagerRenewalTarget(deviceID:"phone",bundleID:"com.example.demo",version:"1.2")
+    try expect(report.valid(for:key) && report.path==nil && report.actionTitle=="Renew Profile","no IPA picker for a compatible profile")
+    try expect(!report.valid(for:ManagerRenewalTarget(deviceID:"other",bundleID:key.bundleID,version:key.version)),"changed phone")
+    try expect(!report.valid(for:ManagerRenewalTarget(deviceID:key.deviceID,bundleID:key.bundleID,version:"2.0")),"changed version")
+    try expect(!report.valid(for:ManagerRenewalTarget(deviceID:key.deviceID,bundleID:"other",version:key.version)),"different bundle")
+}
+test("smart-renew/explicit-source-and-blockers") {
+    let key=ManagerRenewalTarget(deviceID:"phone",bundleID:"com.example.demo",version:"1.2")
+    let app=ManagerApp(bundleID:key.bundleID,name:"Demo",version:key.version,profileExpiry:1800000000,canLinkIPA:true)
+    func report(_ route:SmartRenewalReport.Route,_ digest:String?=nil)->SmartRenewalReport {
+        SmartRenewalReport(deviceID:key.deviceID,app:app,build:"23",route:route,detail:"Test",team:nil,path:"/tmp/demo.ipa",digest:digest,omissions:["com.example.demo.widget"])
+    }
+    try expect(report(.blocked).actionTitle=="Close","missing key requires no file")
+    try expect(report(.choose).valid(for:key) && report(.choose).actionTitle=="Choose IPA…","only eligible external app can choose")
+    try expect(!report(.found).valid(for:key),"reject unreviewed digest")
+    let found=report(.found,String(repeating:"a",count:64))
+    try expect(found.valid(for:key) && found.actionTitle=="Omit Extensions & Link","require explicit extension consent")
+    try expect(!report(.profile).valid(for:key),"no silent profile route for an unverified target")
+    try expect(!report(.linked,String(repeating:"b",count:64)).valid(for:key),"must link before renewal")
+}
 test("smart-sign/decoded-routes-and-exact-target") {
     let data=Data("""
     {"deviceID":"phone","bundleID":"com.example.demo","version":"1.2","build":"23","summary":"Ready","options":[

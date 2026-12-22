@@ -553,7 +553,42 @@ struct SmartSignReport:Decodable {
         deviceID==device && bundleID==source && self.version==version && self.build==build
     }
 }
+struct SmartRenewalReport:Decodable {
+    enum Route:String,Decodable {case profile,cached,recover,linked,phone,found,choose,blocked}
+    let deviceID:String,app:ManagerApp,build:String,route:Route,detail:String
+    let team:String?,path:String?,digest:String?,omissions:[String]?
+    var actionTitle:String {
+        switch route {
+        case .profile:return "Renew Profile"
+        case .cached:return "Renew Saved IPA"
+        case .recover:return "Recover & Renew"
+        case .linked:return "Re-sign & Renew"
+        case .phone:return "Refresh on iPhone…"
+        case .found:return omissions?.isEmpty==false ? "Omit Extensions & Link":"Link IPA"
+        case .choose:return "Choose IPA…"
+        case .blocked:return "Close"
+        }
+    }
+    func valid(for target:ManagerRenewalTarget)->Bool {
+        guard deviceID==target.deviceID,app.bundleID==target.bundleID,app.version==target.version else{return false}
+        if route == .blocked {return true}
+        guard !build.isEmpty,build != "Unknown",app.updatePending != true else{return false}
+        let verifiedDigest=digest?.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil
+        switch route {
+        case .profile:return app.profileRenewable==true && app.canRenew
+        case .cached:return verifiedDigest && app.librarySaved==true && app.canRenew
+        case .recover:return verifiedDigest && app.canRecoverRenewal
+        case .linked:return verifiedDigest && app.canRenewLinked
+        case .phone:return app.canRefreshOnPhone
+        case .found:return app.canLinkExisting && verifiedDigest && path?.hasPrefix("/")==true && omissions != nil
+        case .choose:return app.canLinkExisting
+        case .blocked:return true
+        }
+    }
+}
+
 private struct ManagerEvent: Decodable {
+    let smartRenewal:SmartRenewalReport?
     let smartSign:SmartSignReport?
     let event:String
     let text:String?, percent:Double?, device:ManagerDevice?, apps:[ManagerApp]?, ipa:ManagerIPA?, teams:[ManagerTeam]?
@@ -997,6 +1032,8 @@ private struct ManagerEvent: Decodable {
     private let search=NSSearchField(frame:ManagerMetricLayout.searchFrame)
     private let countLabel=NSTextField(labelWithString:"0 apps")
     private let filter=NSPopUpButton(frame:ManagerMetricLayout.filterFrame,pullsDown:false)
+    private var smartRenewalReport:SmartRenewalReport?
+    private var smartRenewButton:NSButton!
     private var renewButton:NSButton!, renewAllButton:NSButton!, libraryButton:NSButton!, historyButton:NSButton!
     private var backgroundRefresh=false
     private var historyBrowser:RenewalHistoryBrowser?
@@ -1154,11 +1191,14 @@ private struct ManagerEvent: Decodable {
         search.setAccessibilityLabel("Search installed apps")
         let scroll=NSScrollView(frame:ManagerMetricLayout.tableFrame)
         renewButton=button("Renew",NSRect(x:278,y:122,width:100,height:30),#selector(renewSelected(_:)),icon:"arrow.clockwise")
-        renewAllButton=button("Renew All",NSRect(x:382,y:122,width:112,height:30),#selector(renewAll(_:)),icon:"arrow.clockwise")
+        renewAllButton=button("Renew All",NSRect(x:530,y:122,width:112,height:30),#selector(renewAll(_:)),icon:"arrow.clockwise")
         (renewButton as? ManagerActionButton)?.managerStyle = .primary
         (renewAllButton as? ManagerActionButton)?.managerStyle = .primary
-        libraryButton=button("IPA Library…",NSRect(x:640,y:122,width:282,height:30),#selector(openLibrary(_:)),icon:"folder")
-        duplicateButton=button("Duplicate…",NSRect(x:498,y:122,width:138,height:30),#selector(duplicateSelected(_:)),icon:"plus.square.on.square")
+        smartRenewButton=button("Smart Renew…",NSRect(x:382,y:122,width:144,height:30),#selector(smartRenewSelected(_:)),icon:"wand.and.stars")
+        smartRenewButton.toolTip="Check the selected app, original signing key and saved IPA before asking for a file."
+        smartRenewButton.setAccessibilityLabel("Smart Renew selected app")
+        libraryButton=button("IPA Library…",NSRect(x:790,y:122,width:132,height:30),#selector(openLibrary(_:)),icon:"folder")
+        duplicateButton=button("Duplicate…",NSRect(x:646,y:122,width:140,height:30),#selector(duplicateSelected(_:)),icon:"plus.square.on.square")
         autoButton=NSButton(checkboxWithTitle:"Auto Renew selected app",target:self,action:#selector(toggleAutoRenew(_:)));autoButton.frame=NSRect(x:278,y:86,width:216,height:25)
         label(autoStatus,NSRect(x:500,y:90,width:294,height:18),11,secondary:true)
         historyButton=button("History…",NSRect(x:802,y:83,width:120,height:30),#selector(openRenewalHistory(_:)),icon:"clock.arrow.circlepath")
@@ -1183,8 +1223,8 @@ private struct ManagerEvent: Decodable {
         doneButton=button("Done",NSRect(x:854,y:12,width:86,height:30),#selector(done(_:)),icon:"checkmark")
         (doneButton as? ManagerActionButton)?.managerStyle = .accent
         (removeButton as? ManagerActionButton)?.managerStyle = .danger
-        for v in [refreshButton!,appInfoCard,countLabel,filter,search,scroll,emptyList,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,historyButton!,status,progress,managerErrorButton!,removeButton!,doneButton!] as [NSView] {root.addSubview(v)}
-        appWorkspaceViews += [countLabel,filter,search,scroll,emptyList,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,historyButton!]
+        for v in [refreshButton!,appInfoCard,countLabel,filter,search,scroll,emptyList,renewButton!,smartRenewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,historyButton!,status,progress,managerErrorButton!,removeButton!,doneButton!] as [NSView] {root.addSubview(v)}
+        appWorkspaceViews += [countLabel,filter,search,scroll,emptyList,renewButton!,smartRenewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,historyButton!]
         // Keep the original 960 x 650 layout as the baseline. Extra vertical
         // space belongs to the table, not larger text, buttons or metric cards.
         root.autoresizesSubviews=true
@@ -1485,6 +1525,7 @@ private struct ManagerEvent: Decodable {
         quickButton.title=preparedForManualInstall ? "Install Signed":(update ? "Sign & Update…":"Sign & Install")
         quickButton.toolTip=preparedForManualInstall ? "Install the signed copy you just saved":(update ? "Choose existing app copies to update; no new Bundle ID":"Automatically provision, sign and install the selected IPA on this iPhone")
         filter.isEnabled = !busy && appsVisible;libraryButton.isEnabled = !busy && appsVisible
+        smartRenewButton.isEnabled = !busy && appsVisible && device != nil && selected != nil
         renewButton.title=selected?.manualButtonTitle ?? "Renew"
         renewButton.isEnabled = !busy && appsVisible && device != nil && selectedApp?.canActOnRenew==true
         renewButton.toolTip=selectedApp?.renewalHint ?? "Select an app with a compatible development profile or saved IPA"
@@ -1704,6 +1745,88 @@ private struct ManagerEvent: Decodable {
         guard let target=device,let app=sender.renewalTarget?.resolve(in:visibleApps,deviceID:target.id,busy:busy) else{return}
         renewManually(app,target:target)
     }
+    @objc private func smartRenewSelected(_ sender:Any?){
+        guard let current=device,let app=selectedApp else{return}
+        scanRenewal(ManagerRenewalTarget(deviceID:current.id,bundleID:app.bundleID,version:app.version))
+    }
+    private func scanRenewal(_ key:ManagerRenewalTarget,source:URL?=nil,build:String?=nil){
+        guard !installerMode,performancePane==nil,resolvedBundle(key) != nil else{return}
+        smartRenewalReport=nil
+        var arguments=["--device",key.deviceID,"--bundle",key.bundleID,"--app-version="+key.version]
+        if let source=source {arguments += ["--path",source.path]}
+        if let build=build {arguments.append("--source-build="+build)}
+        run("smart-renew",arguments:arguments){[weak self] ok in
+            guard let self=self,ok else{return}
+            guard let report=self.smartRenewalReport,report.valid(for:key),self.resolvedBundle(key) != nil,
+                  let index=self.apps.firstIndex(where:{$0.bundleID==key.bundleID}) else{
+                self.status.stringValue="App changed · reload the list and try again";return
+            }
+            var app=report.app;app.iconPNG=self.apps[index].iconPNG;self.apps[index]=app
+            self.updateFilteredApps()
+            self.reviewRenewal(report,key:key)
+        }
+    }
+    private func chooseRenewalSource(_ key:ManagerRenewalTarget,build:String){
+        guard resolvedBundle(key)?.canLinkExisting==true else{return}
+        let picker=NSOpenPanel();picker.allowedFileTypes=["ipa"];picker.allowsMultipleSelection=false
+        picker.canChooseDirectories=false;picker.canChooseFiles=true;picker.prompt="Check IPA"
+        picker.message="Select a trusted IPA for "+key.bundleID+" · v"+key.version+" · Build "+build
+        guard picker.runModal() == .OK,let source=picker.url else{return}
+        scanRenewal(key,source:source,build:build)
+    }
+    private func reviewRenewal(_ report:SmartRenewalReport,key:ManagerRenewalTarget){
+        guard let app=resolvedBundle(key),let target=device,report.valid(for:key) else{return}
+        let alert=NSAlert()
+        alert.messageText="Smart Renew · "+app.name
+        var lines=[app.bundleID,"Version "+app.version+" · Build "+report.build]
+        if let team=report.team {lines.append("Apple Team "+team)}
+        if app.knownExpiry != nil {lines.append("Profile · "+app.expiryLabel())}
+        lines += ["",report.detail]
+        switch report.route {
+        case .found:
+            lines += ["",report.path ?? "","Linking saves a private copy on this Mac. Review the renewal separately before installing."]
+            if let ids=report.omissions,!ids.isEmpty {
+                lines.append("Renewal requires omitting these source extensions from the signing copy. Their features will be unavailable.")
+                let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:410,height:80))
+                let text=NSTextView(frame:NSRect(x:0,y:0,width:390,height:80))
+                text.isEditable=false;text.isSelectable=true;text.isVerticallyResizable=true
+                text.textContainer?.widthTracksTextView=true;text.string=ids.joined(separator:"\n")
+                scroll.hasVerticalScroller=true;scroll.borderType = .bezelBorder;scroll.documentView=text
+                alert.accessoryView=scroll
+            }
+        case .linked,.cached,.recover:
+            lines += ["","A newer Apple profile is required. iOS may close the app during the upgrade. Back up important data first."]
+        default:break
+        }
+        alert.informativeText=lines.joined(separator:"\n")
+        alert.addButton(withTitle:report.actionTitle)
+        if report.route != .blocked {alert.addButton(withTitle:"Cancel").keyEquivalent="\u{1b}"}
+        if report.route == .found {alert.addButton(withTitle:"Choose Another…")}
+        status.stringValue=report.route == .blocked ? "Smart Renew · needs attention":"Smart Renew · "+report.actionTitle
+        status.toolTip=report.detail
+        let response=alert.runModal()
+        guard resolvedBundle(key) != nil else{return}
+        if report.route == .found && response == .alertThirdButtonReturn {
+            chooseRenewalSource(key,build:report.build);return
+        }
+        guard response == .alertFirstButtonReturn else{status.stringValue="Renewal canceled";return}
+        switch report.route {
+        case .blocked:return
+        case .profile:startRenewal([app],target:target,profileOnlyBuild:report.build)
+        case .cached,.linked,.recover:
+            startRenewal([app],target:target,linked:report.route == .linked,reviewed:report)
+        case .phone:renewManually(app,target:target)
+        case .choose:chooseRenewalSource(key,build:report.build)
+        case .found:
+            guard let path=report.path,let digest=report.digest else{return}
+            var args=["--device",key.deviceID,"--bundle",key.bundleID,"--app-version="+key.version,
+                      "--source-build="+report.build,"--path",path,"--renewal-sha256",digest]
+            if report.omissions?.isEmpty==false {args.append("--omit-linked-extensions")}
+            run("link-ipa",arguments:args){[weak self] ok in
+                if ok {self?.scanRenewal(key,build:report.build)}
+            }
+        }
+    }
     @objc private func renewSelected(_ sender:Any?){
         guard let app=selectedApp,let target=device else{return}
         renewManually(app,target:target)
@@ -1803,7 +1926,7 @@ private struct ManagerEvent: Decodable {
         return result
     }
     private enum PhoneRefreshRoute:String {case sideStore="sidestore",shortcut}
-    private func startRenewal(_ selection:[ManagerApp],target:ManagerDevice,automatic:Bool=false,repair:Bool=false,automaticHours:Int=24,phoneRoute:PhoneRefreshRoute?=nil,linked:Bool=false,profileOnlyBuild:String?=nil){
+    private func startRenewal(_ selection:[ManagerApp],target:ManagerDevice,automatic:Bool=false,repair:Bool=false,automaticHours:Int=24,phoneRoute:PhoneRefreshRoute?=nil,linked:Bool=false,profileOnlyBuild:String?=nil,reviewed:SmartRenewalReport?=nil){
         guard !busy,device?.id==target.id,!selection.isEmpty,selection.count<=32,
               Set(selection.map(\.bundleID)).count==selection.count,
               selection.allSatisfy({chosen in
@@ -1835,6 +1958,10 @@ private struct ManagerEvent: Decodable {
             if automatic {arguments += ["--auto-renew","--auto-renew-hours",String(automaticHours)]}
             if repair {arguments.append("--repair-profile-folder")}
             if let build=profileOnlyBuild {arguments += ["--profile-only","--app-version="+selection[0].version,"--source-build="+build]}
+        }
+        if let report=reviewed,let digest=report.digest {
+            if !linked {arguments.append("--app-version="+report.app.version)}
+            arguments += ["--source-build="+report.build,"--renewal-sha256",digest]
         }
         run(action,arguments:arguments){[weak self] ok in
             guard let self=self else{return}
@@ -1870,7 +1997,7 @@ private struct ManagerEvent: Decodable {
                 // Structured preflight failures have not touched this app.
                 // Keep its row visible; the helper verifies the device again
                 // on the next click. Never retry automatically on sign-in.
-                if folder && !automatic && !repair && !linked && profileOnlyBuild==nil {self.renewalRepairTarget=(selection,target)}
+                if folder && !automatic && !repair && !linked && profileOnlyBuild==nil && reviewed==nil {self.renewalRepairTarget=(selection,target)}
             }else if phoneRoute != nil {
                 self.updateFilteredApps()
             }else{self.invalidateDevice()}
@@ -2648,6 +2775,9 @@ private struct ManagerEvent: Decodable {
             }else{storageLabel.stringValue="Unavailable";storageLabel.toolTip=nil}
             modeLabel.stringValue=target.developerMode.map{$0 ? "Enabled":"Disabled"} ?? "Unavailable"
             updateFilteredApps(preserveSelection:false)
+        case "smart-renew":
+            guard let report=event.smartRenewal,device?.id==report.deviceID else{return}
+            smartRenewalReport=report;receivedResult=true
         case "smart-sign":
             guard let report=event.smartSign,let rows=event.apps,device?.id==report.deviceID else{return}
             let icons=Dictionary(uniqueKeysWithValues:apps.compactMap{app in app.iconPNG.map{(app.bundleID,$0)}})
@@ -2685,6 +2815,7 @@ private struct ManagerEvent: Decodable {
     }
     private func failureTitle(_ action:String)->String {
         switch action {
+        case "smart-renew":return "Smart Renew check stopped"
         case "smart-sign":return "Smart Sign check stopped"
         case "quick-install":return "Quick Install failed"
         case "update-apps":return "Update stopped · refresh App Manager"
@@ -2818,7 +2949,7 @@ private struct ManagerEvent: Decodable {
             let exitCode=code,launchError=launchFailure
             DispatchQueue.main.async {[weak self] in
                 guard let self=self else{return}
-                let needsResult=["inspect","snapshot","sign","teams","smart-sign","signing-doctor","file-list","battery","crash-list","crash-view"].contains(action)
+                let needsResult=["inspect","snapshot","sign","teams","smart-sign","smart-renew","signing-doctor","file-list","battery","crash-list","crash-view"].contains(action)
                 let ok=exitCode==0 && self.receivedDone && self.lastError==nil && (!needsResult || self.receivedResult)
                 if !["snapshot","battery","inspect","teams","smart-sign"].contains(action) {
                     let seconds=ProcessInfo.processInfo.systemUptime-started
@@ -2841,6 +2972,7 @@ private struct ManagerEvent: Decodable {
     #if MIRROR_UI_TESTS
     func smokeChecks()->[(String,Bool)] {
         var checks=[("manager-no-device-no-install",!quickButton.isEnabled),
+         ("smart-renew-offline-disabled",!smartRenewButton.isEnabled),
          ("smart-sign-offline-disabled",!smartSignButton.isEnabled),
          ("manager-no-device-no-sign",!canChangeIPA),
          ("manager-setup-available",setupButton.isEnabled),
@@ -2878,13 +3010,13 @@ private struct ManagerEvent: Decodable {
         checks.append(("manager-metrics-offline",metricCards.count==3 && metricCards.allSatisfy{$0.displayedValue=="—" && $0.displayedStatus=="Offline"}))
         for appearance in [NSAppearance.Name.aqua,.darkAqua] {
             root.appearance=NSAppearance(named:appearance);root.layoutSubtreeIfNeeded()
-            let views:[NSView]=[search,countLabel,filter,appInfoCard,refreshButton!,copyBundleButton!,deviceToolsButton!,renewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,historyButton!,backupButton!,crashButton!,performanceButton!,removeButton!,doneButton!,status,progress,errorButton]
+            let views:[NSView]=[search,countLabel,filter,appInfoCard,refreshButton!,copyBundleButton!,deviceToolsButton!,renewButton!,smartRenewButton!,renewAllButton!,libraryButton!,duplicateButton!,autoButton!,autoStatus,historyButton!,backupButton!,crashButton!,performanceButton!,removeButton!,doneButton!,status,progress,errorButton]
             checks.append(("manager-\(appearance.rawValue)-controls-fit",views.allSatisfy{root.bounds.contains($0.convert($0.bounds,to:root))}))
             checks.append(("manager-\(appearance.rawValue)-separate-columns",appInfoCard.frame.maxX < search.frame.minX))
             let cards=metricCards.map(\.frame)
             checks.append(("manager-\(appearance.rawValue)-metrics-aligned",cards.count==3 && cards.allSatisfy{root.bounds.contains($0) && $0.size==cards[0].size && $0.minY==cards[0].minY} && zip(cards,cards.dropFirst()).allSatisfy{$0.1.minX-$0.0.maxX==ManagerMetricLayout.gap} && cards.last?.maxX==search.frame.maxX))
             checks.append(("manager-\(appearance.rawValue)-metric-content-fit",metricCards.allSatisfy{$0.contentFits && !$0.frame.intersects(search.frame) && !$0.frame.intersects(filter.frame)}))
-            let managerActions=[refreshButton!,copyBundleButton!,deviceToolsButton!,backupButton!,crashButton!,performanceButton!,renewButton!,renewAllButton!,duplicateButton!,libraryButton!,historyButton!,removeButton!,doneButton!]
+            let managerActions=[refreshButton!,copyBundleButton!,deviceToolsButton!,backupButton!,crashButton!,performanceButton!,renewButton!,smartRenewButton!,renewAllButton!,duplicateButton!,libraryButton!,historyButton!,removeButton!,doneButton!]
             checks.append(("manager-\(appearance.rawValue)-centered-actions",managerActions.allSatisfy{$0.alignment == .center && $0.imageHugsTitle}))
             let installerActions=[installerRefresh!,accountButton!,setupButton!,advancedButton!,quickButton!,installerDone!,chooseButton!,renameIPAButton!,extensionsButton!,smartSignButton!]
             checks.append(("installer-\(appearance.rawValue)-centered-actions",installerActions.allSatisfy{$0.alignment == .center && $0.imageHugsTitle}))
@@ -2954,6 +3086,9 @@ private struct ManagerEvent: Decodable {
         table.selectRowIndexes(IndexSet(integer:0),byExtendingSelection:false);syncControls()
         checks.append(("manager-selected-eligible-actions",duplicateButton.isEnabled && autoButton.isEnabled && backupButton.isEnabled && crashButton.isEnabled))
         table.selectRowIndexes(IndexSet(integer:1),byExtendingSelection:false);syncControls()
+        checks.append(("smart-renew-without-ipa",smartRenewButton.isEnabled && ipaURL==nil && smartRenewButton.action == #selector(smartRenewSelected(_:))))
+        let actions=[renewButton!,smartRenewButton!,renewAllButton!,duplicateButton!,libraryButton!]
+        checks.append(("smart-renew-buttons-disjoint",zip(actions,actions.dropFirst()).allSatisfy{$0.0.frame.maxX < $0.1.frame.minX}))
         checks.append(("manager-profile-only-controls",renewButton.isEnabled && autoButton.isEnabled && !duplicateButton.isEnabled && selectedArchive.stringValue.contains("no IPA")))
         let originalProfileApp=apps[1]
         apps[1]=ManagerApp(bundleID:"com.kdt.livecontainer.TESTTEAM01",name:"LiveContainer",version:"3.8.0",profileExpiry:Date().timeIntervalSince1970+86400,renewalMethod:"iphone")
@@ -2987,7 +3122,7 @@ private struct ManagerEvent: Decodable {
         makePerformancePane()
         if let pane=performancePane {
             checks.append(("manager-performance-integrated",pane.superview === root && root.bounds.contains(pane.frame) && appWorkspaceViews.allSatisfy{$0.isHidden}))
-            checks.append(("manager-performance-actions-locked",!autoButton.isEnabled && !renewButton.isEnabled && !duplicateButton.isEnabled && !removeButton.isEnabled && !backupButton.isEnabled))
+            checks.append(("manager-performance-actions-locked",!smartRenewButton.isEnabled && !autoButton.isEnabled && !renewButton.isEnabled && !duplicateButton.isEnabled && !removeButton.isEnabled && !backupButton.isEnabled))
             performanceRows=[ManagerProcess(pid:1,name:"Test process",cpu:8.5,memory:1024)]
             if let list=performanceTable {
                 list.reloadData()
@@ -3040,7 +3175,7 @@ private struct ManagerEvent: Decodable {
         busy=true;syncControls()
         checks.append(("installer-busy-rename-lock",!renameIPAButton.isEnabled && !extensionsButton.isEnabled))
         checks.append(("installer-busy-metadata-lock",!bundleField.isEnabled && !versionField.isEnabled && !buildField.isEnabled && !accountButton.isEnabled))
-        checks.append(("manager-busy-mutation-lock",!removeButton.isEnabled && !quickButton.isEnabled && !setupButton.isEnabled && !advancedButton.isEnabled && !search.isEnabled && !drop.allowed))
+        checks.append(("manager-busy-mutation-lock",!smartRenewButton.isEnabled && !removeButton.isEnabled && !quickButton.isEnabled && !setupButton.isEnabled && !advancedButton.isEnabled && !search.isEnabled && !drop.allowed))
         busy=false;invalidateDevice()
         let detail="ApplicationVerificationFailed: No valid provisioning profile."
         recordFailure("install",detail,present:false)

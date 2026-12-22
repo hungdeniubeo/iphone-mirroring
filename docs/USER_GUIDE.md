@@ -243,6 +243,17 @@ GPL-3.0. See [LICENSE](../LICENSE) and [THIRD_PARTY.md](../THIRD_PARTY.md). Inde
 In App Manager → More → Signing Doctor, check the selected USB iPhone, Apple Development key availability, Xcode first-launch setup, iPhoneOS SDK and exact device destination. The check does not issue a profile or install an app. If CoreDevice is unavailable, open Xcode, complete setup, install iOS support and prepare the device in Window → Devices and Simulators. Use a compatible Xcode/macOS version; repair damaged Apple components using Xcode or Apple’s documented tools. Existing renewals may request a generic iOS profile for an already registered phone only; Unimirror still validates device, app identifier, certificate and capabilities. Operation Diagnostics copies a session-only report without private identifiers. If installation readback is uncertain, reconnect and inspect the app before retrying.
 
 
+## Smart Renew in App Manager (v2.2.21)
+
+Connect one trusted, unlocked iPhone by USB. Select an app in **App Manager → Installed apps** and click **Smart Renew…** beside Renew. You can start with only the installed app. The check reads the current device, exact Bundle ID, version/build, profile, entitlements and available Keychain identities. It does not sign, install, revoke a certificate or enroll the app in Auto Renew.
+
+- **Renew Profile** requests a newer compatible Apple profile for the installed app. A profile-only attempt never falls back to reinstalling an IPA.
+- **Refresh on iPhone** is for a compatible LiveContainer installation with built-in SideStore. Connect the SideStore VPN and follow the prompts on the device.
+- **Renew Saved IPA**, **Recover & Renew** and **Re-sign & Renew** use an existing managed or linked archive after checking its recorded SHA-256, version, build and signing evidence. Back up important data before an upgrade.
+- If a key from the original Apple Team can re-sign an eligible external app and there is no usable link, Smart Renew checks the existing local recovery and cache locations, including Sideloadly caches, and up to 64 loose IPA files among the first 2,048 entries in Downloads. macOS may request Downloads access. Unavailable folders are skipped. It does not recursively search Downloads or scan the whole disk.
+- If one candidate matches, check the displayed path and confirm that you trust the file. Metadata alone cannot establish its origin. **Choose IPA…** is offered for missing or ambiguous matches. For an installed app with no extensions, source extensions must be explicitly omitted from the signing copy. Linking only stores a copy on the Mac. Smart Renew then checks again and requests separate confirmation before renewal.
+- Missing signing keys, conflicting device evidence, unsupported installed extensions, pending updates and damaged managed records need attention first. No IPA picker is presented for these blockers. Apple must authorize the new profile and iOS must accept the upgrade. Smart Renew cannot reconstruct a missing private key or export an installed app.
+
 ## Link Existing IPA (v2.2.19)
 
 1. Connect a trusted iPhone over USB, open App Manager and reload the list. Select the installed development app. Click **Link IPA…**, or use **More… → Link Existing IPA…** / right-click the app. A regular Store installation is not eligible.
