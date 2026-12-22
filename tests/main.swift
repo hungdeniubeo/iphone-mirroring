@@ -720,6 +720,29 @@ test("manager-renew/external-link-manual-only") {
     app.updatePending=false;app.linkedRenewal=false
     try expect(app.needsLink && !app.canManualRenew,"relink stale version")
 }
+test("apple-accounts/exact-selection-and-sign-out") {
+    let suite="Unimirror-Account-Test-"+UUID().uuidString
+    guard let prefs=UserDefaults(suiteName:suite) else{throw TestFailure(description:"test defaults unavailable")}
+    defer{prefs.removePersistentDomain(forName:suite)}
+    let choice=SigningChoice(defaults:prefs)
+    let a=ManagerTeam(id:"TESTTEAM01",name:"Apple Development: Example",identity:String(repeating:"A",count:40))
+    let b=ManagerTeam(id:a.id,name:a.name,identity:String(repeating:"B",count:40))
+    let c=ManagerTeam(id:"TESTTEAM02",name:a.name,identity:String(repeating:"C",count:40))
+    try expect(choice.automatic([a,b])==nil && choice.automatic([a])==a,"ambiguous keys need selection")
+    prefs.set(a.id,forKey:"iPhoneMirror.quickSigningTeam.v1")
+    prefs.set(a.identity,forKey:"iPhoneMirror.signingTestIdentity.v1")
+    try expect(choice.automatic([b,a])==a && !choice.needsTest(a),"preserve existing verified selection")
+    choice.select(b,connected:true)
+    try expect(choice.selected([a,b])==b && choice.needsTest(b),"switching a key is not authorization")
+    try expect(choice.automatic([a])==nil && choice.automatic([c])==nil,"missing key cannot silently switch")
+    choice.select(b,tested:true)
+    try expect(!choice.needsTest(b) && choice.label([]).contains("Example"),"remember tested identity")
+    choice.select(c,connected:true)
+    choice.forget(b.id)
+    try expect(choice.linked==[c.id] && choice.team==c.id,"other sessions stay selected")
+    choice.forget(c.id)
+    try expect(choice.linked.isEmpty && choice.identity==nil && choice.team==nil,"remove selected session")
+}
 test("smart-renew/discovery-cannot-enable-signing") {
     let json="""
     {"deviceID":"phone","app":{"bundleID":"com.example.demo","name":"Demo","version":"1.2"},"build":"23","route":"blocked","detail":"Missing signing key","keyStatus":"Keychain unavailable","search":{"backups":["/home/test/old.p12"],"ipas":["/home/test/app.ipa"],"partial":true,"lookedForBackups":true}}

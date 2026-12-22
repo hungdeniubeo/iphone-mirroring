@@ -184,7 +184,7 @@ A release is not considered hardware-validated until these results are recorded.
 
 ## v2.1.9 installer metadata and compact frame
 
-- Select IPA offline; Rename IPA is labeled and changes only filename, no overwrite or managed-library rename. Check Apple Account opens Xcode and Team / Key selects a valid identity without collecting credentials. Sign a legitimate test IPA with explicit custom ID, version and build; original bytes unchanged, signed plist and device metadata match, custom ID replacement checks identity. Test conflicting clone/custom ID, malformed values, already-signed install, managed renewal and duplicate preservation of edits. On macOS test compact 328 × 760 default, short displays, dark/light, corner fit, rotation, fullscreen, mini mode and aspect-locked diagonal resizing; no cropping or toolbar overlap. Real device and account validation required.
+- Select IPA offline; Rename IPA is labeled and changes only filename, no overwrite or managed-library rename. Check Apple Accounts opens the native picker and Test Key verifies only the chosen identity. Sign a legitimate test IPA with explicit custom ID, version and build; original bytes unchanged, signed plist and device metadata match, custom ID replacement checks identity. Test conflicting clone/custom ID, malformed values, already-signed install, managed renewal and duplicate preservation of edits. On macOS test compact 328 × 760 default, short displays, dark/light, corner fit, rotation, fullscreen, mini mode and aspect-locked diagonal resizing; no cropping or toolbar overlap. Real device and account validation required.
 
 ## v2.1.10 hairline mirroring frame
 
@@ -292,3 +292,10 @@ A release is not considered hardware-validated until these results are recorded.
 - With a second device attached, remove the original target and leave the other device attached. Automatic recovery must not select it. Reconnect the original target; only it should resume. Explicit Reconnect still permits intentional reselection.
 - With the Mac awake and a noncritical enrolled app due, note its old expiry and create disposable test data. Close only the main window with background enabled. Require a later verified expiry in Renewal History, successful iPhone launch, and the same disposable data. Unchanged expiry is not a pass.
 - Check Profiles Now with no USB device, multiple devices, and one trusted device. Verify messages and last-check time; it must not request pairing, re-sign or reinstall anything.
+
+### 2.2.23 Apple Accounts preview (macOS, separate development account)
+
+- Full build only. Verify the client import check, then open Apple Accounts without a phone. Test cancel at credentials, verification, Team and certificate prompts. Check that credentials never enter diagnostics, history or process arguments.
+- Sign in with a trusted-device code. Pick a Team. Verify no certificate is created without confirmation. Check the session in Keychain and switch between two signing keys. Relaunch and confirm selection. Test Key must ask separately for a new key.
+- With a disposable app, test a new install and a renewal. Confirm no Xcode launch, no certificate revocation and no replacement App ID on renewal. Confirm profile contents and expiry on the iPhone. Try a second Team and verify renewal retains the original Team.
+- Sign out of one Team. Confirm the other session, keys and installed apps remain. Test expiry, offline errors, wrong Team and unchanged profile. Verify automatic renewal pauses and no automatic retry occurs after sign-in.

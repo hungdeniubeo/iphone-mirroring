@@ -1,3 +1,9 @@
+# 2.2.23
+
+- In-app Apple Accounts preview with trusted-device verification, Team selection, per-Team Keychain sessions, explicit certificate creation, sign-out and local key testing.
+- Request development profiles from Apple without starting Xcode from the packaged installer. Preserve exact signing keys for existing renewals and pause automatic attempts on account errors.
+- The new provider is experimental and depends on unofficial Apple services. Full builds bundle a pinned third-party client. Live sign-in and device testing are required before production use.
+
 # 2.2.22
 
 - Smart Renew checks Keychain and searches the home folder for missing signing backups and matching IPA files when needed. It reports incomplete searches and distinguishes Keychain errors from missing keys.

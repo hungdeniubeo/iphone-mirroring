@@ -29,7 +29,7 @@ Unimirror combines native HEVC playback, mouse and keyboard input, device shortc
 | ⌨️ | Device control | Mouse, keyboard, touch gestures and system shortcuts |
 | 📐 | Adaptive window | Proportional resizing, landscape switching and Mini Mode |
 | 🎬 | Capture | Device screenshots and HEVC screen recording with iPhone audio where supported |
-| 📦 | IPA Installer | Install signed IPAs or sign compatible archives using your own Xcode identity |
+| 📦 | IPA Installer | Install signed IPAs or sign compatible archives using a local Apple Development identity |
 | 📱 | App Manager | Inspect installed apps, profile expiry, renewal and supported device tools |
 | ⚡ | Performance | Smart Performance, Low Latency Mode and stream diagnostics |
 | 🔒 | Local-first | USB transport, opt-in text clipboard and local file storage |
@@ -47,7 +47,7 @@ Existing installations under the exact legacy filename are migrated to `Unimirro
 
 - Apple Silicon Mac; macOS 13+ deployment target (packaged builds tested by CI on macOS 15).
 - Compatible iPhone with the required CoreDevice display/HID services and developer disk image.
-- Xcode and a usable Apple Development identity only for local IPA signing; the packaged mirroring runtime is included.
+- Signing requires an Apple Development identity. New profiles require access to Apple services. The full build includes the experimental Apple Accounts client.
 
 > [!NOTE]
 > Device compatibility varies by iOS version. Releases are ad-hoc signed, not Apple-notarized. Review macOS Privacy & Security prompts before opening; do not disable Gatekeeper.
@@ -81,7 +81,7 @@ The viewer uses native compressed-video presentation and a separate acknowledged
 
 ## IPA management
 
-Use **Device → IPA Installer** to install an already-signed archive or sign an authorized, compatible IPA using your own Apple Account and Xcode development identity. Personal Team profiles typically expire after seven days.
+Use **Device → IPA Installer** to install an already-signed archive or sign an authorized, compatible IPA using your Apple Development identity. **Apple Accounts…** supports sign-in, Team selection and sign-out. The experimental login uses a third-party client and unofficial Apple services. Review [account setup](docs/USER_GUIDE.md#apple-accounts-preview) before use. Personal Team profiles typically expire after seven days.
 
 **App Manager** provides installed-app search, profile expiry, eligible renewal, saved IPA management and supported device diagnostics. Choose the 24/48/72-hour Auto Renew window and view Renewal History from the Device menu. Enable Auto Renew separately for each eligible app.
 

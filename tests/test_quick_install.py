@@ -132,6 +132,8 @@ class QuickIdentity(unittest.TestCase):
         mock_x509=types.SimpleNamespace(load_der_x509_certificate=lambda _:cert)
         modules={'cryptography':types.SimpleNamespace(x509=mock_x509),'cryptography.x509':mock_x509,'cryptography.x509.oid':types.SimpleNamespace(NameOID=types.SimpleNamespace(ORGANIZATIONAL_UNIT_NAME='OU'))}
         with patch.dict(sys.modules,modules):
+            all_keys=dt.certificate_teams(identities,pem+b'\n'+pem,all_identities=True)
+            self.assertEqual([x['identity'] for x in all_keys],sorted(fingerprints))
             self.assertEqual(dt.certificate_teams(identities,pem,preferred)[0]['identity'],preferred)
             self.assertEqual(dt.certificate_teams(identities,pem)[0]['identity'],min(fingerprints))
             self.assertEqual(dt.certificate_teams(identities,pem,'A'*40)[0]['identity'],min(fingerprints))

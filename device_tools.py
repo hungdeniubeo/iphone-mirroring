@@ -2,13 +2,14 @@
 # requires-python = ">=3.13,<3.14"
 # dependencies = ["pymobiledevice3==11.64.0"]
 # ///
-"""Local device/IPA operations. Local Apple Development signing; no account passwords or cloud uploads.
+"""Local device/IPA operations. Apple account credentials are accepted only through a dedicated login pipe.
 The iOS installation service remains the authority on signatures and provisioning.
 """
 from __future__ import annotations
 
 import argparse
 from collections import deque
+from contextvars import ContextVar
 import time
 import asyncio
 import base64
@@ -77,9 +78,13 @@ class XcodeSDKUnavailable(DeviceError):
     code = 'xcode_sdk_unavailable'
 
 
+class AccountOperationFailed(DeviceError):
+    code='account_operation_failed'
+
+
 # These errors describe a rejected Apple provisioning request, not a
 # device installation failure. Retrying the same request cannot fix them.
-PROVISIONING_BLOCKERS = (XcodeAccountRequired, BundleIDUnavailable, AppIDLimitReached,
+PROVISIONING_BLOCKERS = (AccountOperationFailed, XcodeAccountRequired, BundleIDUnavailable, AppIDLimitReached,
     XcodeSetupRequired, XcodeCoreDeviceUnavailable, XcodeDestinationUnavailable, XcodeSDKUnavailable)
 
 
@@ -323,7 +328,7 @@ def select_signing_identity(output, authorized, preferred=None):
     matches = set(re.findall(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"(?:Apple Development|iPhone Developer):', output, flags=re.MULTILINE))
     matches = sorted({m.upper() for m in matches} & authorized)
     if not matches:
-        raise DeviceError('No matching Apple Development identity with a private key was found in Keychain. Sign in to Xcode and create or import the certificate for this profile.')
+        raise DeviceError('No matching Apple Development identity with a private key was found in Keychain. Open Apple Accounts and create or import the certificate for this profile.')
     return preferred if preferred in matches else matches[0]
 
 
@@ -767,7 +772,7 @@ def quick_requested_bundle(args):
     return quick_target_bundle(args.bundle,args.team,getattr(args,'clone',None),getattr(args,'new_bundle',None))
 
 
-def certificate_teams(identities, pem_data, preferred=None):
+def certificate_teams(identities, pem_data, preferred=None, *, all_identities=False):
     from cryptography import x509
     from cryptography.x509.oid import NameOID
     import ssl
@@ -784,6 +789,9 @@ def certificate_teams(identities, pem_data, preferred=None):
             if len(units) != 1 or not TEAM_ID.fullmatch(units[0].value):
                 continue
             team = units[0].value
+            if all_identities:
+                teams[(team,fingerprint)] = dict(id=team,name=valid[fingerprint][:180],identity=fingerprint)
+                continue
             if (team not in teams or fingerprint == preferred
                     or (teams[team]['identity'] != preferred and fingerprint < teams[team]['identity'])):
                 teams[team] = dict(id=team, name=valid[fingerprint][:180], identity=fingerprint)
@@ -792,14 +800,14 @@ def certificate_teams(identities, pem_data, preferred=None):
     return [teams[key] for key in sorted(teams)]
 
 
-async def signing_teams(preferred=None):
+async def signing_teams(preferred=None, *, all_identities=False):
     if sys.platform != 'darwin':
         raise DeviceError('Quick Install requires macOS and Apple Development signing.')
     identities = (await apple_tool(SECURITY, 'find-identity', '-v', '-p', 'codesigning')).decode('utf-8', errors='replace')
     if not IDENTITY_RE.search(identities):
         return []
     certs = await apple_tool(SECURITY, 'find-certificate', '-a', '-p')
-    return certificate_teams(identities, certs, preferred)
+    return certificate_teams(identities, certs, preferred, all_identities=all_identities)
 
 
 async def signing_probe(identity):
@@ -1123,6 +1131,211 @@ async def fresh_profile_request(work,bundle,serial,old,home=None):
         os.close(lock_fd)
 
 
+# The native installer uses direct Apple provisioning. Legacy standalone CLI
+# callers can still use the Xcode provider. Never switch providers on a failure.
+DIRECT_ACCOUNT = ContextVar('direct_account',default=False)
+ACCOUNT_SERVICE='local.iphonemirror.unified.developer-session.v1'
+
+
+class AccountSessionRequired(XcodeAccountRequired):
+    code='apple_account_required'
+
+
+class AccountCanceled(Exception):
+    pass
+
+
+def account_prompt(stage,options=None):
+    """Only the explicit login action can read its dedicated anonymous pipe."""
+    emit('account-prompt',code=stage,options=options or [])
+    raw=sys.stdin.buffer.readline(8193)
+    if len(raw)>8192 or not raw.endswith(b'\n'):raise AccountCanceled()
+    reply=json.loads(raw)
+    if reply is None:raise AccountCanceled()
+    if not isinstance(reply,list) or not all(isinstance(x,str) for x in reply):
+        raise AccountCanceled()
+    return reply
+
+
+def account_selection(stage,options):
+    response=account_prompt(stage,options)
+    if len(response)!=1 or response[0] not in [str(i) for i in range(len(options))]:
+        raise AccountCanceled()
+    return int(response[0])
+
+
+def account_store():
+    # A dedicated service and Team-based item names isolate these sessions
+    # from other clients. The helper is a single-operation process.
+    from sideload import keychain
+    keychain.SERVICE_SESSION=ACCOUNT_SERVICE
+    keychain._SESSION_LABEL='Unimirror Apple Developer session'
+    return keychain.KeychainStore()
+
+
+def account_client(session=None):
+    from sideload.apple.anisette import AnisetteProvider
+    from sideload.apple.auth import GrandSlamClient
+    from sideload.apple.developer import DeveloperServiceClient
+    provider=AnisetteProvider()
+    if session is None:
+        client=GrandSlamClient(provider)
+        client.http.trust_env=False
+        return client
+    return DeveloperServiceClient(session,provider)
+
+
+def account_error(exc,login=False):
+    # SDK exceptions can include server responses or identifiers. Never echo
+    # them to operation history, clipboard, error panels or subprocess output.
+    kind=type(exc).__name__
+    if kind=='AppIDQuotaExceededError':return AppIDLimitReached('Apple declined a new App ID because the account reached its limit.')
+    if kind=='BundleIdentifierUnavailableError':return BundleIDUnavailable('Apple declined this Bundle ID for the selected Team.')
+    if kind in ('AuthError','SessionExpiredError') and not login:
+        return AccountSessionRequired('Sign in again to the original Team in Apple Accounts.')
+    messages={
+        'AnisetteError':'Local Apple authentication services are unavailable on this Mac.',
+        'TwoFactorError':'Apple could not verify the code. Check your trusted device and try again.',
+        'AuthError':'Apple did not complete sign-in. Check the account and any Apple security prompts.',
+        'SessionExpiredError':'The Apple session expired. Please sign in again.',
+        'InvalidCertificateRequestError':'Apple declined the certificate request. No existing certificate was revoked.',
+        'AccountLimitError':'Apple declined the request because the account reached a limit.',
+        'KeychainError':'Keychain could not save or read the item. Check Keychain access and rescan before retrying.',
+        'ModuleNotFoundError':'This build lacks the Apple Account client. Use a full Unimirror build.',
+        'DeveloperAPIError':'Apple Developer services rejected the request. Check Team access, agreements and limits.',
+    }
+    return AccountOperationFailed(messages.get(kind,'Apple Account operation failed. Check your connection and Keychain, then check the account again.'))
+
+
+def account_code():
+    answer=account_prompt('verification')
+    if len(answer)!=1 or not re.fullmatch(r'[0-9]{6}',answer[0]):
+        raise AccountCanceled()
+    return answer[0]
+
+
+def create_account_identity(client,team,store):
+    from sideload.signing import csr
+    from sideload.config import AppPaths
+    from sideload.cli import _package_p12
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+    from cryptography.hazmat.primitives.serialization import Encoding
+    key=csr.generate_private_key()
+    name=csr.make_machine_name()
+    issued=client.create_development_certificate(csr.create_csr(key,name),name,team)
+    cert=x509.load_pem_x509_certificate(issued.certificate_pem)
+    units=cert.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)
+    if len(units)!=1 or units[0].value!=team.identifier:
+        raise AccountOperationFailed('The issued certificate belongs to a different Team.')
+    with tempfile.TemporaryDirectory(prefix='unimirror-enroll-') as tmp:
+        root=Path(tmp)
+        paths=AppPaths(root,root/'accounts',root/'installs',root/'logs',root/'cache')
+        archive,secret=_package_p12(issued.certificate_pem,key,paths)
+        try:
+            store.import_identity(str(archive),secret,team.identifier)
+        finally:
+            archive.unlink(missing_ok=True)
+    return hashlib.sha1(cert.public_bytes(Encoding.DER)).hexdigest().upper()
+
+
+def active_session(session):
+    return session is not None and session.token_expiry>datetime.now(timezone.utc)
+
+
+async def account_action(args):
+    try:
+        store=account_store()
+        if args.action=='account-logout':
+            if not TEAM_ID.fullmatch(args.team or ''):raise AccountCanceled()
+            store.delete_session(args.team)
+            return
+        auth=account_client()
+        entry=account_prompt('credentials')
+        if len(entry)!=2 or not entry[0].strip() or not entry[1]:raise AccountCanceled()
+        emit('progress',text='Signing in with Apple…')
+        try:
+            session=auth.authenticate(entry[0].strip(),entry[1],account_code)
+        finally:
+            entry.clear()
+        if not active_session(session):raise AccountSessionRequired('Apple did not return an active session.')
+        client=account_client(session)
+        teams=[t for t in client.fetch_teams() if TEAM_ID.fullmatch(t.identifier)]
+        if not teams:raise AccountOperationFailed('No developer Team available. Check your Apple Developer agreements.')
+        labels=[f'{text_value(t.name)} · {t.identifier}'+(' · Personal' if t.is_free else '') for t in teams]
+        team=teams[account_selection('team',labels)]
+        local=[r for r in await signing_teams(all_identities=True) if r['id']==team.identifier]
+        if local:
+            labels=[r['name']+' · '+r['identity'][-8:] for r in local]
+            chosen=local[account_selection('identity',labels)] if len(local)>1 else local[0]
+        else:
+            account_selection('create',[team.identifier])
+            emit('progress',text='Requesting an Apple Development certificate…')
+            fingerprint=create_account_identity(client,team,store)
+            chosen=next((r for r in await signing_teams(fingerprint)
+                         if r['id']==team.identifier and r['identity']==fingerprint),None)
+            if not chosen:raise AccountOperationFailed('Certificate issued but not available for signing. Check Keychain before requesting another.')
+        store.save_session(team.identifier,session)
+        saved=store.load_session(team.identifier)
+        if not active_session(saved) or saved.dsid!=session.dsid or saved.gs_token!=session.gs_token:
+            raise AccountOperationFailed('Keychain did not confirm the saved Team session. Check access before retrying.')
+        emit('teams',teams=[chosen])
+    except AccountCanceled:
+        emit('account-canceled')
+    except (AccountOperationFailed,AccountSessionRequired):
+        raise
+    except Exception as exc:
+        raise account_error(exc,login=True) from None
+
+
+def direct_profile_data(bundle,team_id,serial,renewing):
+    if not TEAM_ID.fullmatch(team_id) or not DEVICE_ID.fullmatch(serial):
+        raise AccountOperationFailed('Invalid Apple Team or connected device.')
+    validate_bundle_id(bundle)
+    try:
+        session=account_store().load_session(team_id)
+        if not active_session(session):
+            raise AccountSessionRequired('Open Apple Accounts and sign in to the original Team '+team_id+'.')
+        client=account_client(session)
+        team=next((t for t in client.fetch_teams() if t.identifier==team_id),None)
+        if team is None:raise AccountSessionRequired('This account cannot use the original Team '+team_id+'.')
+        app=next((a for a in client.fetch_app_ids(team) if a.bundle_identifier==bundle),None)
+        if renewing and not app:
+            raise AccountOperationFailed('The original App ID is unavailable. No new ID was requested.')
+        if not any(normalized_device_id(d.identifier)==normalized_device_id(serial) for d in client.fetch_devices(team)):
+            if renewing:raise AccountOperationFailed('The original Team does not list this iPhone. Check device registration.')
+            device=client.register_device('Unimirror iPhone',serial,team)
+            if normalized_device_id(device.identifier)!=normalized_device_id(serial):
+                raise AccountOperationFailed('Apple did not confirm the selected iPhone.')
+        if app is None:
+            app=client.add_app_id('Unimirror '+hashlib.sha256(bundle.encode()).hexdigest()[:16],bundle,team)
+        if app.bundle_identifier!=bundle:raise AccountOperationFailed('Apple returned a different Bundle ID.')
+        profile=client.fetch_provisioning_profile(app,team)
+        if profile.team_identifier!=team_id or not 0<len(profile.data)<=MAX_PROFILE:
+            raise AccountOperationFailed('Apple did not issue a usable profile for the requested Team.')
+        return profile.data
+    except (AccountOperationFailed,AccountSessionRequired):
+        raise
+    except Exception as exc:
+        raise account_error(exc) from None
+
+
+async def direct_profile(work,bundle,team,serial,preferred,newer_than,compatible):
+    emit('progress',text='Requesting an Apple development profile for Team '+team+'…')
+    data=direct_profile_data(bundle,team,serial,newer_than is not None)
+    path=Path(work)/('account-'+uuid.uuid4().hex+'.mobileprovision')
+    with path.open('xb') as out:out.write(data)
+    value=plistlib.loads(await apple_tool(SECURITY,'cms','-D','-i',path))
+    _,actual_team,_,certs=signing_profile(value,bundle,serial)
+    if actual_team!=team or (preferred and preferred not in certs):
+        raise AccountOperationFailed('The Apple profile is incompatible with the selected Team or key. Nothing was installed.')
+    if newer_than is not None and profile_date(value).timestamp()<=newer_than:
+        raise ProfileNotExtended('Apple has not issued a newer profile yet. The installed app was left unchanged.')
+    if compatible and not compatible(value):
+        raise AccountOperationFailed('The Apple profile is incompatible with the installed app. Nothing was installed.')
+    return path
+
+
 async def get_quick_profile(work, bundle, team, serial, preferred=None, newer_than=None, compatible=None,
                             repair=False, cached_only=False, renewal_base=None):
     if not any(t['id'] == team for t in await signing_teams(preferred)):
@@ -1131,13 +1344,15 @@ async def get_quick_profile(work, bundle, team, serial, preferred=None, newer_th
         return await matching_cached_profile(bundle,team,serial,preferred=preferred,newer_than=newer_than,compatible=compatible)
     cached=await find_cached()
     if cached is not None:
-        emit('progress',text='Using a matching, unexpired Xcode profile…')
+        emit('progress',text='Using a matching, unexpired local profile…')
         return cached
     if compatible is not None and newer_than is not None:
         cached=await cached_archive_profile(work,bundle,compatible)
         if cached is not None:return cached
     if cached_only:
         raise DeviceError('No newer compatible profile is in the local cache. Re-signing the IPA would still need one from Apple.')
+    if DIRECT_ACCOUNT.get():
+        return await direct_profile(work,bundle,team,serial,preferred,newer_than,compatible)
     if repair:
         repair_misplaced_ipas()
     emit('progress',text='Requesting a development profile through Xcode…')
@@ -1518,7 +1733,7 @@ async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, r
             raise DeviceError('Could not decode the provisioning profile.') from exc
         identifier, team, grants, certificates = signing_profile(profile, new_bundle, serial)
         if required_team is not None and team != required_team:
-            raise DeviceError('Xcode returned a profile for another development team. No IPA was signed.')
+            raise DeviceError('Apple returned a profile for another development team. No IPA was signed.')
         identities = (await apple_tool(SECURITY, 'find-identity', '-v', '-p', 'codesigning')).decode('utf-8', errors='replace')
         identity = select_signing_identity(identities, certificates, preferred_identity)
         renew_after = getattr(args, 'renew_after', None)
@@ -1526,7 +1741,7 @@ async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, r
             expiry = profile['ExpirationDate']
             expiry = expiry.replace(tzinfo=timezone.utc) if expiry.tzinfo is None else expiry.astimezone(timezone.utc)
             if expiry.timestamp() <= renew_after:
-                raise DeviceError('Xcode did not return a newer profile. Nothing was installed. Try again closer to expiration.')
+                raise DeviceError('Apple did not return a newer profile. Nothing was installed. Try again closer to expiration.')
             if identity != preferred_identity or identifier != getattr(args, 'renew_identifier', None):
                 raise DeviceError('Renewal requires the original signing identity and application identifier. Nothing was installed.')
         recovery_validator=getattr(args,'recovery_validator',None)
@@ -2271,7 +2486,7 @@ def validate_profile_replacement(old,new,bundle,serial,metadata=None):
     if old_grants!=new_grants:
         raise DeviceError('New profile changes the original authorized capabilities. No profile was installed.')
     if profile_date(new)<=profile_date(old):
-        raise DeviceError('Apple/Xcode has not issued a newer profile yet. Try again closer to expiration.')
+        raise DeviceError('Apple has not issued a newer profile yet. Try again closer to expiration.')
     if not isinstance(new.get('UUID'),str) or not re.fullmatch(r'[0-9a-fA-F-]{36}',new['UUID']) or new['UUID']==old.get('UUID'):
         raise DeviceError('Replacement profile has no distinct valid UUID.')
 
@@ -3020,7 +3235,7 @@ async def renew_linked_ipa(args,serial,list_devices,connect,proxy_type,progress)
         raise DeviceError('Linked IPA or installed signing identity changed. Link the installed version again.')
     signer=next((r for r in await signing_teams(old_identity) if r['id']==team),None)
     if signer is None:
-        raise DeviceError('No Apple Development private key for the original Apple Team '+team+'. Sign into the original account in Xcode or import its certificate and private key (.p12). Linking an IPA alone cannot provide a key.')
+        raise DeviceError('No Apple Development private key for the original Apple Team '+team+'. Sign in to the original Team in Apple Accounts or import its certificate and private key (.p12). Linking an IPA alone cannot provide a key.')
     identity=signer['identity']
     cutoff=profile_date(old).timestamp()
     compatible=lambda p:linked_profile_compatible(p,old,bundle,serial,identity)
@@ -3877,7 +4092,7 @@ def smart_sign_report(source,serial,raw,profiles,identities,teams,developer_mode
                 raise DeviceError('For an external app, select the exact installed version/build. External newer-version updates are not supported.')
             linked_entitlements(bundle,meta,old,profiles,serial,source['bundleID'])
             if team not in available_teams:
-                raise DeviceError('Original Apple Team '+team+' has no usable local development private key. Sign into that Team in Xcode or import its own certificate/private key (.p12). IPA alone cannot supply a key.')
+                raise DeviceError('Original Apple Team '+team+' has no usable local development private key. Sign in to that Team in Apple Accounts or import its own certificate/private key (.p12). IPA alone cannot supply a key.')
             linked=linked_ipa_entry(serial,bundle)
             if linked:
                 try:
@@ -3902,7 +4117,7 @@ def smart_sign_report(source,serial,raw,profiles,identities,teams,developer_mode
             + (f'{known_signed} development-profile apps detected; the free-device limit may already be reached.' if known_signed>=3 else 'Apple confirms available capacity only during provisioning/installation.'))
     else:
         add('blocked','Set up Apple Development signing',
-            'No usable Apple Development private key was found. Sign in through Xcode and create or import a key. Existing app renewal requires its original Team.')
+            'No usable Apple Development private key was found. Open Apple Accounts and create or import a key. Existing app renewal requires its original Team.')
     priority={'update':0,'profile':1,'cached':2,'linked':3,'link':4,'phone':5,'blocked':6,'new':7}
     # When there is no identified installed match, a new installation is the
     # recommendation; otherwise never default to a separate copy over a blocker.
@@ -4184,11 +4399,15 @@ async def read_smart_renewal(args,serial,connect,proxy_type):
 
 
 async def run_action(args):
+    if args.action in ('account-login','account-logout'):
+        await account_action(args)
+        return
+    DIRECT_ACCOUNT.set(bool(getattr(args,'apple_account',False)))
     if args.action == 'inspect':
         emit('ipa', ipa=inspect_ipa(args.path))
         return
     if args.action == 'teams':
-        emit('teams', teams=await signing_teams(getattr(args, 'preferred_identity', None)))
+        emit('teams', teams=await signing_teams(getattr(args, 'preferred_identity', None),all_identities=True))
         return
     if args.action == 'authorize-signing':
         await authorize_signing(args.team, args.preferred_identity)
@@ -4223,6 +4442,9 @@ async def run_action(args):
                 lines.append('Developer Mode: '+('enabled' if state is True else 'disabled' if state is False else 'not reported'))
         except Exception:
             lines.append('USB pairing: unlock and trust the iPhone, then refresh')
+        if DIRECT_ACCOUNT.get():
+            lines.append('Open Apple Accounts to sign in or check a Team. This check does not register a device or request a profile.')
+            emit('doctor',text='\n'.join(lines));return
         try:
             with tempfile.TemporaryDirectory(prefix='unimirror-doctor-') as tmp:
                 project=make_provision_project(tmp)
@@ -4353,6 +4575,7 @@ async def run_action(args):
 async def with_parent(args):
     task = asyncio.create_task(run_action(args))
     limit = 2400 * min(32, max(1, len(getattr(args, 'renew_bundle', []) or []))) if args.action == 'renew-all' else (2400 * min(32,max(1,len(getattr(args,'update_target',[]) or []))) if args.action=='update-apps' else 2400 if args.action in ('quick-install', 'renew','renew-linked','duplicate','rename-app') else (1800 if args.action in ('install', 'sign','link-ipa','file-download','file-upload','backup','restore','crash-list','crash-export') else 120))
+    if args.action=='account-login':limit=600
     deadline = asyncio.get_running_loop().time() + limit
     try:
         while not task.done():
@@ -4379,6 +4602,8 @@ def describe_error(exc, action):
     every installation failure is signing-related or retry a mutation.
     """
     kind = type(exc).__name__
+    if action in ('account-login','account-logout') and not isinstance(exc,(AccountOperationFailed,AccountSessionRequired)):
+        return 'Apple Account operation could not complete. Check your connection and Keychain.'
     if isinstance(exc, DeviceError):
         return str(exc)[:4000]
     # Exception messages are shown locally only; never include the environment,
@@ -4420,7 +4645,7 @@ def describe_error(exc, action):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'smart-sign', 'smart-renew', 'signing-doctor', 'quick-install', 'authorize-signing', 'renew', 'renew-all', 'link-ipa', 'renew-linked', 'refresh-iphone', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'rename-app', 'update-apps', 'review-update', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export'])
+    parser.add_argument('action', choices=['account-login','account-logout','check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'smart-sign', 'smart-renew', 'signing-doctor', 'quick-install', 'authorize-signing', 'renew', 'renew-all', 'link-ipa', 'renew-linked', 'refresh-iphone', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'rename-app', 'update-apps', 'review-update', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export'])
     parser.add_argument('--phone-route',choices=('shortcut','sidestore'))
     parser.add_argument('--path')
     parser.add_argument('--device')
@@ -4458,6 +4683,7 @@ def main(argv=None):
     parser.add_argument('--renew-bundle', action='append', default=[])
     parser.add_argument('--developer', action='store_true')
     parser.add_argument('--streaming', action='store_true')
+    parser.add_argument('--apple-account',action='store_true')
     parser.add_argument('--parent', type=int, default=0)
     args = parser.parse_args(argv)
     try:

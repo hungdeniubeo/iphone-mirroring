@@ -1,6 +1,7 @@
 import Foundation
 #if !MIRROR_PORTABLE_TESTS
 import AppKit
+import Darwin
 import CryptoKit
 #endif
 
@@ -236,7 +237,7 @@ struct RenewalHistoryStore {
     }
     static func failureDetail(_ code:String?)->String {
         switch code {
-        case "xcode_account_required":return "Sign in to the original Apple Account in Xcode, then renew manually."
+        case "apple_account_required","xcode_account_required":return "Sign in to the original Team in Apple Accounts, then renew manually."
         case "xcode_coredevice_unavailable","xcode_destination_unavailable","xcode_setup_required","xcode_sdk_unavailable":
             return "Check Xcode and the connected iPhone in Signing Doctor before retrying."
         case "profile_not_extended":return "Apple did not issue a newer profile; retry manually when appropriate."
@@ -255,7 +256,7 @@ struct RenewalHistoryStore {
     }
     static func shortNextStep(_ code:String?)->String {
         switch code {
-        case "xcode_account_required":return "Sign in to Xcode"
+        case "apple_account_required","xcode_account_required":return "Sign in to Apple Accounts"
         case "xcode_coredevice_unavailable","xcode_destination_unavailable","xcode_setup_required","xcode_sdk_unavailable":return "Open Signing Doctor"
         case "profile_not_extended":return "Expiry unchanged"
         case "profile_folder_repair_required":return "Review profiles"
@@ -446,8 +447,56 @@ private struct ManagerIPA: Decodable {
     var extensions:[IPAExtension]? = nil
 }
 
-private struct ManagerTeam: Decodable {
+struct ManagerTeam: Decodable,Equatable {
     let id:String, name:String, identity:String
+    var displayName:String {
+        let raw=name.components(separatedBy:": ").dropFirst().joined(separator:": ")
+        return raw.isEmpty ? name : raw
+    }
+    var caption:String {displayName+" · "+id+" · "+String(identity.suffix(8))}
+}
+
+// The selected certificate is distinct from a successful signing-access test.
+// A disappeared key must never cause an unattended switch to another Team.
+struct SigningChoice {
+    let defaults:UserDefaults
+    init(defaults:UserDefaults){self.defaults=defaults}
+    private let teamKey="iPhoneMirror.quickSigningTeam.v1"
+    private let selectedKey="Unimirror.selectedIdentity.v1"
+    private let testedKey="iPhoneMirror.signingTestIdentity.v1"
+    private let displayKey="Unimirror.signingDisplayName.v1"
+    private let accountsKey="Unimirror.accountTeams.v1"
+    var team:String? {defaults.string(forKey:teamKey)}
+    var identity:String? {defaults.string(forKey:selectedKey) ?? defaults.string(forKey:testedKey)}
+    var linked:[String] {defaults.stringArray(forKey:accountsKey) ?? []}
+    func selected(_ rows:[ManagerTeam])->ManagerTeam? {
+        rows.first{$0.id==team && $0.identity==identity}
+    }
+    func automatic(_ rows:[ManagerTeam])->ManagerTeam? {
+        if team==nil && identity==nil && rows.count==1 {return rows.first}
+        return selected(rows)
+    }
+    func needsTest(_ row:ManagerTeam)->Bool {
+        row.id != team || row.identity != defaults.string(forKey:testedKey)
+    }
+    func select(_ row:ManagerTeam,connected:Bool=false,tested:Bool=false){
+        if needsTest(row){invalidateTest()}
+        defaults.set(row.id,forKey:teamKey)
+        defaults.set(row.identity,forKey:selectedKey)
+        defaults.set(row.displayName,forKey:displayKey)
+        if connected {defaults.set(Array(Set(linked+[row.id])).sorted(),forKey:accountsKey)}
+        if tested {defaults.set(row.identity,forKey:testedKey)}
+    }
+    func invalidateTest(){defaults.removeObject(forKey:testedKey)}
+    func forget(_ id:String){
+        defaults.set(linked.filter{$0 != id},forKey:accountsKey)
+        if team==id {for key in [teamKey,selectedKey,testedKey,displayKey]{defaults.removeObject(forKey:key)}}
+    }
+    func label(_ rows:[ManagerTeam])->String {
+        guard let id=team else{return "Sign in or select a local signing key"}
+        let name=selected(rows)?.displayName ?? defaults.string(forKey:displayKey) ?? "Apple Development"
+        return name+" · "+id
+    }
 }
 private struct ManagerProcess:Decodable {let pid:Int,name:String,cpu:Double?,memory:Int64?}
 private struct ManagerPerformance:Decodable {let deviceID:String,processes:[ManagerProcess]}
@@ -458,6 +507,8 @@ struct ManagerFailureHelp {
     let title:String, guidance:String
     var editBundle=false
     static func resolve(action:String,message:String,code:String?)->ManagerFailureHelp? {
+        if code=="apple_account_required" {return .init(title:"Sign in to Apple Accounts",guidance:"Use the original Apple Team. After signing in, review the app and try again.")}
+        if code=="account_operation_failed" {return .init(title:"Apple Account needs attention",guidance:"No automatic retry or certificate revocation was requested.")}
         if code=="phone_refresh_unverified" {
             return .init(title:"Check LiveContainer on iPhone",guidance:"Open SideStore → My Apps and check for a VPN or signing error. In App Manager, use Reload List to check the expiry before trying again.")
         }
@@ -502,7 +553,7 @@ struct ManagerFailureHelp {
             return .init(title:"Signing identity mismatch",guidance:"The installed app and the selected signing information do not match or cannot be verified. Use the original Apple Team, compatible certificate and exact installed Bundle ID. Do not uninstall the app to bypass this check.")
         }
         if has("private key","valid keychain identity","no matching apple development identity","signing access test failed","errsecinternalcomponent") {
-            return .init(title:"Signing key unavailable",guidance:"Open Signing Setup. Check Xcode → Settings → Accounts and the Apple Development certificate with its private key in Keychain. Unlock Keychain if needed. Do not revoke certificates just to retry.")
+            return .init(title:"Signing key unavailable",guidance:"Open Apple Accounts. Check the selected Team and the Apple Development certificate with its private key in Keychain. Unlock Keychain if needed. Do not revoke certificates just to retry.")
         }
         if has("maximum number of apps","maximum number of installed apps","maximum number of free developer apps","maximum number of applications","0xe8008029") {
             return .init(title:"Device app limit reached",guidance:"iOS reports an installed-app limit for development signing. Renew or update the intended existing app rather than creating another copy. Review the signing account's limits before removing any app; removing an app may delete its data.")
@@ -599,6 +650,7 @@ struct SmartRenewalReport:Decodable {
 }
 
 private struct ManagerEvent: Decodable {
+    let options:[String]?
     let smartRenewal:SmartRenewalReport?
     let smartSign:SmartSignReport?
     let event:String
@@ -1077,7 +1129,7 @@ private struct ManagerEvent: Decodable {
     private let storageLabel=NSTextField(labelWithString:"—")
     private let modeLabel=NSTextField(labelWithString:"—")
     private let ipaLabel=NSTextField(labelWithString:"Drop an IPA here")
-    private let ipaDetail=NSTextField(labelWithString:"Drop an IPA to sign and install. Set up a free Xcode account once.")
+    private let ipaDetail=NSTextField(labelWithString:"Drop an IPA to sign and install. Sign in or choose a signing key below.")
     private let managerStatus=NSTextField(labelWithString:"Ready"),installerStatus=NSTextField(labelWithString:"Ready")
     private let managerProgress=NSProgressIndicator(),installerProgress=NSProgressIndicator()
     private var status:NSTextField {installerMode ? installerStatus:managerStatus}
@@ -1087,7 +1139,7 @@ private struct ManagerEvent: Decodable {
     private let drop=IPADropArea(frame:NSRect(x:20,y:350,width:520,height:110))
     private let appInfoCard=ManagerCard(frame:NSRect(x:20,y:234,width:224,height:180))
     private let selectedName=NSTextField(labelWithString:"Select an app"),selectedBundle=NSTextField(labelWithString:"Bundle ID —"),selectedVersion=NSTextField(labelWithString:"Version —"),selectedArchive=NSTextField(labelWithString:"Renewal —")
-    private let installerDevice=NSTextField(labelWithString:"No iPhone connected"),installerTeam=NSTextField(labelWithString:"Set up Xcode signing")
+    private let installerDevice=NSTextField(labelWithString:"No iPhone connected"),installerTeam=NSTextField(labelWithString:"Choose an Apple Account")
     private let displayNameField=NSTextField(string:""),bundleField=NSTextField(string:""),versionField=NSTextField(string:""),buildField=NSTextField(string:"")
     private var accountButton:NSButton!, resetBundleButton:NSButton!
     private let updateHint=NSTextField(labelWithString:"Blank fields keep defaults. Changes apply only to a newly signed copy.")
@@ -1111,8 +1163,8 @@ private struct ManagerEvent: Decodable {
     private var developerPackage=true, preparedForManualInstall=false
     private var chooseButton:NSButton!, quickButton:NSButton!, setupButton:NSButton!, advancedButton:NSButton!, removeButton:NSButton!, refreshButton:NSButton!, doneButton:NSButton!
     private var teams=[ManagerTeam]()
-    private let teamPreference="iPhoneMirror.quickSigningTeam.v1"
-    private let signingTestPreference="iPhoneMirror.signingTestIdentity.v1"
+    private let signingChoice=SigningChoice(defaults:.standard)
+    private var accountCanceled=false
     private var canChangeIPA:Bool {!busy && device != nil && ipa != nil && ipaURL != nil}
     private var lastFailure:(action:String,message:String,code:String?)?
     private var doctorReport="",operationHistory=[String]()
@@ -1277,13 +1329,13 @@ private struct ManagerEvent: Decodable {
         let target=ManagerCard(frame:NSRect(x:18,y:301,width:564,height:109));root.addSubview(target)
         _ = caption("IPHONE · USB",NSRect(x:14,y:86,width:280,height:15),in:target)
         label(installerDevice,NSRect(x:14,y:63,width:378,height:20),13,weight:.medium);target.addSubview(installerDevice)
-        _ = caption("APPLE ACCOUNT · XCODE",NSRect(x:14,y:40,width:360,height:14),in:target)
+        _ = caption("APPLE ACCOUNT · SIGNING KEY",NSRect(x:14,y:40,width:360,height:14),in:target)
         label(installerTeam,NSRect(x:14,y:18,width:378,height:19),12,weight:.medium);target.addSubview(installerTeam)
         installerRefresh=button("Refresh",NSRect(x:400,y:70,width:148,height:26),#selector(refreshAction(_:)),icon:"arrow.clockwise")
-        accountButton=button("Apple Account…",NSRect(x:400,y:39,width:148,height:26),#selector(openAppleAccount(_:)),icon:"person.crop.circle")
-        setupButton=button("Team / Key…",NSRect(x:400,y:8,width:148,height:26),#selector(setupSigning(_:)),icon:"key")
-        accountButton.toolTip="Open Xcode to sign in to your Apple Account or complete 2FA. Credentials stay with Apple."
-        setupButton.toolTip="Choose your Xcode development team and test signing-key access"
+        accountButton=button("Apple Accounts…",NSRect(x:400,y:39,width:148,height:26),#selector(openAppleAccount(_:)),icon:"person.crop.circle")
+        setupButton=button("Test Key…",NSRect(x:400,y:8,width:148,height:26),#selector(setupSigning(_:)),icon:"key")
+        accountButton.toolTip="Sign in, switch signing identities or remove a saved session."
+        setupButton.toolTip="Test signing access with the selected key without installing an app"
         for v in [installerRefresh!,accountButton!,setupButton!] {target.addSubview(v)}
 
         let options=ManagerCard(frame:NSRect(x:18,y:91,width:564,height:200));root.addSubview(options)
@@ -1325,10 +1377,108 @@ private struct ManagerEvent: Decodable {
         for v in [advancedButton!,installerErrorButton!,quickButton!,installerDone!] {root.addSubview(v)}
     }
     @objc private func openAppleAccount(_ sender:Any?){
-        guard !busy else{return}
-        if let url=NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.apple.dt.Xcode"),NSWorkspace.shared.open(url) {
-            status.stringValue="Xcode → Settings → Accounts";status.toolTip="Sign in or complete 2FA in Xcode. Return here to select Team / Key."
-        }else if let url=URL(string:"https://developer.apple.com/xcode/"){NSWorkspace.shared.open(url)}
+        withSigningTeam(force:true){[weak self] team in
+            guard let self=self else{return}
+            self.signingChoice.select(team)
+            self.smartSignReport=nil
+            self.status.stringValue="Selected Team "+team.id+" for new installs"
+            self.syncControls()
+        }
+    }
+    private func signInAccount(){
+        accountCanceled=false
+        run("account-login",arguments:[]){[weak self] ok in
+            guard let self=self,ok else{return}
+            if self.accountCanceled {self.status.stringValue="Sign-in canceled";return}
+            guard self.teams.count==1,let row=self.teams.first else{return}
+            self.signingChoice.select(row,connected:true)
+            self.smartSignReport=nil
+            self.status.stringValue="Signed in · Team "+row.id
+            self.status.toolTip="New installs use this Team. Renewals keep the original Team."
+            self.syncControls()
+        }
+    }
+    private func signOutAccount(){
+        let ids=signingChoice.linked
+        guard !ids.isEmpty else{return}
+        let alert=NSAlert();alert.messageText="Sign out on this Mac?"
+        alert.informativeText="Remove this Team’s Unimirror session from Keychain. New profiles will require sign-in. Certificates and installed apps stay in place."
+        let menu=accountMenu(ids.map{"Team "+$0},selected:ids.firstIndex(where:{$0==signingChoice.team}))
+        alert.accessoryView=menu
+        alert.addButton(withTitle:"Sign Out").hasDestructiveAction=true
+        alert.addButton(withTitle:"Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn,ids.indices.contains(menu.indexOfSelectedItem) else{return}
+        let id=ids[menu.indexOfSelectedItem]
+        run("account-logout",arguments:["--team",id]){[weak self] ok in
+            guard let self=self,ok else{return}
+            self.signingChoice.forget(id);self.smartSignReport=nil
+            self.status.stringValue="Signed out · Team "+id
+            self.syncControls()
+        }
+    }
+    private func accountMenu(_ options:[String],selected:Int?=nil)->NSPopUpButton {
+        let picker=NSPopUpButton(frame:NSRect(x:0,y:0,width:460,height:28),pullsDown:false)
+        for (index,title) in options.enumerated() {
+            picker.addItem(withTitle:String(index+1)+". "+title)
+            picker.item(at:index)?.toolTip=title
+        }
+        if let index=selected,options.indices.contains(index){picker.selectItem(at:index)}
+        picker.setAccessibilityLabel("Apple signing account")
+        return picker
+    }
+    private func accountReply(_ event:ManagerEvent)->[String]? {
+        let alert=NSAlert()
+        let options=event.options ?? []
+        switch event.code {
+        case "credentials":
+            alert.messageText="Sign in to Apple Developer"
+            alert.informativeText="Unimirror uses the third-party sideload library and unofficial Apple services. Your password and verification code are used for sign-in only. The session for the Team you choose is saved in macOS Keychain."
+            let box=NSView(frame:NSRect(x:0,y:0,width:410,height:76))
+            let email=NSTextField(frame:NSRect(x:0,y:42,width:410,height:28))
+            let password=NSSecureTextField(frame:NSRect(x:0,y:4,width:410,height:28))
+            email.placeholderString="Apple Account email";email.setAccessibilityLabel("Apple Account email")
+            password.placeholderString="Password";password.setAccessibilityLabel("Password")
+            email.nextKeyView=password;box.addSubview(email);box.addSubview(password)
+            alert.accessoryView=box;alert.window.initialFirstResponder=email
+            alert.addButton(withTitle:"Sign In");alert.addButton(withTitle:"Cancel")
+            defer {password.stringValue="";email.stringValue=""}
+            while alert.runModal() == .alertFirstButtonReturn {
+                let address=email.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+                if !address.isEmpty && !password.stringValue.isEmpty {return [address,password.stringValue]}
+                alert.messageText="Enter your Apple Account and password"
+            }
+            return nil
+        case "verification":
+            alert.messageText="Two-factor authentication"
+            alert.informativeText="Enter the six-digit verification code from your trusted Apple device."
+            let field=NSSecureTextField(frame:NSRect(x:0,y:0,width:340,height:30))
+            field.placeholderString="6-digit code";field.setAccessibilityLabel("Verification code")
+            alert.accessoryView=field;alert.window.initialFirstResponder=field
+            alert.addButton(withTitle:"Verify");alert.addButton(withTitle:"Cancel")
+            defer {field.stringValue=""}
+            while alert.runModal() == .alertFirstButtonReturn {
+                let code=field.stringValue.filter{!$0.isWhitespace}
+                if code.range(of:"^[0-9]{6}$",options:.regularExpression) != nil {return [code]}
+                alert.messageText="Enter exactly six digits"
+            }
+            return nil
+        case "team","identity":
+            guard !options.isEmpty else{return nil}
+            let isTeam=event.code=="team"
+            alert.messageText=isTeam ? "Choose Apple Team":"Choose signing key"
+            alert.informativeText=isTeam ? "Use a Team you are authorized to manage. This will replace any saved Unimirror session for that Team.":"Choose the Apple Development identity for new installs."
+            let picker=accountMenu(options);alert.accessoryView=picker
+            alert.addButton(withTitle:isTeam ? "Use Team":"Use Key");alert.addButton(withTitle:"Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn,options.indices.contains(picker.indexOfSelectedItem) else{return nil}
+            return [String(picker.indexOfSelectedItem)]
+        case "create":
+            guard options.count==1 else{return nil}
+            alert.messageText="Create an Apple Development certificate?"
+            alert.informativeText="No local signing key was found for Team "+options[0]+". This uses a certificate slot and adds a new key to Keychain. Existing certificates will not be revoked. To reuse a key from another Mac, cancel and import it first."
+            alert.addButton(withTitle:"Create Certificate");alert.addButton(withTitle:"Cancel")
+            return alert.runModal() == .alertFirstButtonReturn ? ["0"]:nil
+        default:return nil
+        }
     }
     @objc private func installerOptionsChanged(_ sender:Any?){syncControls()}
     @objc private func resetBundle(_ sender:Any?){
@@ -1434,7 +1584,7 @@ private struct ManagerEvent: Decodable {
         run("signing-doctor",arguments:["--device",target.id]){[weak self] ok in
             guard let self=self,ok else{return}
             let alert=NSAlert();alert.messageText="Signing Doctor";alert.informativeText=self.doctorReport
-            alert.addButton(withTitle:"Done");alert.addButton(withTitle:"Open Xcode")
+            alert.addButton(withTitle:"Done");alert.addButton(withTitle:"Apple Accounts…")
             if alert.runModal() == .alertSecondButtonReturn {self.openAppleAccount(nil)}
         }
     }
@@ -1521,7 +1671,8 @@ private struct ManagerEvent: Decodable {
             bundleField.toolTip="Leave blank for automatic signing, or enter an exact destination Bundle ID. Do not combine with separate copy."
         }
         installerDevice.stringValue=device.map{"\($0.name) · iOS \($0.ios)"} ?? "Connect one trusted iPhone";installerDevice.toolTip=installerDevice.stringValue
-        installerTeam.stringValue=UserDefaults.standard.string(forKey:teamPreference).map{ id in teams.first(where:{$0.id==id}).map{$0.name+" · "+id} ?? "Apple Development · "+id } ?? "Sign in to Xcode, then choose a team";installerTeam.toolTip=installerTeam.stringValue
+        installerTeam.stringValue=signingChoice.label(teams)
+        installerTeam.toolTip=signingChoice.selected(teams)?.caption ?? installerTeam.stringValue
         let selected=appsVisible ? selectedApp:nil
         selectedName.stringValue=selected?.name ?? "Select an app";selectedName.toolTip=selected?.name
         selectedBundle.stringValue=selected?.bundleID ?? "Bundle ID —";selectedBundle.toolTip=selected?.bundleID
@@ -2055,17 +2206,17 @@ private struct ManagerEvent: Decodable {
             let history=RenewalHistoryStore.entries(apps:selection,readbacks:readbacks,automatic:automatic,completed:ok,code:historyCode,appKeys:keys)
             RenewalHistoryStore.append(history);self.reloadRenewalStatuses()
             let recordID=selection.count==1 ? history.first?.id:nil
-            let auth=self.lastErrorCode=="xcode_account_required"
+            let auth=self.lastErrorCode=="xcode_account_required" || self.lastErrorCode=="apple_account_required"
             let environmentFailure=["xcode_coredevice_unavailable","xcode_destination_unavailable","xcode_setup_required","xcode_sdk_unavailable"].contains(self.lastErrorCode ?? "")
             let folder=self.lastErrorCode=="profile_folder_repair_required"
             let unchanged=self.lastErrorCode=="profile_not_extended"
             if phoneRoute==nil {
-                if auth || environmentFailure || self.lastErrorCode=="install_readback_unverified" {self.autoAuthPaused.insert(target.id)}
+                if auth || environmentFailure || self.lastErrorCode=="account_operation_failed" || self.lastErrorCode=="install_readback_unverified" {self.autoAuthPaused.insert(target.id)}
                 if ok && !verified {self.autoAuthPaused.insert(target.id)}
                 if verified && !automatic {self.autoAuthPaused.remove(target.id)}
             }
             if automatic {
-                let result=auth ? "Auto Renew paused · sign in to Xcode, then Renew manually":(unchanged ? "Auto Renew · Apple returned unchanged expiry":((verified ? "Auto Renew complete: ":"Auto Renew needs attention: ")+selection.map(\.name).joined(separator:", ")))
+                let result=auth ? "Auto Renew paused · sign in to Apple Accounts, then Renew manually":(unchanged ? "Auto Renew · Apple returned unchanged expiry":((verified ? "Auto Renew complete: ":"Auto Renew needs attention: ")+selection.map(\.name).joined(separator:", ")))
                 UserDefaults.standard.set(result,forKey:Self.resultKey)
             }
             if let notice=RenewalNotice.success(appNames:selection.map(\.name),automatic:automatic,completed:verified,recordID:recordID) {
@@ -2498,65 +2649,64 @@ private struct ManagerEvent: Decodable {
         }
     }
     @objc private func setupSigning(_ sender:Any?){
-        withSigningTeam(force:true){[weak self] team in
+        withSigningTeam{[weak self] team in
             guard let self=self else{return}
             let alert=NSAlert();alert.messageText="One-time signing setup"
-            alert.informativeText="iPhoneMirror will sign and verify a disposable local executable using the selected Apple Development key. If macOS asks for access, select Always Allow for codesign and this key only. Do not enter a password in iPhoneMirror. Keychain may ask again after a key or system change. No IPA will be installed during this test."
+            alert.informativeText="iPhoneMirror will sign and verify a disposable local executable using the selected Apple Development key. If macOS asks for access, select Always Allow for codesign and this key only. Only respond to macOS Keychain prompts during this test. Keychain may ask again after a key or system change. No IPA will be installed during this test."
             alert.addButton(withTitle:"Test Signing");alert.addButton(withTitle:"Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else{return}
             self.authorizeSigning(team,force:true){[weak self] in
                 guard let self=self else{return}
                 self.status.stringValue="Signing access test passed"
-                self.status.toolTip="Your preferred signing identity is remembered. macOS manages future access; Xcode and device prompts may still appear."
+                self.status.toolTip="Your preferred signing identity is remembered. macOS manages future access; device prompts may still appear."
             }
         }
     }
     private func signingTestNeeded(_ team:ManagerTeam)->Bool {
-        UserDefaults.standard.string(forKey:teamPreference) != team.id ||
-        UserDefaults.standard.string(forKey:signingTestPreference) != team.identity
+        signingChoice.needsTest(team)
     }
     private func authorizeSigning(_ team:ManagerTeam,force:Bool=false,completion:@escaping ()->Void){
         guard !busy else{return}
         if !force,!signingTestNeeded(team){completion();return}
         // A prior test is not a permanent Keychain permission. Save only public
         // identity metadata after the actual test succeeds; never save a password.
-        UserDefaults.standard.removeObject(forKey:signingTestPreference)
+        signingChoice.invalidateTest()
         run("authorize-signing",arguments:["--team",team.id,"--preferred-identity",team.identity]){[weak self] ok in
             guard let self=self,ok else{return}
-            UserDefaults.standard.set(team.id,forKey:self.teamPreference)
-            UserDefaults.standard.set(team.identity,forKey:self.signingTestPreference)
+            self.signingChoice.select(team,tested:true)
             completion()
-        }
-    }
-    private func showSetupHelp(){
-        let alert=NSAlert();alert.messageText="Set up free Apple Development signing"
-        alert.informativeText="Install Xcode (free) with iOS platform support. In Xcode → Settings → Accounts, sign in with your own Apple Account. Under your Personal Team, open Manage Certificates, click + and create Apple Development. Return here and click Setup. No test project or paid membership is needed. Your password and verification codes stay in Xcode."
-        alert.addButton(withTitle:"Open Xcode");alert.addButton(withTitle:"Later")
-        status.stringValue="Signing setup required"
-        if alert.runModal() == .alertFirstButtonReturn {
-            if let url=NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.apple.dt.Xcode"){NSWorkspace.shared.open(url)}
-            else if let url=URL(string:"https://developer.apple.com/xcode/"){NSWorkspace.shared.open(url)}
         }
     }
     private func withSigningTeam(force:Bool=false,completion:@escaping (ManagerTeam)->Void){
         guard !busy else{return}
-        teams=[]
-        let preferred=UserDefaults.standard.string(forKey:signingTestPreference)
-        let arguments=preferred.map{["--preferred-identity",$0]} ?? []
-        run("teams",arguments:arguments){[weak self] ok in
+        run("teams",arguments:[]){[weak self] ok in
             guard let self=self,ok else{return}
-            guard !self.teams.isEmpty else{self.showSetupHelp();return}
-            let remembered=UserDefaults.standard.string(forKey:self.teamPreference)
-            if !force,let chosen=self.teams.first(where:{$0.id==remembered}){completion(chosen);return}
-            if !force,self.teams.count==1,let chosen=self.teams.first{completion(chosen);return}
-            let alert=NSAlert();alert.messageText="Choose your development team"
-            alert.informativeText="Select your own Personal Team to use free signing. Do not use an organization team unless you are authorized to register apps and devices with it."
-            let picker=NSPopUpButton(frame:NSRect(x:0,y:0,width:340,height:28),pullsDown:false)
-            picker.addItems(withTitles:self.teams.map{"\($0.name) · \($0.id)"})
-            if let index=self.teams.firstIndex(where:{$0.id==remembered}){picker.selectItem(at:index)}
-            alert.accessoryView=picker;alert.addButton(withTitle:"Use Team");alert.addButton(withTitle:"Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn,self.teams.indices.contains(picker.indexOfSelectedItem) else{return}
-            completion(self.teams[picker.indexOfSelectedItem])
+            let choice=self.signingChoice,rows=self.teams
+            if !force,let chosen=choice.automatic(rows){completion(chosen);return}
+            if rows.isEmpty && choice.linked.isEmpty {self.signInAccount();return}
+            let current=choice.selected(rows)
+            let alert=NSAlert();alert.messageText="Apple Accounts"
+            let picker=self.accountMenu(rows.map{$0.caption+(choice.linked.contains($0.id) ? " · Session saved":" · Local key")},selected:current.flatMap{rows.firstIndex(of:$0)})
+            if rows.isEmpty {
+                alert.informativeText="No local signing key is available. Sign in to add one or import your original key in Keychain Access."
+            }else{
+                let note=choice.team != nil && current==nil ? "The previous signing key is unavailable. Choose another explicitly. " : ""
+                alert.informativeText=note+"Select a signing key for new installs. A local key alone may need sign-in for a fresh profile. Updates and renewals keep their original Team."
+                alert.accessoryView=picker
+            }
+            alert.addButton(withTitle:rows.isEmpty ? "Sign In…":"Use Account")
+            alert.addButton(withTitle:"Cancel").keyEquivalent="\u{1b}"
+            if !rows.isEmpty {alert.addButton(withTitle:"Sign In…")}
+            if !choice.linked.isEmpty {alert.addButton(withTitle:"Sign Out…")}
+            let response=alert.runModal()
+            if response == .alertFirstButtonReturn {
+                if rows.isEmpty {self.signInAccount()}
+                else if rows.indices.contains(picker.indexOfSelectedItem){completion(rows[picker.indexOfSelectedItem])}
+            }else if response == .alertThirdButtonReturn && !rows.isEmpty {
+                self.signInAccount()
+            }else if !choice.linked.isEmpty && response.rawValue == NSApplication.ModalResponse.alertFirstButtonReturn.rawValue+alert.buttons.count-1 {
+                self.signOutAccount()
+            }else{self.status.stringValue="Account unchanged"}
         }
     }
     private func chooseManagedUpdate(target:ManagerDevice,package:ManagerIPA,url:URL,onlyBundle:String?=nil){
@@ -2710,7 +2860,7 @@ private struct ManagerEvent: Decodable {
             if !edits.bundle.isEmpty && self.copyOption.state == .on {self.recordFailure("quick-install","Choose either a custom Bundle ID or an automatically generated separate copy.");return}
             let newCopy=self.copyOption.state == .on,remember=self.rememberOption.state == .on,reduced=self.reducedOption.state == .on,auto=remember && self.autoOption.state == .on
             let alert=NSAlert();alert.messageText="Install \(customName.isEmpty ? package.name:customName)?"
-            alert.informativeText="iPhone: \(target.name) · iOS \(target.ios)\nSigning team: \(team.id)\n\nQuick Install will use Xcode to create or update a development App ID and device profile if needed, sign a temporary copy, and install it. Each original bundle ID gets its own stable development ID; reinstalling the same app may replace it. Only use IPAs you are authorized to sign. Free Personal Team apps expire after 7 days and are subject to Apple limits."
+            alert.informativeText="iPhone: \(target.name) · iOS \(target.ios)\nSigning team: \(team.id)\n\nQuick Install may register this iPhone and an App ID with Apple, request a profile, sign a temporary copy, and install it. Each original bundle ID gets its own stable development ID; reinstalling the same app may replace it. Only use IPAs you are authorized to sign. Free Personal Team apps expire after 7 days and are subject to Apple limits."
             if self.signingTestNeeded(team) {
                 alert.informativeText += "\n\nFirst-time signing access test: if macOS asks, choose Always Allow for codesign and your selected Apple Development key. iPhoneMirror never stores your password."
             }
@@ -2763,7 +2913,7 @@ private struct ManagerEvent: Decodable {
     @objc private func sign(_ sender:Any?){
         guard !busy,let target=device,let package=ipa,let url=ipaURL else{return}
         let profilePicker=NSOpenPanel();profilePicker.allowedFileTypes=["mobileprovision"];profilePicker.canChooseFiles=true;profilePicker.canChooseDirectories=false;profilePicker.allowsMultipleSelection=false;profilePicker.prompt="Choose Profile"
-        profilePicker.message="Free Personal Team supported. Choose the iOS development profile created by Xcode for this iPhone. Its matching Apple Development private key must be in Keychain."
+        profilePicker.message="Choose the iOS development profile issued for this iPhone. Its matching Apple Development private key must be in Keychain."
         let home=FileManager.default.homeDirectoryForCurrentUser
         for relative in ["Library/Developer/Xcode/UserData/Provisioning Profiles","Library/MobileDevice/Provisioning Profiles"] {
             let directory=home.appendingPathComponent(relative,isDirectory:true)
@@ -2875,6 +3025,7 @@ private struct ManagerEvent: Decodable {
         case "battery":
             receivedResult=true
             batteryLabel.stringValue=event.battery.map{"\($0)%"+(event.charging.map{$0 ? " · Charging":" · Not charging"} ?? "")} ?? "Unavailable"
+        case "account-canceled":accountCanceled=true;receivedResult=true
         case "teams":
             guard let list=event.teams else{return};teams=list;receivedResult=true
         case "installed":
@@ -2912,6 +3063,7 @@ private struct ManagerEvent: Decodable {
         case "duplicate":return "Duplicate installation failed"
         case "backup","restore":return "App data operation failed"
         case "crash-list","crash-view","crash-export":return "Crash report operation failed"
+        case "account-login","account-logout":return "Apple Account operation failed"
         case "teams":return "Signing setup failed"
         case "authorize-signing":return "Signing access test failed"
         case "sign":return "IPA signing failed"
@@ -2927,7 +3079,7 @@ private struct ManagerEvent: Decodable {
         let detail=message.isEmpty ? "No error details were returned. Refresh before retrying.":message
         lastFailure=(action,detail,code)
         let help=ManagerFailureHelp.resolve(action:action,message:detail,code:code)
-        status.stringValue=code=="profile_not_extended" ? "No newer profile · expiry unchanged":(code=="xcode_account_required" && (action=="renew" || action=="renew-all") ? "Sign in to Xcode · Renew paused":(help?.title ?? failureTitle(action)))
+        status.stringValue=code=="profile_not_extended" ? "No newer profile · expiry unchanged":(code=="xcode_account_required" && (action=="renew" || action=="renew-all") ? "Sign in to Apple Accounts · Renew paused":(help?.title ?? failureTitle(action)))
         status.textColor=code=="profile_not_extended" ? .secondaryLabelColor:.systemRed;status.toolTip=detail
         syncControls()
         if present,action != "snapshot",action != "battery",activeSheet.isVisible {showError(nil)}
@@ -2936,11 +3088,11 @@ private struct ManagerEvent: Decodable {
         guard !busy,let failure=lastFailure else{return}
         let alert=NSAlert();alert.alertStyle = .warning;alert.messageText=failureTitle(failure.action)
         let help=ManagerFailureHelp.resolve(action:failure.action,message:failure.message,code:failure.code)
-        let auth=failure.code=="xcode_account_required"
+        let auth=failure.code=="xcode_account_required" || failure.code=="apple_account_required"
         let environmentFailure=["xcode_coredevice_unavailable","xcode_destination_unavailable","xcode_setup_required","xcode_sdk_unavailable"].contains(failure.code ?? "")
         let edit=help?.editBundle==true && installerMode && ipa != nil && bundleField.isEnabled
         let repair=failure.code=="profile_folder_repair_required" && renewalRepairTarget != nil && !misplacedProfileIPAs().isEmpty
-        if auth {alert.messageText="Sign in to Xcode"}
+        if auth {alert.messageText="Sign in to Apple Accounts"}
         else if failure.code=="profile_not_extended" {alert.messageText="Profile expiry unchanged"}
         else if repair {alert.messageText="Repair Xcode profile folder?"}
         else if let help=help {alert.messageText=help.title}
@@ -2951,8 +3103,8 @@ private struct ManagerEvent: Decodable {
         let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:516,height:230))
         scroll.hasVerticalScroller=true;scroll.borderType = .bezelBorder;scroll.documentView=detail
         if auth {
-            alert.informativeText=help?.guidance ?? "Open Xcode → Settings → Accounts and sign in to the original Apple Account again."
-            alert.addButton(withTitle:"Open Xcode")
+            alert.informativeText=help?.guidance ?? "Sign in to the original Team in Apple Accounts."
+            alert.addButton(withTitle:"Apple Accounts…")
         }else if environmentFailure && device != nil {
             alert.informativeText=help?.guidance ?? "Run Signing Doctor to check Xcode and the selected iPhone."
             alert.addButton(withTitle:"Signing Doctor")
@@ -2970,9 +3122,7 @@ private struct ManagerEvent: Decodable {
         let response=alert.runModal()
         if response == .alertFirstButtonReturn {
             if auth {
-                if let url=NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.apple.dt.Xcode"),NSWorkspace.shared.open(url) {
-                    status.stringValue="Sign in under Xcode → Settings → Accounts, then retry"
-                }else{status.stringValue="Open Xcode manually → Settings → Accounts"}
+                signInAccount()
             }else if environmentFailure && device != nil {
                 signingDoctor(nil)
             }else if repair,let pending=renewalRepairTarget {
@@ -3000,9 +3150,16 @@ private struct ManagerEvent: Decodable {
             guard let url=Bundle.main.url(forResource:"uv-path",withExtension:"txt"),let raw=try? String(contentsOf:url,encoding:.utf8) else{completion(false);recordFailure(action,"Missing Python runtime. Reinstall the app.");return}
             executable=URL(fileURLWithPath:raw.trimmingCharacters(in:.whitespacesAndNewlines));command=["run","--managed-python","--script",script.path]
         }
-        command += [action,"--parent",String(ProcessInfo.processInfo.processIdentifier)]+arguments
+        let input=action=="account-login" ? Pipe():nil
+        if input != nil && !embedded {
+            completion(false);recordFailure(action,"Sign-in requires a full build with the bundled Apple Account client.");return
+        }
+        command += [action,"--parent",String(ProcessInfo.processInfo.processIdentifier),"--apple-account"]+arguments
         var environment=ProcessInfo.processInfo.environment
         for key in Array(environment.keys) where key.hasPrefix("PYMOBILEDEVICE3_") || key=="PYTHONHOME" || key=="PYTHONPATH" || key=="MIRROR_TOKEN" {environment.removeValue(forKey:key)}
+        for name in Array(environment.keys) {
+            if ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","REQUESTS_CA_BUNDLE","CURL_CA_BUNDLE","SSLKEYLOGFILE","SSL_CERT_FILE","SSL_CERT_DIR","NETRC"].contains(name.uppercased()){environment.removeValue(forKey:name)}
+        }
         if embedded {environment["PATH"]=runtime.appendingPathComponent("bin").path+":/usr/bin:/bin:/usr/sbin:/sbin"}
         let home=FileManager.default.homeDirectoryForCurrentUser
         busy=true;receivedResult=false;receivedDone=false;lastError=nil;installedBundle=nil;syncControls()
@@ -3010,6 +3167,10 @@ private struct ManagerEvent: Decodable {
         let program=executable,argv=command,env=environment,started=ProcessInfo.processInfo.systemUptime
         DispatchQueue.global(qos:.utility).async {[weak self] in
             let p=Process(),pipe=Pipe();p.executableURL=program;p.arguments=argv;p.environment=env;p.currentDirectoryURL=home;p.standardOutput=pipe;p.standardError=FileHandle.nullDevice
+            if let input=input {
+                p.standardInput=input
+                _=fcntl(input.fileHandleForWriting.fileDescriptor,F_SETNOSIGPIPE,1)
+            }
             var code:Int32 = -1
             var launchFailure:String?
             do {
@@ -3020,7 +3181,20 @@ private struct ManagerEvent: Decodable {
                     while let newline=buffer.firstIndex(of:10) {
                         let line=Data(buffer[..<newline]);buffer.removeSubrange(...newline)
                         if let prefix=line.range(of:Data("MIRROR_EVENT ".utf8)),let event=try? JSONDecoder().decode(ManagerEvent.self,from:Data(line[prefix.upperBound...])) {
-                            DispatchQueue.main.async {[weak self] in self?.apply(event)}
+                            if event.event=="account-prompt",let input=input {
+                                // Reply only on an explicitly started login. No secrets in argv,
+                                // environment, diagnostic output, defaults or operation history.
+                                DispatchQueue.main.sync {[weak self] in
+                                    let reply=self?.accountReply(event)
+                                    var data=(try? JSONEncoder().encode(reply)) ?? Data("null".utf8)
+                                    data.append(10)
+                                    if data.count>8192 {data=Data("null\n".utf8)}
+                                    do {try input.fileHandleForWriting.write(contentsOf:data)}
+                                    catch {try? input.fileHandleForWriting.close()}
+                                }
+                            }else{
+                                DispatchQueue.main.async {[weak self] in self?.apply(event)}
+                            }
                         }
                     }
                     if buffer.count>4*1024*1024 {buffer.removeAll()}
@@ -3030,7 +3204,7 @@ private struct ManagerEvent: Decodable {
             let exitCode=code,launchError=launchFailure
             DispatchQueue.main.async {[weak self] in
                 guard let self=self else{return}
-                let needsResult=["inspect","snapshot","sign","teams","smart-sign","smart-renew","signing-doctor","file-list","battery","crash-list","crash-view"].contains(action)
+                let needsResult=["account-login","inspect","snapshot","sign","teams","smart-sign","smart-renew","signing-doctor","file-list","battery","crash-list","crash-view"].contains(action)
                 let ok=exitCode==0 && self.receivedDone && self.lastError==nil && (!needsResult || self.receivedResult)
                 if !["snapshot","battery","inspect","teams","smart-sign"].contains(action) {
                     let seconds=ProcessInfo.processInfo.systemUptime-started
@@ -3070,9 +3244,11 @@ private struct ManagerEvent: Decodable {
          ("manager-search-present",search.window === panel),
          ("manager-drag-ipa",drop.registeredDraggedTypes.contains(.fileURL)),
          ("manager-device-window",panel.contentView != nil),
-         ("manager-no-credentials",ipaDetail.stringValue.contains("free Xcode account")),
+         ("installer-account-in-app",accountButton.action == #selector(openAppleAccount(_:)) && accountButton.isEnabled && !ipaDetail.stringValue.contains("Xcode")),
          ("installer-no-file-no-rename",!renameIPAButton.isEnabled),
          ("installer-separated",drop.window === installerPanel && appInfoCard.window === panel && installerPanel !== panel)]
+        let accountFixture=accountMenu(["Duplicate name","Duplicate name"],selected:1)
+        checks.append(("installer-distinct-accounts",accountFixture.numberOfItems==2 && accountFixture.indexOfSelectedItem==1))
         let searchBox=NSView(frame:NSRect(x:0,y:0,width:472,height:58))
         let paths=["/tmp/A/demo.ipa","/tmp/B/demo.ipa"]
         let sourceMenu=renewalFileRow("Matching IPA files",paths:paths,in:searchBox,y:0)
@@ -3125,7 +3301,7 @@ private struct ManagerEvent: Decodable {
         let renameCells=(0..<3).compactMap{tableView(table,viewFor:table.tableColumns[0],row:$0) as? NSTableCellView}
         let statusButton=renameCells.first?.subviews.compactMap{$0 as? ManagerRenewalStatusButton}.first
         checks.append(("manager-renewal-status-exact-app",statusButton?.recordID==fixtureRecord.id && renameCells.dropFirst().allSatisfy{!$0.subviews.contains{$0 is ManagerRenewalStatusButton}}))
-        checks.append(("manager-renewal-status-actionable",statusButton?.title.contains("Sign in to Xcode")==true && statusButton?.action==#selector(openRowRenewalStatus(_:))))
+        checks.append(("manager-renewal-status-actionable",statusButton?.title.contains("Sign in to Apple Accounts")==true && statusButton?.action==#selector(openRowRenewalStatus(_:))))
         checks.append(("manager-renewal-status-fits",statusButton.map{button in
             renameCells.first?.bounds.contains(button.frame)==true && renameCells.first?.subviews.filter{$0 !== button}.allSatisfy{!$0.frame.intersects(button.frame)}==true
         }==true))
@@ -3261,7 +3437,7 @@ private struct ManagerEvent: Decodable {
         busy=true;syncControls()
         checks.append(("installer-busy-rename-lock",!renameIPAButton.isEnabled && !extensionsButton.isEnabled))
         checks.append(("installer-busy-metadata-lock",!bundleField.isEnabled && !versionField.isEnabled && !buildField.isEnabled && !accountButton.isEnabled))
-        checks.append(("manager-busy-mutation-lock",!smartRenewButton.isEnabled && !removeButton.isEnabled && !quickButton.isEnabled && !setupButton.isEnabled && !advancedButton.isEnabled && !search.isEnabled && !drop.allowed))
+        checks.append(("manager-busy-mutation-lock",!smartRenewButton.isEnabled && !removeButton.isEnabled && !quickButton.isEnabled && !accountButton.isEnabled && !setupButton.isEnabled && !advancedButton.isEnabled && !search.isEnabled && !drop.allowed))
         busy=false;invalidateDevice()
         let detail="ApplicationVerificationFailed: No valid provisioning profile."
         recordFailure("install",detail,present:false)
