@@ -89,6 +89,14 @@ class ProfileNotExtended(DeviceError):
     code = 'profile_not_extended'
 
 
+class PhoneRefreshUnverified(DeviceError):
+    code = 'phone_refresh_unverified'
+
+
+class RenewalTargetUnavailable(DeviceError):
+    """The app or its matching device profile could not be read."""
+
+
 def emit(event, **fields):
     print(EVENT_PREFIX + json.dumps(dict(event=event, **fields), ensure_ascii=True), flush=True)
 
@@ -101,6 +109,107 @@ def validate_bundle_id(value):
     if not isinstance(value, str) or len(value) > 255 or not BUNDLE_ID.fullmatch(value):
         raise DeviceError('Invalid application bundle identifier.')
     return value
+
+
+# Only recognized, directly embedded .appex bundles can be removed. Never
+# accept a filesystem path from the UI or strip an entire PlugIns directory.
+EXTENSION_FOLDERS = ('PlugIns', 'Extensions')
+
+
+def extension_row(info, main, folder_name):
+    if not isinstance(info, dict):
+        return None
+    try:
+        identifier = validate_bundle_id(info.get('CFBundleIdentifier'))
+    except DeviceError:
+        return None
+    if not identifier.startswith(main + '.'):
+        return None
+    ext = info.get('NSExtension')
+    point = ext.get('NSExtensionPointIdentifier') if isinstance(ext, dict) else None
+    return dict(bundleID=identifier, name=text_value(info.get('CFBundleDisplayName'),
+                text_value(info.get('CFBundleName'), folder_name)), point=text_value(point))
+
+
+def archive_extensions(archive, entries, prefix, main):
+    """Bounded read-only inventory; leave malformed/unsupported bundles untouched."""
+    rows = []
+    candidates = []
+    for entry in entries:
+        if not entry.filename.startswith(prefix + '/'):
+            continue
+        parts = entry.filename[len(prefix)+1:].split('/')
+        if len(parts) == 3 and parts[0] in EXTENSION_FOLDERS and parts[1].lower().endswith('.appex') and parts[2] == 'Info.plist':
+            candidates.append(entry)
+    if len(candidates) > 128 or sum(e.file_size for e in candidates) > 16*1024**2:
+        return []
+    names = [e.filename for e in entries]
+    for entry in candidates:
+        if not 0 < entry.file_size <= MAX_PLIST:
+            continue
+        path = entry.filename.rsplit('/', 1)[0]
+        # A selected extension must not implicitly remove another executable bundle.
+        if any(n.startswith(path+'/') and any(p.lower().endswith(('.app','.appex')) for p in n[len(path)+1:].split('/')) for n in names):
+            continue
+        try:
+            row = extension_row(plistlib.loads(archive.read(entry)), main, Path(path).name)
+        except (OSError, ValueError, TypeError, plistlib.InvalidFileException, zipfile.BadZipFile):
+            continue
+        if row:
+            rows.append(row)
+    return sorted((r for r in rows if sum(v['bundleID'].casefold()==r['bundleID'].casefold() for v in rows)==1),
+                  key=lambda r: r['bundleID'])
+
+
+def validated_removed_extensions(value):
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value)>64:
+        raise DeviceError('Choose at most 64 extensions to remove.')
+    ids = [validate_bundle_id(i) for i in value]
+    if len(set(i.casefold() for i in ids))!=len(ids) or sum(len(i) for i in ids)>8192:
+        raise DeviceError('Invalid or duplicate extension selection.')
+    return sorted(ids)
+
+
+def verify_extension_selection(metadata, value):
+    selected = validated_removed_extensions(value)
+    if not set(selected).issubset({r['bundleID'] for r in metadata.get('extensions',[])}):
+        raise DeviceError('Selected extensions are missing or no longer selectable. Choose the IPA and App Extensions again. Nothing was signed.')
+    return selected
+
+
+def remove_selected_extensions(app, info, value):
+    """Revalidate exact IDs in the private extracted copy before any provisioning."""
+    selected = validated_removed_extensions(value)
+    if not selected:
+        return
+    found = {}
+    for folder in EXTENSION_FOLDERS:
+        parent = app / folder
+        if not parent.is_dir() or parent.is_symlink():
+            continue
+        for path in parent.iterdir():
+            if path.suffix.lower() != '.appex' or not path.is_dir() or path.is_symlink():
+                continue
+            plist = path/'Info.plist'
+            if not plist.is_file() or plist.is_symlink() or not 0 < plist.stat().st_size <= MAX_PLIST:
+                continue
+            try:
+                row = extension_row(plistlib.loads(plist.read_bytes()), info['CFBundleIdentifier'], path.name)
+            except (OSError, ValueError, TypeError, plistlib.InvalidFileException):
+                continue
+            if row and not any(p.is_dir() and p.suffix.lower() in ('.app','.appex') for p in path.rglob('*')):
+                found.setdefault(row['bundleID'].casefold(), []).append((row['bundleID'], path))
+    paths = []
+    for identifier in selected:
+        matches=found.get(identifier.casefold(),[])
+        if len(matches)!=1 or matches[0][0]!=identifier:
+            raise DeviceError('Selected extension changed or is ambiguous: '+identifier+'. Choose the IPA again.')
+        paths.append(matches[0][1])
+    for path in paths:
+        shutil.rmtree(path)
+    emit('progress', text=f'Removed {len(paths)} selected extension(s) from the temporary signing copy.')
 
 
 def inspect_ipa(path):
@@ -142,6 +251,7 @@ def inspect_ipa(path):
                         bundleID=identifier, version=text_value(info.get('CFBundleShortVersionString'), text_value(info.get('CFBundleVersion'), 'Unknown')),
                         buildVersion=text_value(info.get('CFBundleVersion'),'Unknown'),
                         size=size, profile=f'{prefix}/embedded.mobileprovision' in names,
+                        extensions=archive_extensions(archive, entries, prefix, identifier),
                         resources=f'{prefix}/_CodeSignature/CodeResources' in names)
     except (zipfile.BadZipFile, plistlib.InvalidFileException, ValueError, RuntimeError, KeyError, OSError) as exc:
         if isinstance(exc, DeviceError):
@@ -1115,8 +1225,10 @@ async def quick_install(args, serial, list_devices, connect, progress):
             raise DeviceError('Invalid signing identity. Open Signing Setup again.')
         if not any(row['id'] == args.team and row['identity'] == preferred for row in await signing_teams(preferred)):
             raise DeviceError('The selected signing identity changed. Open Signing Setup again.')
-    if inspect_ipa(args.path)['bundleID'] != args.bundle:
+    metadata=inspect_ipa(args.path)
+    if metadata['bundleID'] != args.bundle:
         raise DeviceError('IPA changed since inspection. Choose it again.')
+    removed=verify_extension_selection(metadata,getattr(args,'remove_extensions',None))
     with tempfile.TemporaryDirectory(prefix='iphonemirror-quick-') as temporary:
         root = Path(temporary)
         signed = root / 'signed.ipa'
@@ -1125,7 +1237,7 @@ async def quick_install(args, serial, list_devices, connect, progress):
                                      renew_after=getattr(args, 'renew_after', None),
                                      renew_identifier=getattr(args, 'renew_identifier', None),
                                      display_name=getattr(args,'display_name',None),
-                                     version_override=version,build_override=build)
+                                     version_override=version,build_override=build,remove_extensions=removed)
         rename_base=getattr(args,'rename_base',None)
         guard=getattr(args,'renewal_guard',None)
         if guard is not None:
@@ -1375,7 +1487,9 @@ async def sign_ipa(args, serial, *, profile_provider=None, required_team=None, r
     with tempfile.TemporaryDirectory(prefix='iphonemirror-sign-') as temporary:
         work = Path(temporary)
         emit('progress', text='Preparing a private copy of the IPA…')
+        removed=verify_extension_selection(inspect_ipa(source),getattr(args,'remove_extensions',None))
         app, info = await extract_for_signing(source, work, args.bundle)
+        remove_selected_extensions(app,info,removed)
         nested = code_to_sign(app, info)
         original = await existing_entitlements(app)
         for path in nested:
@@ -1685,6 +1799,20 @@ def direct_profile_choice(bundle,metadata,profiles,serial,identities):
     return old,team,identity
 
 
+def phone_refresh_supported(bundle,profile,serial):
+    """Only offer the iPhone handoff for a current LiveContainer development profile.
+    A bundle name cannot tell us whether the user installed the SideStore edition.
+    """
+    if not re.fullmatch(r'com\.kdt\.livecontainer(?:\.[A-Za-z0-9]{10})?',bundle):
+        return False
+    try:
+        identifier,team,grants,_=signing_profile(profile,bundle,serial)
+        return (identifier==grants.get('application-identifier') and
+                (bundle=='com.kdt.livecontainer' or bundle.rsplit('.',1)[1].upper()==team))
+    except DeviceError:
+        return False
+
+
 def annotate_profile_expiry(rows, raw, profiles, serial=None, identities=None):
     """Display the newest equivalent device authorization, not launch validity."""
     for row in rows:
@@ -1702,6 +1830,11 @@ def annotate_profile_expiry(rows, raw, profiles, serial=None, identities=None):
                            renewalReason='Refresh the existing development profile without reinstalling the app.')
             except DeviceError as exc:
                 row['renewalReason']=str(exc)
+                if phone_refresh_supported(bundle,old,serial):
+                    # This is interactive only. Never opt it into the Mac's
+                    # batch/automatic renewal or change cached IPA eligibility.
+                    row.update(renewalMethod='iphone',renewalReason=
+                               'Refresh through built-in SideStore on the unlocked iPhone. Mac renewal: '+str(exc))
     return rows
 
 
@@ -1935,6 +2068,7 @@ def validate_library_record(record,folder,bundle):
         path = folder / filename
         if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= MAX_IPA:
             return None
+        validated_removed_extensions(record.get('removedExtensions'))
         if not isinstance(record['version'], str) or type(record['allowReduced']) is not bool:
             return None
         return record, path
@@ -1966,6 +2100,7 @@ async def install_and_remember(args, serial, list_devices, connect, progress):
         raise DeviceError('A previous update has an unverified result. Refresh App Manager to reconcile it before changing this app.')
     version=validated_version(getattr(args,'version_override',None))
     build=validated_version(getattr(args,'build_override',None))
+    removed=verify_extension_selection(inspect_ipa(args.path),getattr(args,'remove_extensions',None))
     if not getattr(args, 'remember', False):
         signed = await quick_install(args, serial, list_devices, connect, progress)
         # A successful non-archived replacement must not leave an old record
@@ -2011,6 +2146,7 @@ async def install_and_remember(args, serial, list_devices, connect, progress):
                       sha256=digest, file=filename, version=version or metadata['version'],
                       name=metadata['name'], allowReduced=bool(args.allow_reduced),
                       installedAt=datetime.now(timezone.utc).isoformat())
+        if removed:record['removedExtensions']=removed
         if isinstance(signed.get('profileEvidence'),dict):record['lastIssuedProfile']=signed['profileEvidence']
         if getattr(args,'clone',None) is not None:
             record['clone'] = args.clone
@@ -2189,7 +2325,7 @@ async def read_renewal_target(serial,bundle,list_devices,connect,proxy_type,*,pr
                 raw=await recovery_lookup(proxy,bundle,raw)
             row=next((r for r in normalize_apps(raw) if r['bundleID']==bundle),None)
     if row is None or ('profileExpiry' not in row and not allow_unknown):
-        raise DeviceError('Installed app or matching development profile could not be verified. Refresh App Manager.')
+        raise RenewalTargetUnavailable('Installed app or matching development profile could not be verified. Refresh App Manager.')
     return row,raw[bundle],profiles
 
 
@@ -2331,7 +2467,7 @@ async def recover_unknown_renewal(bundle,row,metadata,profiles,serial,list_devic
             new_bundle=bundle,allow_reduced=record['allowReduced'],display_name=name,
             version_override=record.get('versionOverride'),build_override=record.get('buildOverride'),
             renew_after=cutoff,renew_identifier=identifier,recovery_validator=compatible,
-            recovery_entitlements=expected_entitlements)
+            recovery_entitlements=expected_entitlements,remove_extensions=record.get('removedExtensions'))
         candidate=await sign_ipa(signing,serial,profile_provider=provide_profile,required_team=team,
                                  report=False,preferred_identity=identity)
         if (not candidate or candidate.get('bundleID')!=bundle or candidate.get('version')!=row['version']
@@ -2394,6 +2530,68 @@ def emit_renewal_readback(bundle, previous, renewed):
     if not valid(renewed) or (previous is not None and (not valid(previous) or renewed <= previous)):
         return
     emit('renewal-readback', installedBundle=bundle, previousExpiry=previous, renewedExpiry=renewed)
+
+
+async def refresh_on_iphone(args,serial,list_devices,connect,proxy_type):
+    """Send one selected action to iOS. Only a verified, later profile counts."""
+    bundle=validate_bundle_id(args.bundle)
+    if (args.device!=serial or not re.fullmatch(r'(?:[a-fA-F0-9]{8}-?[a-fA-F0-9]{16}|[a-fA-F0-9]{40})',serial)
+            or args.phone_route not in ('shortcut','sidestore') or not args.app_version
+            or args.auto_renew or args.renew_bundle or has_pending_update(serial,bundle)):
+        raise DeviceError('Choose a single LiveContainer app and confirm an iPhone refresh.')
+
+    async def inspect_target():
+        row,metadata,profiles=await read_renewal_target(serial,bundle,list_devices,connect,proxy_type)
+        if row['version']!=args.app_version:
+            raise DeviceError('LiveContainer version changed. Reload the app list.')
+        matches=matching_device_profiles(bundle,metadata,profiles)
+        profile=latest_matching_profile(matches,bundle,serial,metadata)
+        if not phone_refresh_supported(bundle,profile,serial):
+            raise DeviceError('A valid LiveContainer development profile is required. Check its expiry and signing account.')
+        return profile,metadata
+
+    env=await xcode_developer_environment(os.environ)
+    old,metadata=await inspect_target()
+    # No user-provided URLs or shell commands. Shortcuts runs on the phone,
+    # not on macOS. Opening SideStore alone never counts as a renewal.
+    if args.phone_route=='shortcut':
+        app,url='com.apple.shortcuts','shortcuts://run-shortcut?name=Refresh%20IPA'
+        instruction='Check Refresh IPA on iPhone and approve any prompts.'
+    else:
+        app,url=bundle,'sidestore://'
+        instruction='On iPhone, open My Apps and tap the days beside LiveContainer.'
+    emit('progress',text='Opening '+('Shortcuts' if args.phone_route=='shortcut' else 'SideStore')+' on iPhone…')
+    choose_usb(await asyncio.wait_for(list_devices(),5),serial)
+    try:
+        await apple_tool('/usr/bin/xcrun','devicectl','device','process','launch',
+                         '--device',serial,'--payload-url',url,app,timeout=20,environment=env)
+    except (DeviceError,OSError,TimeoutError) as exc:
+        raise PhoneRefreshUnverified('Could not confirm launch. Unlock the iPhone and check Xcode device support. '
+                                      'Check SideStore → My Apps before trying again. '+str(exc)[:300]) from exc
+
+    async def verify():
+        # Poll read-only state. SideStore may briefly replace the profile
+        # between reads. Never repeat the launch or touch a signing key.
+        for _ in range(12):
+            await asyncio.sleep(5)
+            try:
+                new,_=await inspect_target()
+            except RenewalTargetUnavailable:
+                continue
+            if profile_date(new)>profile_date(old):
+                validate_profile_replacement(old,new,bundle,serial,metadata)
+                emit_renewal_readback(bundle,profile_date(old).timestamp(),profile_date(new).timestamp())
+                return
+        raise TimeoutError()
+
+    emit('progress',text=instruction+' Checking profile expiry…')
+    try:
+        await asyncio.wait_for(verify(),65)
+    except Exception as exc:
+        reason='No later expiry appeared within a minute.' if isinstance(exc,TimeoutError) else 'The device or profile could not be verified.'
+        raise PhoneRefreshUnverified('A later compatible LiveContainer profile was not verified. '
+                                     'Check SideStore → My Apps and the VPN on iPhone, then click Reload List. '
+                                     +reason+' The request was not repeated.') from exc
 
 
 async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
@@ -2459,7 +2657,8 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
                                            renew_identifier=record['identifier'],clone=record.get('clone'),
                                            display_name=record.get('displayName'),new_bundle=record.get('customBundle'),
                                            version_override=record.get('versionOverride'),build_override=record.get('buildOverride'),cached_only=attempted_profile,
-                                           renewal_guard=(row['version'],row['profileExpiry'],current,record,archive))
+                                           renewal_guard=(row['version'],row['profileExpiry'],current,record,archive),
+                                           remove_extensions=record.get('removedExtensions'))
                 try:
                     renewed=await quick_install(renewal,serial,list_devices,connect,progress)
                     if isinstance(renewed,dict):
@@ -2508,6 +2707,7 @@ async def rename_saved_install(args,record,archive,serial,list_devices,connect,p
                 raise DeviceError('Saved IPA changed. Nothing was installed.')
             local=argparse.Namespace(**vars(args))
             local.path=str(snapshot)
+            local.remove_extensions=record.get('removedExtensions')
             signed=await quick_install(local,serial,list_devices,connect,progress)
         try:
             if library_entry(serial,target)!=(record,archive):
@@ -2654,7 +2854,7 @@ async def stage_managed_update(plan,snapshot,source,digest,serial,allow_reduced,
     signed=work/'signed.ipa'
     signing=argparse.Namespace(path=str(archive),output=str(signed),profile=None,bundle=source['bundleID'],
         new_bundle=bundle,allow_reduced=allow_reduced,display_name=plan['display'],
-        rename_base=plan['base'],rename_identifier=old['identifier'])
+        rename_base=plan['base'],rename_identifier=old['identifier'],remove_extensions=plan.get('remove_extensions',old.get('removedExtensions')))
     async def provide_profile(_):
         return profile_path
     candidate=await sign_ipa(signing,serial,profile_provider=provide_profile,required_team=old['team'],
@@ -2668,6 +2868,9 @@ async def stage_managed_update(plan,snapshot,source,digest,serial,allow_reduced,
         raise DeviceError('Signed update did not preserve the selected app identity or requested version. Nothing was installed.')
     new=dict(old,file=archive.name,sha256=digest,version=source['version'],name=source['name'],
              allowReduced=allow_reduced,installedAt=datetime.now(timezone.utc).isoformat())
+    removed=validated_removed_extensions(signing.remove_extensions)
+    if removed:new['removedExtensions']=removed
+    else:new.pop('removedExtensions',None)
     if isinstance(candidate.get('profileEvidence'),dict):new['lastIssuedProfile']=candidate['profileEvidence']
     new.pop('versionOverride',None);new.pop('buildOverride',None)
     if plan['display']!=source['name']:
@@ -2759,7 +2962,10 @@ async def managed_update_apps(args,serial,list_devices,connect,proxy_type,progre
                 raise DeviceError('The incoming IPA changed after selection. Choose it again.')
             for target in targets:
                 emit('progress',text='Checking existing app '+target['bundle']+'…')
-                plans.append(await prepare_managed_update(target,source,serial,list_devices,connect,proxy_type))
+                plan=await prepare_managed_update(target,source,serial,list_devices,connect,proxy_type)
+                requested=getattr(args,'remove_extensions',None)
+                plan['remove_extensions']=verify_extension_selection(source,plan['old'].get('removedExtensions') if requested is None else requested)
+                plans.append(plan)
             # Every selected copy must pass signing and local archive staging
             # before the first installation can change any device app.
             for index,plan in enumerate(plans):
@@ -2922,7 +3128,8 @@ async def duplicate_app(args, serial, list_devices, connect, proxy_type, progres
                            preferred_identity=record['identity'],allow_reduced=record['allowReduced'],
                            approve_provisioning=True,remember=True,clone=clone,
                            display_name=validated_display_name(getattr(args,'display_name',None)) or record.get('displayName'),
-                           version_override=record.get('versionOverride'),build_override=record.get('buildOverride'))
+                           version_override=record.get('versionOverride'),build_override=record.get('buildOverride'),
+                           remove_extensions=record.get('removedExtensions'))
     await install_and_remember(new,serial,list_devices,connect,progress)
 
 
@@ -3362,6 +3569,9 @@ async def run_action(args):
     if args.action == 'uninstall':
         validate_bundle_id(args.bundle)
     emit('progress', text='Connecting to the selected iPhone…')
+    if args.action=='refresh-iphone':
+        await refresh_on_iphone(args,serial,list_devices,create_using_usbmux,InstallationProxyService)
+        return
     if args.action=='review-update':
         await review_pending_update(args,serial,list_devices,create_using_usbmux,InstallationProxyService)
         return
@@ -3532,7 +3742,8 @@ def describe_error(exc, action):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'signing-doctor', 'quick-install', 'authorize-signing', 'renew', 'renew-all', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'rename-app', 'update-apps', 'review-update', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export'])
+    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'signing-doctor', 'quick-install', 'authorize-signing', 'renew', 'renew-all', 'refresh-iphone', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'rename-app', 'update-apps', 'review-update', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export'])
+    parser.add_argument('--phone-route',choices=('shortcut','sidestore'))
     parser.add_argument('--path')
     parser.add_argument('--device')
     parser.add_argument('--bundle')
@@ -3543,6 +3754,7 @@ def main(argv=None):
     parser.add_argument('--preferred-identity')
     parser.add_argument('--approve-provisioning', action='store_true')
     parser.add_argument('--allow-reduced', action='store_true')
+    parser.add_argument('--extension-selection', help='JSON array of explicitly omitted extension bundle IDs; [] keeps all.')
     parser.add_argument('--remember', action='store_true')
     parser.add_argument('--new-copy',action='store_true')
     parser.add_argument('--display-name')
@@ -3599,6 +3811,17 @@ def main(argv=None):
                 if args.action not in ('quick-install','sign'):raise DeviceError('Version overrides apply only when signing an IPA.')
                 validated_version(args.version_override);validated_version(args.build_override)
             if args.new_copy and args.action!='quick-install':raise DeviceError('Separate copy requires Quick Install.')
+            args.remove_extensions=None
+            if args.extension_selection is not None:
+                if args.action not in ('quick-install','sign','update-apps'):
+                    raise DeviceError('Extension selection applies only to signing an IPA.')
+                try:
+                    selection=json.loads(args.extension_selection)
+                except ValueError as exc:
+                    raise DeviceError('Invalid extension selection.') from exc
+                if not isinstance(selection,list):
+                    raise DeviceError('Invalid extension selection.')
+                args.remove_extensions=validated_removed_extensions(selection)
             if args.repair_profile_folder and (args.action not in ('renew','renew-all') or args.auto_renew or not args.approve_provisioning):
                 raise DeviceError('Moving misplaced IPA files requires an explicitly approved manual renewal.')
             if args.action == 'rename-app' and (not args.display_name or not args.app_version or not args.approve_provisioning):
@@ -3624,7 +3847,7 @@ def main(argv=None):
         emit('done')
         return 0
     except Exception as exc:
-        emit('error', text=describe_error(exc, args.action), code=getattr(exc,'code',None) if isinstance(exc,PROVISIONING_BLOCKERS+(ProfileFolderRepairRequired,ProfileNotExtended,InstallReadbackUnverified)) else None)
+        emit('error', text=describe_error(exc, args.action), code=getattr(exc,'code',None) if isinstance(exc,PROVISIONING_BLOCKERS+(ProfileFolderRepairRequired,ProfileNotExtended,InstallReadbackUnverified,PhoneRefreshUnverified)) else None)
         return 1
 
 

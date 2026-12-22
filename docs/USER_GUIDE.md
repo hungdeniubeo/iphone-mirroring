@@ -77,6 +77,14 @@ Use **Device → IPA Installer…** (⌘⇧I) to open the separate installer. It
 - App Store encrypted executables and unsupported embedded code are refused. Since v2.2.2 recognized, compatible embedded apps/extensions can be signed with individually authorized Apple profiles; incompatible extensions remain refused. If original entitlements are unavailable to your team, the default is to refuse; explicitly enable **Allow removing unsupported capabilities** only if you accept possible loss of features. No DRM removal or bypass of iOS verification.
 - Free Personal Team profiles expire after 7 days. Leave **Save original for renewal** checked in IPA Installer to archive the original on this Mac. Apple limits installed apps per device and registered IDs/devices. Use Renew or Renew All to refresh compatible development profiles directly; a saved original is the fallback and remains necessary for Duplicate. Optional Auto Renew works only while iPhoneMirror is open and the trusted iPhone is connected. See [Apple's developer account overview](https://developer.apple.com/help/account/basics/about-your-developer-account/). Xcode and Apple services must be available when new provisioning is required. The signing access test moves the initial Keychain authorization into setup. Quick Install prefers the tested key when its profile permits it; another key or Apple/Xcode/device authorization can still require confirmation. This is personal development signing, not App Store distribution.
 
+### Choose app extensions before signing (v2.2.18)
+
+After choosing an IPA, press **App Extensions…** beside Rename IPA. The list shows the display name, original bundle ID and extension point of recognized directly embedded extensions in PlugIns or Extensions. All are checked by default for a new install. Uncheck only those you do not need and select **Apply**. The button shows the count kept. Then use **Sign & Install** or **Advanced → Sign IPA with profile…**. Each removed extension is deleted from the private temporary signing copy before Apple profile requests. The original IPA is never changed. Other embedded apps and unsupported or ambiguous extensions are not selectable; normal signing checks still apply.
+
+Removing an extension may break widgets, sharing, file access, notifications or other app features. It reduces the number of profiles that may be needed, but does not remove registered App IDs, free an installed-app slot, or reset Apple's quota. If Apple has not issued a required ID, wait for registration capacity or use an existing authorized ID. Installing an already-signed IPA does not apply these edits.
+
+**Save original for renewal** retains the untouched original IPA plus the chosen exclusions. A later managed renewal, rename or duplicate reuses that selection. Managed updates default to each installed copy's saved settings; applying a new selection explicitly overrides all selected copies, including selecting all to keep every extension. If an old excluded extension is missing in a newer archive, review App Extensions again and apply a new selection before signing. No extension is removed automatically when Apple rejects provisioning.
+
 ### Advanced and installed apps
 
 Use **Advanced… → Sign IPA with profile…** for a manual local signed copy (choose a `.mobileprovision`, matching bundle ID and new output filename). Profiles are usually in `~/Library/Developer/Xcode/UserData/Provisioning Profiles` or `~/Library/MobileDevice/Provisioning Profiles`. **Advanced… → Install already-signed IPA…** installs the selected IPA without resigning it. The developer-package setting only controls that manual install mode; it is not a signing bypass. The main Install button installs the manual signed copy directly after a successful manual signing operation.
@@ -117,6 +125,20 @@ Two separate native sheets share a single guarded device-operation coordinator. 
 ## App Manager 2.1.0
 
 The App Manager dashboard keeps device status, selected-app details, searchable apps, renewal buttons and profile counters together. v2.1.3 adds restrained light/dark cards, subtle borders and shadows, clear primary Renew actions, row and button hover, and a profile-only renewal status. v2.1.4 centers icon-and-label groups in all manager action buttons, including inline Renew, while preserving their hover and disabled states. Signing and installation are in the separate IPA Installer. Select an app to enable its **Auto Renew** checkbox (off by default, per device and bundle). When iPhoneMirror is open, connected and idle, it checks for known profiles due within the configured 24/48/72-hour window (24 hours by default) and attempts renewal once for each expiry, using the existing exact identity and newer-profile checks. Apple may decline a later profile; retry manually if needed. Quit stops automatic checks. Disable the checkbox to stop future attempts for that app.
+
+### Refresh LiveContainer through SideStore
+
+**Reload List** reads the apps and expiry dates from the connected iPhone. It does not renew any profiles.
+
+For a LiveContainer installation with a current, matching development profile and no eligible Mac renewal, **Refresh…** offers a manual handoff to the iPhone. Use this with the **LiveContainer + SideStore** edition. The bundle ID alone cannot confirm whether your copy includes SideStore.
+
+1. Connect one unlocked, trusted iPhone over USB. Enable Developer Mode and prepare the phone in Xcode. On iPhone, connect Wi-Fi and your working SideStore VPN.
+2. In **App Manager**, click **Refresh…** beside **LiveContainer**. Choose one of the following.
+   - **Open SideStore** asks the iPhone to open SideStore. In **My Apps**, tap the days next to **LiveContainer** to refresh just that app. If SideStore does not appear, open it inside LiveContainer yourself.
+   - **Run Shortcut** asks the iPhone to run your existing shortcut named exactly `Refresh IPA`. Check its actions first. The [LiveContainer shortcut](https://livecontainer.github.io/docs/installation/lc_sidestore) uses **Refresh All Apps** and can refresh other apps managed by SideStore. Only run a shortcut you trust.
+3. Keep the phone connected and respond to any prompts. Unimirror checks for a later compatible main profile for about a minute. A launch alone cannot produce a verified result. If the expiry is unchanged or cannot be checked, inspect SideStore and use **Reload List** before trying again.
+
+This option never runs in **Renew All** or **Auto Renew** on Mac. The **Renew ready** count covers Mac renewals. No IPA or signing key is transferred for this handoff. If the app has already expired, restore a working installation using its original installation method first.
 
 ### Auto Renew controls and history (v2.2.4)
 

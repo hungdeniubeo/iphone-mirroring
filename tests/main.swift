@@ -40,6 +40,16 @@ let managerApps=[
     ManagerApp(bundleID:"com.example.grocery",name:"Bách Hóa Xanh",version:"3.0.9"),
     ManagerApp(bundleID:"com.example.notes",name:"Notes",version:"1.0")
 ]
+test("ipa-extensions/explicit-selection-versus-saved-policy") {
+    let rows=[IPAExtension(bundleID:"com.example.share",name:"Share",point:"com.apple.share-services"),
+              IPAExtension(bundleID:"com.example.widget",name:"Widget",point:"com.apple.widgetkit-extension")]
+    var selection=IPAExtensionSelection()
+    try expect(selection.keptCount(rows)==2 && selection.arguments.isEmpty,"default keeps all and preserves saved update policies")
+    selection.removed=["com.example.share"]
+    try expect(selection.keptCount(rows)==1 && selection.arguments==["--extension-selection=[\"com.example.share\"]"],"only explicit ID removed")
+    selection.removed=[]
+    try expect(selection.keptCount(rows)==2 && selection.arguments==["--extension-selection=[]"],"explicit keep-all overrides saved policy")
+}
 test("managed-update/exact-origin-and-distinct-copies") {
     let original="com.example.demo"
     let first=ManagerApp(bundleID:"test.copy.a",name:"Demo",version:"6.34.0",updateOriginal:original,updateBuild:"1282.0.215",updateReady:true)
@@ -660,6 +670,25 @@ test("manager-bundle/full-identifier-target") {
     let changed=ManagerApp(bundleID:longID,name:"Same name",version:"2")
     try expect(target.resolveInstalled(in:[changed],deviceID:"phone-a",busy:false)==nil,"stale version")
     try expect(target.resolve(in:[b],deviceID:"phone-a",busy:false)==nil,"copying does not enable renewal")
+}
+test("manager-renew/iphone-handoff-is-manual-only") {
+    let now=Date().timeIntervalSince1970
+    var app=ManagerApp(bundleID:"com.kdt.livecontainer.TESTTEAM01",name:"LiveContainer",version:"3.8.0",profileExpiry:now+3600,renewalMethod:"iphone")
+    let target=ManagerRenewalTarget(deviceID:"phone",bundleID:app.bundleID,version:app.version)
+    try expect(app.canManualRenew && app.manualButtonTitle=="Refresh…" && app.renewalLabel.contains("SideStore"),"manual phone refresh")
+    try expect(!app.canRenew && !AutoRenewPolicy.due(app),"no batch or unattended shortcut")
+    try expect(target.resolve(in:[app],deviceID:"phone",busy:false) != nil,"exact phone")
+    try expect(target.resolve(in:[app],deviceID:"other",busy:false)==nil,"swapped device")
+    try expect(target.resolve(in:[app],deviceID:"phone",busy:true)==nil,"busy")
+    let history=RenewalHistoryStore.entries(apps:[app],readbacks:[:],automatic:false,completed:false,code:"phone_refresh_unverified")
+    try expect(history.first?.outcome == .unverified && history.first?.newExpiry==nil && history.first?.nextStep=="Check SideStore","no expiry claim from a handoff")
+    app.updatePending=true
+    try expect(!app.canManualRenew,"interrupted update")
+    app.updatePending=false
+    app.profileExpiry=now-10
+    try expect(!app.canManualRenew,"expired app cannot launch")
+    app.profileExpiry=nil
+    try expect(!app.canManualRenew,"no verified profile")
 }
 test("manager-renew/eligibility") {
     let now=Date().timeIntervalSince1970
