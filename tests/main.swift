@@ -720,6 +720,18 @@ test("manager-renew/external-link-manual-only") {
     app.updatePending=false;app.linkedRenewal=false
     try expect(app.needsLink && !app.canManualRenew,"relink stale version")
 }
+test("smart-renew/discovery-cannot-enable-signing") {
+    let json="""
+    {"deviceID":"phone","app":{"bundleID":"com.example.demo","name":"Demo","version":"1.2"},"build":"23","route":"blocked","detail":"Missing signing key","keyStatus":"Keychain unavailable","search":{"backups":["/home/test/old.p12"],"ipas":["/home/test/app.ipa"],"partial":true,"lookedForBackups":true}}
+    """
+    let report=try JSONDecoder().decode(SmartRenewalReport.self,from:Data(json.utf8))
+    try expect(report.search?.backups.count==1 && report.search?.ipas.count==1 && report.search?.partial==true,"show possible sources and incomplete scans")
+    try expect(report.keyStatus != nil && report.actionTitle=="Close" && report.path==nil,"discovery cannot authorize signing")
+    let home=FileManager.default.homeDirectoryForCurrentUser
+    try expect(SmartRenewalSearch.canReveal(home.appendingPathComponent("Demo.P12").path,home:home),"trusted home path")
+    try expect(!SmartRenewalSearch.canReveal(home.path+"-other/key.p12",home:home),"reject sibling directory")
+    try expect(!SmartRenewalSearch.canReveal(home.appendingPathComponent("secret.txt").path,home:home),"reject unrelated files")
+}
 test("smart-renew/profile-without-source-ipa") {
     let json="""
     {"deviceID":"phone","app":{"bundleID":"com.example.demo","name":"Demo","version":"1.2","profileExpiry":1800000000,"profileRenewable":true,"renewable":true},"build":"23","route":"profile","detail":"Renew profile"}

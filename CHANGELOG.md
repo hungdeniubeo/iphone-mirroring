@@ -1,3 +1,8 @@
+# 2.2.22
+
+- Smart Renew checks Keychain and searches the home folder for missing signing backups and matching IPA files when needed. It reports incomplete searches and distinguishes Keychain errors from missing keys.
+- Reveal unverified .p12 backups in Finder and check again after restoring a trusted identity. Review multiple matching IPAs from App Manager. Profile-only renewal remains the first choice.
+
 # 2.2.21
 
 - Select an installed app in App Manager and click Smart Renew. The check starts with the iPhone and Mac signing identities. No IPA selection is required to start.

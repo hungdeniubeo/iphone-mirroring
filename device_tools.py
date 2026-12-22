@@ -8,6 +8,8 @@ The iOS installation service remains the authority on signatures and provisionin
 from __future__ import annotations
 
 import argparse
+from collections import deque
+import time
 import asyncio
 import base64
 import contextlib
@@ -1854,11 +1856,13 @@ def annotate_profile_expiry(rows, raw, profiles, serial=None, identities=None):
     return rows
 
 
-async def local_renewal_identities():
+async def local_renewal_identities(*,strict=False):
     if sys.platform!='darwin':return ''
     try:
         return (await apple_tool(SECURITY,'find-identity','-v','-p','codesigning',timeout=10)).decode('utf-8',errors='replace')
-    except (DeviceError,OSError,TimeoutError):
+    except (DeviceError,OSError,TimeoutError) as exc:
+        if strict:
+            raise DeviceError('Keychain could not be checked. Unlock the login keychain and run Smart Renew again.') from exc
         return ''
 
 
@@ -3948,20 +3952,90 @@ async def read_smart_sign(args,serial,connect,proxy_type):
     emit('smart-sign',smartSign=report,apps=rows)
 
 
-def renewal_sources():
-    """Only the existing recovery/cache locations and loose Downloads IPAs."""
-    yield from cached_ipa_candidates()
-    downloads=Path.home()/'Downloads'
-    try:
-        if downloads.is_symlink() or not downloads.is_dir():return
-        count=0
-        for i,path in enumerate(downloads.iterdir()):
-            if i>=2048 or count>=64:break
-            if path.suffix.lower()=='.ipa' and not path.is_symlink() and path.is_file():
-                count+=1
-                yield path
-    except OSError:
-        return
+def renewal_sources(search, *, include_ipa=True, include_backups=True, seconds=20, max_entries=500000):
+    """Look for regular files in this user's home. Never open PKCS#12 files."""
+    home=Path.home()
+    deadline=time.monotonic()+seconds
+    seen=set()
+    checked=0
+    visited=0
+    queue=deque([home])
+    # Keep device-scoped library records and interrupted installs private to
+    # their existing validation path. Never rediscover an unverified archive.
+    excluded={library_root(),home/'.Trash'}
+    priority={'Downloads':0,'Desktop':1,'Documents':2,'Library':3}
+    while queue:
+        folder=queue.popleft()
+        if time.monotonic()>=deadline:
+            search['partial']=True
+            return
+        try:
+            if folder.is_symlink():continue
+            children=[]
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    visited+=1
+                    if visited>max_entries or time.monotonic()>=deadline:
+                        search['partial']=True
+                        return
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            path=Path(entry.path)
+                            if path not in excluded:children.append(path)
+                            continue
+                        suffix=entry.name.lower()
+                        backup=include_backups and suffix.endswith('.p12')
+                        if not backup and not (include_ipa and suffix.endswith('.ipa')):continue
+                        info=entry.stat(follow_symlinks=False)
+                        if not stat.S_ISREG(info.st_mode) or not info.st_size:continue
+                        if getattr(info,'st_flags',0) & getattr(stat,'SF_DATALESS',0x40000000):
+                            search['partial']=True
+                            continue
+                        # Paths go only to the native review dialog. Skip file
+                        # names which could forge lines or fail JSON decoding.
+                        if not entry.path.isprintable() or len(entry.path)>4096:
+                            search['partial']=True
+                            continue
+                        identity=(info.st_dev,info.st_ino,backup)
+                        if identity in seen:continue
+                        seen.add(identity)
+                        if backup:
+                            if len(search['backups'])<32:search['backups'].append(entry.path)
+                            else:search['partial']=True
+                        elif info.st_size>MAX_IPA:
+                            search['partial']=True
+                        else:
+                            if checked>=256:
+                                search['partial']=True
+                                continue
+                            checked+=1
+                            yield Path(entry.path)
+                    except OSError:
+                        search['partial']=True
+            if folder==home:
+                children.sort(key=lambda path:priority.get(path.name,4))
+            queue.extend(children)
+        except OSError:
+            search['partial']=True
+
+
+def renewal_search(bundle,version,build,team,*,include_ipa=True,include_backups=True):
+    """Return metadata candidates, never authorize signing from discovery."""
+    search=dict(backups=[],ipas=[],partial=False,lookedForBackups=include_backups)
+    targets='signing backups and matching IPAs' if include_backups and include_ipa else ('signing backups' if include_backups else 'matching IPAs')
+    emit('progress',text='Searching your home folder for '+targets+'…')
+    for path in renewal_sources(search,include_ipa=include_ipa,include_backups=include_backups):
+        try:
+            renewal_source(path,bundle,version,build,team)
+            if len(search['ipas'])<20:search['ipas'].append(str(path))
+            else:search['partial']=True
+        except (DeviceError,ValueError,TypeError,KeyError,zipfile.BadZipFile,RuntimeError):
+            continue
+        except OSError:
+            search['partial']=True
+    search['backups'].sort(key=str.casefold)
+    search['ipas'].sort(key=str.casefold)
+    return search
 
 
 def renewal_source(path,bundle,version,build,team):
@@ -3982,8 +4056,15 @@ def smart_renewal_plan(serial,row,meta,profiles,identities,teams,mode=None,chose
     bundle=row['bundleID'];version=row['version']
     build=text_value(meta.get('CFBundleVersion'),'Unknown')
     team=None
+    search=None
+    available={fingerprint.upper() for fingerprint,_ in IDENTITY_RE.findall(identities)}
+    key_status=None
+    original_available=False
     def result(route,detail,**extra):
-        return dict(deviceID=serial,app=row,build=build,route=route,detail=detail,team=team,**extra)
+        report=dict(deviceID=serial,app=row,build=build,route=route,detail=detail,team=team,**extra)
+        if search is not None:report['search']=search
+        if key_status:report['keyStatus']=key_status
+        return report
     if mode is False:
         return result('blocked','Enable Developer Mode on the iPhone and try again.')
     if meta.get('IsAppStoreVendable') is True or meta.get('iTunesMetadata'):
@@ -3994,6 +4075,7 @@ def smart_renewal_plan(serial,row,meta,profiles,identities,teams,mode=None,chose
         return result('blocked','The installed version or build is unavailable. Unlock the iPhone and reload the list.')
     if row.get('profileRenewable'):
         _,team,_=direct_profile_choice(bundle,meta,profiles,serial,identities)
+        key_status='Keychain · compatible signing identity found'
         return result('profile','A compatible profile and signing key are available. Request a newer profile for this app only. No IPA is needed and the app will not be reinstalled.')
     if row.get('renewalMethod')=='iphone' and row.get('profileExpiry',0)>datetime.now(timezone.utc).timestamp():
         return result('phone','Refresh LiveContainer on the iPhone with its built-in SideStore. Connect to Wi-Fi and the SideStore VPN first.')
@@ -4006,7 +4088,10 @@ def smart_renewal_plan(serial,row,meta,profiles,identities,teams,mode=None,chose
         team=record['team']
         signer=next((t for t in teams if t['id']==team and t['identity']==record['identity']),None)
         if not signer:
-            return result('blocked','Restore the original Apple Development certificate and private key in Keychain. The saved IPA cannot replace that key.')
+            key_status='Keychain · original managed signing key missing'
+            search=renewal_search(bundle,version,build,team,include_ipa=False)
+            return result('blocked','Keep the installed app. The IPA Library has a record for this app. Restore its original Apple Development certificate and private key, then check again.')
+        key_status='Keychain · saved signing identity found'
         try:
             if record['version']!=version or record_build(record,archive)!=build or file_digest(archive)!=record['sha256']:
                 raise DeviceError('The managed archive differs from its saved checksum or the installed build. Restore the matching library record first.')
@@ -4024,10 +4109,18 @@ def smart_renewal_plan(serial,row,meta,profiles,identities,teams,mode=None,chose
         return result('blocked','The managed IPA or its record is missing or damaged. Restore the IPA Library backup before retrying.')
     try:
         _,_,old,identifier,team,identity,_=external_target(bundle,{bundle:meta},profiles,serial)
-        if not any(t['id']==team for t in teams):
-            return result('blocked','No usable Apple Development private key for Team '+team+'. Sign in to the original Team in Xcode or import its certificate and private key. Choosing an IPA cannot fix this.')
+        original_available=identity in available
+        same_team=any(t['id']==team for t in teams)
+        key_status=('Keychain · original signing identity found' if original_available else
+                    'Keychain · another key from the original Team is available' if same_team else
+                    'Keychain · no valid signing key for this Team')
+        if not same_team:
+            search=renewal_search(bundle,version,build,team)
+            return result('blocked','Keep the installed app. Restore the original signing identity for Team '+team+' in Keychain and check again. A matching IPA alone cannot authorize renewal.')
         linked_entitlements(bundle,meta,old,profiles,serial)
     except DeviceError as exc:
+        if team and not original_available:
+            search=renewal_search(bundle,version,build,team,include_ipa=False)
         return result('blocked',str(exc))
     linked=linked_ipa_entry(serial,bundle)
     if linked and not chosen:
@@ -4037,30 +4130,30 @@ def smart_renewal_plan(serial,row,meta,profiles,identities,teams,mode=None,chose
                 source,omitted=renewal_source(archive,bundle,version,build,team)
                 if source==record['original'] and file_digest(archive)==record['sha256']:
                     linked_entitlements(bundle,meta,old,profiles,serial,source)
+                    if not original_available:
+                        search=renewal_search(bundle,version,build,team,include_ipa=False)
                     if set(omitted)==set(record.get('removedExtensions') or []):
                         return result('linked','The linked IPA, Apple Team and installed entitlements match. Re-sign the saved copy using a valid key from the original Team.',digest=record['sha256'])
                     return result('found','The linked IPA needs your approval to omit source extensions before renewal.',path=str(archive),digest=record['sha256'],omissions=omitted)
             except (DeviceError,OSError,ValueError):
                 pass
-    # A source file is useful only after verifying an external installation,
-    # a usable key from its original Team and compatible installed capabilities.
-    matches=[]
-    if not chosen:emit('progress',text='Looking for a matching IPA in local caches and Downloads…')
-    for path in ([Path(chosen)] if chosen else renewal_sources()):
-        try:
-            source,omitted=renewal_source(path,bundle,version,build,team)
-            try:linked_entitlements(bundle,meta,old,profiles,serial,source)
-            except DeviceError as exc:return result('blocked',str(exc))
-            matches.append((path,omitted))
-            if len(matches)>1:break
-        except (DeviceError,OSError,ValueError,TypeError,KeyError,zipfile.BadZipFile) as exc:
-            if chosen:return result('choose',str(exc))
-    if len(matches)==1:
-        path,omitted=matches[0]
-        return result('found','The Bundle ID, version and build match. Confirm this is the trusted IPA you used. Matching metadata alone cannot prove its origin.',path=str(path),digest=file_digest(path),omissions=omitted)
-    if matches:
-        return result('choose','Multiple IPA files match. Choose the one you originally installed before linking it.')
-    return result('choose','Profile-only renewal is unavailable. A key from the original Team can re-sign this app. No compatible local archive was found. Choose the exact IPA for this version and build.')
+    if not chosen:
+        search=renewal_search(bundle,version,build,team,include_backups=not original_available)
+        if len(search['ipas'])>1:
+            return result('choose','Multiple IPA files match this installation. Select a trusted copy for review.')
+        if not search['ipas']:
+            return result('choose','No matching IPA was found in the locations checked. A key from the same Team can re-sign the exact installed version and build.')
+        chosen=search['ipas'][0]
+    try:
+        source,omitted=renewal_source(chosen,bundle,version,build,team)
+        digest=file_digest(Path(chosen))
+    except (DeviceError,OSError,ValueError,TypeError,KeyError,zipfile.BadZipFile,RuntimeError) as exc:
+        return result('choose',str(exc))
+    try:
+        linked_entitlements(bundle,meta,old,profiles,serial,source)
+    except DeviceError as exc:
+        return result('blocked',str(exc))
+    return result('found','Check that you trust this IPA. Its identifier, version and build match. Linking saves a copy locally and leaves the installed app unchanged.',path=str(chosen),digest=digest,omissions=omitted)
 
 
 async def read_smart_renewal(args,serial,connect,proxy_type):
@@ -4079,14 +4172,14 @@ async def read_smart_renewal(args,serial,connect,proxy_type):
         raise DeviceError('Selected app or version changed. Reload App Manager.')
     if args.source_build and text_value(raw[bundle].get('CFBundleVersion'),'Unknown')!=args.source_build:
         raise DeviceError('The installed build changed. Check the app again.')
-    identities=await local_renewal_identities()
+    identities=await local_renewal_identities(strict=True)
     row=annotate_library(annotate_profile_expiry(rows,raw,profiles,serial,identities),serial,raw)[0]
     teams=[]
     if (mode is not False and not row.get('profileRenewable') and row.get('renewalMethod')!='iphone'
             and not row.get('updatePending') and not raw[bundle].get('IsAppStoreVendable') and not raw[bundle].get('iTunesMetadata')):
         saved=library_entry(serial,bundle)
         teams=await signing_teams(saved[0]['identity'] if saved else None)
-    plan=smart_renewal_plan(serial,row,raw[bundle],profiles,identities,teams,mode,args.path)
+    plan=await asyncio.to_thread(smart_renewal_plan,serial,row,raw[bundle],profiles,identities,teams,mode,args.path)
     emit('smart-renew',smartRenewal=plan)
 
 

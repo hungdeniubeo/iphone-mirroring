@@ -52,7 +52,7 @@ class ManagerSmartRenewalTests(unittest.IsolatedAsyncioTestCase):
         self.sign=self.enterContext(patch.object(dt,'sign_ipa',AsyncMock(side_effect=AssertionError('unexpected signing'))))
         self.install=self.enterContext(patch.object(dt,'verified_install',AsyncMock(side_effect=AssertionError('unexpected install'))))
         self.enterContext(patch.object(dt,'get_quick_profile',AsyncMock(side_effect=AssertionError('unexpected provisioning'))))
-        self.enterContext(patch.object(dt,'local_renewal_identities',AsyncMock(side_effect=lambda:self.ids)))
+        self.enterContext(patch.object(dt,'local_renewal_identities',AsyncMock(side_effect=lambda **kwargs:self.ids)))
         self.enterContext(patch.object(dt,'signing_teams',AsyncMock(side_effect=lambda *a:self.teams)))
 
     def ipa(self,name='Demo.ipa',bundle=BUNDLE,build='23',cryptid=0,widget=False):
@@ -100,8 +100,8 @@ class ManagerSmartRenewalTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_team_does_not_ask_for_file(self):
         for teams in ([],[dict(id='OTHERTEAM1',identity='F'*40)]):
             self.teams=teams
-            with patch.object(dt,'renewal_sources',side_effect=AssertionError('no archive can fix this')):
-                plan=await self.scan('blocked')
+            plan=await self.scan('blocked')
+            self.assertNotIn('path',plan)
             self.assertIn(TEAM,plan['detail'])
 
     async def test_no_archive_external_may_choose_exact_ipa(self):
@@ -116,8 +116,11 @@ class ManagerSmartRenewalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(found['path'],str(path))
         self.assertFalse(dt.library_root().exists())
         await self.link(found);path.unlink()
-        with patch.object(dt,'renewal_sources',side_effect=AssertionError('use the link')):
+        backup=self.root/'saved.p12';backup.write_bytes(b'example')
+        with patch.object(dt,'renewal_sources',wraps=dt.renewal_sources) as look:
             linked=await self.scan('linked')
+        self.assertFalse(look.call_args.kwargs['include_ipa'])
+        self.assertEqual(linked['search']['backups'],[str(backup)])
         self.assertTrue(linked['app']['linkedRenewal'])
         self.assertEqual(found['digest'],linked['digest'])
         self.sign.assert_not_awaited();self.install.assert_not_awaited()
@@ -132,19 +135,25 @@ class ManagerSmartRenewalTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_automatic_choice_between_matches(self):
         self.ipa();second=self.ipa('another.ipa')
-        self.assertIn('Multiple',(await self.scan('choose'))['detail'])
+        report=await self.scan('choose')
+        self.assertIn('Multiple',report['detail'])
+        self.assertEqual(report['search']['ipas'],[str(second),str(self.downloads/'Demo.ipa')])
+        self.assertNotIn('digest',report)
         self.args.path=str(second)
         self.assertEqual((await self.scan('found'))['path'],str(second))
 
-    async def test_downloads_not_recursive_symlinks_and_bad_files_skipped(self):
-        path=self.ipa();outside=self.root/'outside.ipa';path.rename(outside);path.symlink_to(outside)
+    async def test_recursive_search_skips_symlinks_and_bad_files(self):
+        trash=self.root/'.Trash';trash.mkdir()
+        path=self.ipa();outside=trash/'outside.ipa';path.rename(outside);path.symlink_to(outside)
+        (self.downloads/'redirect').symlink_to(trash,target_is_directory=True)
         self.ipa('wrong.ipa',bundle='com.other.demo')
         self.ipa('old.ipa',build='21')
         self.ipa('encrypted.ipa',cryptid=1)
         (self.downloads/'invalid.ipa').write_bytes(b'invalid')
         (self.downloads/'nested').mkdir()
-        self.ipa('nested/internal.ipa')
         await self.scan('choose')
+        valid=self.ipa('nested/internal.ipa')
+        self.assertEqual((await self.scan('found'))['path'],str(valid))
         self.args.path=str(path);await self.scan('choose')
 
     async def test_cache_source_requires_explicit_review(self):
@@ -160,7 +169,7 @@ class ManagerSmartRenewalTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(dt.linked_ipa_entry(SERIAL,TARGET))
 
     async def test_unknown_or_unsupported_app_never_asks_for_file(self):
-        with patch.object(dt,'renewal_sources',side_effect=AssertionError('no file request')):
+        with patch.object(dt,'renewal_source',side_effect=AssertionError('no IPA inspection')):
             self.meta['IsAppStoreVendable']=True;await self.scan('blocked')
             self.meta.pop('IsAppStoreVendable');self.meta['AppExtensions']=['widget'];await self.scan('blocked')
             self.meta.pop('AppExtensions');self.meta.pop('Entitlements');await self.scan('blocked')
@@ -236,3 +245,94 @@ class ManagerSmartRenewalTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(dt,'read_device_profiles',AsyncMock(side_effect=dt.DeviceError('USB profile read failed'))), \
              patch.object(dt,'renewal_sources',side_effect=AssertionError('do not suggest files')):
             with self.assertRaisesRegex(dt.DeviceError,'USB profile read failed'):await self.scan('choose')
+
+    async def test_missing_team_can_discover_but_never_sign(self):
+        self.teams=[]
+        folder=self.root/'Documents'/'Archives';folder.mkdir(parents=True)
+        backup=folder/'My signing backup.P12';backup.write_bytes(b'private example')
+        ipa=self.ipa().rename(folder/'unrelated-name.IPA')
+        plan=await self.scan('blocked')
+        self.assertIn('no valid signing key',plan['keyStatus'])
+        self.assertEqual(plan['search'],dict(ipas=[str(ipa)],backups=[str(backup)],partial=False,lookedForBackups=True))
+        self.assertNotIn('private example',json.dumps(plan))
+        self.assertNotIn('digest',plan);self.assertNotIn('path',plan)
+        self.assertFalse(dt.library_root().exists())
+        self.sign.assert_not_awaited();self.install.assert_not_awaited()
+
+    async def test_backup_metadata_only_then_recheck_original(self):
+        backup=self.root/'original.p12';backup.write_bytes(b'example')
+        with patch.object(Path,'open',side_effect=AssertionError('do not open a key backup')):
+            report=await self.scan('choose')
+        self.assertEqual(report['search']['backups'],[str(backup)])
+        self.assertIn('another key',report['keyStatus'])
+        self.ids=KEYS;self.teams=[SIGNER]
+        with patch.object(dt,'renewal_sources',side_effect=AssertionError('no search needed')):
+            report=await self.scan('profile')
+        self.assertNotIn('search',report)
+        self.assertIn('compatible',report['keyStatus'])
+
+    async def test_ignored_paths_and_hardlinks(self):
+        backup=self.downloads/'saved.p12';backup.write_bytes(b'test')
+        (self.downloads/'again.p12').hardlink_to(backup)
+        (self.downloads/'redirect.p12').symlink_to(backup)
+        (self.downloads/'empty.p12').touch()
+        for folder in (self.root/'.Trash',dt.library_root()):
+            folder.mkdir(parents=True)
+            (folder/'skip.p12').write_bytes(b'test')
+            self.ipa().rename(folder/'skip.ipa')
+        report=await self.scan('choose')
+        self.assertEqual(len(report['search']['backups']),1)
+        self.assertTrue(backup.samefile(report['search']['backups'][0]))
+
+    async def test_inaccessible_directory_preserves_matches(self):
+        path=self.ipa()
+        denied=self.root/'no access';denied.mkdir()
+        scandir=dt.os.scandir
+        def limited(folder):
+            if folder==denied:raise PermissionError()
+            return scandir(folder)
+        with patch.object(dt.os,'scandir',side_effect=limited):
+            report=await self.scan('found')
+        self.assertEqual(report['path'],str(path))
+        self.assertTrue(report['search']['partial'])
+
+    def test_discovery_budget_is_reported(self):
+        self.ipa()
+        for kwargs in (dict(seconds=0),dict(max_entries=0)):
+            search=dict(backups=[],partial=False)
+            self.assertEqual(list(dt.renewal_sources(search,**kwargs)),[])
+            self.assertTrue(search['partial'])
+
+    async def test_backup_count_is_bounded(self):
+        for i in range(35):(self.downloads/f'{i}.p12').write_bytes(b'example')
+        report=await self.scan('choose')
+        self.assertEqual(len(report['search']['backups']),32)
+        self.assertTrue(report['search']['partial'])
+
+    async def test_managed_key_recovery_does_not_substitute_ipa(self):
+        self.ipa();await self.managed()
+        self.ids='';self.teams=[ALTERNATE]
+        backup=self.root/'managed.p12';backup.write_bytes(b'example')
+        report=await self.scan('blocked')
+        self.assertEqual(report['search']['backups'],[str(backup)])
+        self.assertEqual(report['search']['ipas'],[])
+        self.assertNotIn('path',report)
+
+    async def test_explicit_selection_does_not_repeat_home_scan(self):
+        self.args.path=str(self.ipa())
+        with patch.object(dt,'renewal_sources',side_effect=AssertionError('no repeated home scan')):
+            report=await self.scan('found')
+        self.assertNotIn('search',report)
+
+
+class KeychainDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_checks_valid_identities_only(self):
+        with patch.object(dt.sys,'platform','darwin'),patch.object(dt,'apple_tool',AsyncMock(return_value=KEYS.encode())) as tool:
+            self.assertEqual(await dt.local_renewal_identities(strict=True),KEYS)
+            tool.assert_awaited_once_with(dt.SECURITY,'find-identity','-v','-p','codesigning',timeout=10)
+
+    async def test_keychain_failure_is_not_missing_key(self):
+        with patch.object(dt.sys,'platform','darwin'),patch.object(dt,'apple_tool',AsyncMock(side_effect=dt.DeviceError('failed'))):
+            with self.assertRaisesRegex(dt.DeviceError,'Keychain could not be checked'):
+                await dt.local_renewal_identities(strict=True)
+            self.assertEqual(await dt.local_renewal_identities(),'')
