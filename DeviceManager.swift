@@ -25,6 +25,9 @@ struct ManagerApp: Decodable {
     var updateBuild:String?
     var updateReady:Bool?
     var updatePending:Bool?
+    var canLinkIPA:Bool?
+    var externalLinked:Bool?
+    var linkedRenewal:Bool?
     func expiryLabel(now:Date = Date())->String {
         guard let seconds=profileExpiry,seconds.isFinite,abs(seconds)<253402300800 else{return "Unknown"}
         let remaining=seconds-now.timeIntervalSince1970
@@ -46,14 +49,20 @@ struct ManagerApp: Decodable {
         renewalMethod=="iphone" && !canRenew && updatePending != true &&
             (knownExpiry ?? 0)>Date().timeIntervalSince1970
     }
-    var canManualRenew:Bool {canRenew || canRecoverRenewal || canRefreshOnPhone}
-    var manualButtonTitle:String {canRefreshOnPhone ? "Refresh…":"Renew"}
+    var canLinkExisting:Bool {canLinkIPA==true && knownExpiry != nil && librarySaved != true && updatePending != true}
+    var canRenewLinked:Bool {canLinkExisting && externalLinked==true && linkedRenewal==true && !canRenew && !canRefreshOnPhone}
+    var needsLink:Bool {canLinkExisting && !canRenew && !canRefreshOnPhone && !canRenewLinked}
+    var canManualRenew:Bool {canRenew || canRecoverRenewal || canRefreshOnPhone || canRenewLinked}
+    var canActOnRenew:Bool {canManualRenew || needsLink}
+    var manualButtonTitle:String {canRefreshOnPhone ? "Refresh…":(needsLink ? "Link IPA…":(canRenewLinked ? "Renew…":"Renew"))}
     var renewalLabel:String {
         if updatePending==true && profileRenewable != true {return "Update needs verification"}
         if canRefreshOnPhone {return "Refresh on iPhone · SideStore"}
         if profileRenewable==true && canRenew {return "Profile renewal · no IPA needed"}
         if canRenew {return "Cached IPA renewal"}
         if canRecoverRenewal {return "Expiry unknown · manual Renew"}
+        if canRenewLinked {return "Linked IPA · manual Renew"}
+        if needsLink {return externalLinked==true ? "Link current IPA version":"Link Existing IPA"}
         if librarySaved==true {return "Original IPA saved · check profile"}
         return knownExpiry==nil ? "No matching development profile":"Renewal unavailable"
     }
@@ -156,7 +165,7 @@ struct ManagerRenewalTarget:Equatable {
         return apps.first{$0.bundleID==bundleID && $0.version==version}
     }
     func resolve(in apps:[ManagerApp],deviceID current:String?,busy:Bool)->ManagerApp? {
-        guard let app=resolveInstalled(in:apps,deviceID:current,busy:busy),app.canManualRenew else{return nil}
+        guard let app=resolveInstalled(in:apps,deviceID:current,busy:busy),app.canActOnRenew else{return nil}
         return app
     }
 }
@@ -1280,6 +1289,13 @@ private struct ManagerEvent: Decodable {
             item.image=NSImage(systemSymbolName:icon,accessibilityDescription:nil)
             menu.addItem(item)
         }
+        if let app=resolvedBundle(target),app.canLinkExisting {
+            menu.addItem(.separator())
+            let link=NSMenuItem(title:app.externalLinked==true ? "Relink Existing IPA…":"Link Existing IPA…",action:#selector(linkMenuIPA(_:)),keyEquivalent:"")
+            link.target=self;link.representedObject=target
+            link.image=NSImage(systemSymbolName:"link",accessibilityDescription:nil)
+            menu.addItem(link)
+        }
         if resolvedBundle(target)?.updatePending==true {
             menu.addItem(.separator())
             let review=NSMenuItem(title:"Review Interrupted Update…",action:#selector(reviewInterruptedUpdate(_:)),keyEquivalent:"")
@@ -1333,6 +1349,11 @@ private struct ManagerEvent: Decodable {
         let menu=NSMenu();menu.autoenablesItems=false
         for (title,action,enabled) in [("Camera Roll Files…",#selector(cameraFiles(_:)),device != nil),("Shared Documents of Selected App…",#selector(sharedFiles(_:)),device != nil && selectedApp != nil && performancePane==nil),("Live Device Logs…",#selector(openDeviceLogs(_:)),device != nil),("Signing Doctor…",#selector(signingDoctor(_:)),device != nil),("Operation Diagnostics…",#selector(operationDiagnostics(_:)),true)] {
             let item=NSMenuItem(title:title,action:action,keyEquivalent:"");item.target=self;item.isEnabled=enabled;menu.addItem(item)
+        }
+        if let app=selectedApp,let target=device,app.canLinkExisting {
+            let item=NSMenuItem(title:app.externalLinked==true ? "Relink Existing IPA…":"Link Existing IPA…",action:#selector(linkMenuIPA(_:)),keyEquivalent:"")
+            item.target=self;item.representedObject=ManagerRenewalTarget(deviceID:target.id,bundleID:app.bundleID,version:app.version)
+            menu.insertItem(item,at:0)
         }
         menu.popUp(positioning:nil,at:NSPoint(x:0,y:sender.bounds.height),in:sender)
     }
@@ -1444,7 +1465,7 @@ private struct ManagerEvent: Decodable {
         quickButton.toolTip=preparedForManualInstall ? "Install the signed copy you just saved":(update ? "Choose existing app copies to update; no new Bundle ID":"Automatically provision, sign and install the selected IPA on this iPhone")
         filter.isEnabled = !busy && appsVisible;libraryButton.isEnabled = !busy && appsVisible
         renewButton.title=selected?.manualButtonTitle ?? "Renew"
-        renewButton.isEnabled = !busy && appsVisible && device != nil && selectedApp?.canManualRenew==true
+        renewButton.isEnabled = !busy && appsVisible && device != nil && selectedApp?.canActOnRenew==true
         renewButton.toolTip=selectedApp?.renewalHint ?? "Select an app with a compatible development profile or saved IPA"
         renewAllButton.isEnabled = !busy && appsVisible && device != nil && !renewableApps.isEmpty
         removeButton.isEnabled = !busy && appsVisible && device != nil && selectedApp != nil
@@ -1469,7 +1490,7 @@ private struct ManagerEvent: Decodable {
     private func configureRowRenew(_ button:ManagerRenewButton,app:ManagerApp){
         let active=busy && renewingBundles.contains(app.bundleID)
         button.title=active ? "Renewing…" : app.manualButtonTitle
-        button.setAccessibilityLabel((app.canRefreshOnPhone ? "Refresh on iPhone: ":"Renew ")+app.name+" ("+app.bundleID+")")
+        button.setAccessibilityLabel((app.needsLink ? "Link Existing IPA: ":(app.canRefreshOnPhone ? "Refresh on iPhone: ":"Renew "))+app.name+" ("+app.bundleID+")")
         button.isEnabled=button.renewalTarget?.resolve(in:visibleApps,deviceID:device?.id,busy:busy) != nil
         button.managerStyle = .primary
         button.toolTip=active ? "Renewal in progress":(busy ? "Another device operation is in progress":app.renewalHint)
@@ -1593,9 +1614,16 @@ private struct ManagerEvent: Decodable {
         if let key=bundle.bundleTarget {bundle.menu=bundleMenu(key);cell.menu=bundle.menu}
         cell.addSubview(icon);cell.addSubview(name);cell.addSubview(bundle);cell.textField=name;cell.imageView=icon
         let result=device.flatMap{latestRenewals[renewalAppKey(app,deviceID:$0.id)]}
-        let renewalStatus=app.canRefreshOnPhone && result==nil
-            ? "Manual refresh via SideStore"
-            : RenewalHistoryStore.rowStatus(enrolled:autoEnabled,result:result)
+        let renewalStatus:String
+        if app.needsLink {
+            renewalStatus="Link IPA · "+(app.renewalReason?.contains("private key")==true ? "Original signing key missing":"Check signing")
+        }else if app.canRenewLinked && result==nil {
+            renewalStatus="Linked IPA · manual renewal"
+        }else if app.canRefreshOnPhone && result==nil {
+            renewalStatus="Manual refresh via SideStore"
+        }else {
+            renewalStatus=RenewalHistoryStore.rowStatus(enrolled:autoEnabled,result:result)
+        }
         if app.knownExpiry != nil || app.showsRenew || autoEnabled || result != nil {
             let frame=NSRect(x:44,y:5,width:max(0,width-82),height:16)
             if let result=result,let id=result.id {
@@ -1611,7 +1639,7 @@ private struct ManagerEvent: Decodable {
                 let summary=NSTextField(labelWithString:renewalStatus)
                 label(summary,frame,10,secondary:true);summary.autoresizingMask = [.width]
                 summary.setAccessibilityElement(true);summary.setAccessibilityRole(.staticText)
-                summary.toolTip=app.canRefreshOnPhone ? app.renewalHint:"New renewal results will appear here. Older records are in Renewal History."
+                summary.toolTip=(app.canRefreshOnPhone || app.needsLink || app.canRenewLinked) ? app.renewalHint:"New renewal results will appear here. Older records are in Renewal History."
                 cell.addSubview(summary)
             }
         }
@@ -1659,7 +1687,38 @@ private struct ManagerEvent: Decodable {
         guard let app=selectedApp,let target=device else{return}
         renewManually(app,target:target)
     }
+    @objc private func linkMenuIPA(_ sender:NSMenuItem){
+        guard let key=sender.representedObject as? ManagerRenewalTarget,
+              let app=resolvedBundle(key),let target=device,app.canLinkExisting else{return}
+        linkExistingIPA(app,target:target)
+    }
+    private func linkExistingIPA(_ app:ManagerApp,target:ManagerDevice){
+        guard !busy,device?.id==target.id,app.canLinkExisting else{return}
+        let key=ManagerRenewalTarget(deviceID:target.id,bundleID:app.bundleID,version:app.version)
+        let picker=NSOpenPanel();picker.allowedFileTypes=["ipa"];picker.canChooseFiles=true;picker.canChooseDirectories=false;picker.allowsMultipleSelection=false;picker.prompt="Link IPA"
+        guard picker.runModal() == .OK,let url=picker.url,resolvedBundle(key)?.canLinkExisting==true else{return}
+        let alert=NSAlert();alert.messageText="Link Existing IPA"
+        alert.informativeText="\(app.name) · \(app.version)\n\(app.bundleID)\n\nChoose the exact IPA used for this installed version and build. This saves a private copy on your Mac. Linking does not install, renew, recover a private key or change the iPhone. A later manual Renew checks the original Apple Team."
+        let omit=NSButton(checkboxWithTitle:"Omit source extensions only if none are installed",target:nil,action:nil)
+        omit.frame=NSRect(x:0,y:0,width:390,height:24);alert.accessoryView=omit
+        alert.addButton(withTitle:"Link IPA");alert.addButton(withTitle:"Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn,resolvedBundle(key)?.canLinkExisting==true else{return}
+        var arguments=["--device",target.id,"--bundle",app.bundleID,"--app-version="+app.version,"--path",url.path]
+        if omit.state == .on {arguments.append("--omit-linked-extensions")}
+        run("link-ipa",arguments:arguments){[weak self] ok in
+            if ok {self?.refresh(note:"IPA linked · choose Renew to check signing")}
+        }
+    }
     private func renewManually(_ app:ManagerApp,target:ManagerDevice){
+        if app.needsLink {linkExistingIPA(app,target:target);return}
+        if app.canRenewLinked {
+            let alert=NSAlert();alert.messageText="Renew linked IPA?"
+            alert.informativeText="\(app.name) · \(app.bundleID)\n\nUniMirror will require a valid private key for the original Apple Team and a newer Apple profile. If the original key is missing, it may re-sign with another valid key from that same Team only after verifying the existing app identity and entitlements. External apps with installed extensions are not supported by this route.\n\nRequests an iOS upgrade, never uninstall. Data retention is controlled by iOS; back up important data first."
+            alert.addButton(withTitle:"Check & Renew");alert.addButton(withTitle:"Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else{return}
+            startRenewal([app],target:target,linked:true)
+            return
+        }
         if app.canRefreshOnPhone {
             let alert=NSAlert()
             alert.messageText="Refresh LiveContainer on \(target.name)?"
@@ -1716,7 +1775,7 @@ private struct ManagerEvent: Decodable {
         return result
     }
     private enum PhoneRefreshRoute:String {case sideStore="sidestore",shortcut}
-    private func startRenewal(_ selection:[ManagerApp],target:ManagerDevice,automatic:Bool=false,repair:Bool=false,automaticHours:Int=24,phoneRoute:PhoneRefreshRoute?=nil){
+    private func startRenewal(_ selection:[ManagerApp],target:ManagerDevice,automatic:Bool=false,repair:Bool=false,automaticHours:Int=24,phoneRoute:PhoneRefreshRoute?=nil,linked:Bool=false){
         guard !busy,device?.id==target.id,!selection.isEmpty,selection.count<=32,
               Set(selection.map(\.bundleID)).count==selection.count,
               selection.allSatisfy({chosen in
@@ -1724,6 +1783,7 @@ private struct ManagerEvent: Decodable {
                   if phoneRoute != nil {
                       return !automatic && !repair && selection.count==1 && current.canRefreshOnPhone && current.knownExpiry==chosen.knownExpiry
                   }
+                  if linked {return !automatic && !repair && selection.count==1 && current.canRenewLinked}
                   return current.canRenew || (!automatic && selection.count==1 && current.canRecoverRenewal)
               }),!automatic || !repair else{return}
         // Normal Renew starts immediately. Folder repair is only offered
@@ -1733,7 +1793,10 @@ private struct ManagerEvent: Decodable {
         renewalReadbacks.removeAll()
         let action:String
         var arguments=["--device",target.id]
-        if let route=phoneRoute {
+        if linked {
+            action="renew-linked"
+            arguments += ["--approve-provisioning","--bundle",selection[0].bundleID,"--app-version="+selection[0].version]
+        }else if let route=phoneRoute {
             action="refresh-iphone"
             arguments += ["--phone-route",route.rawValue,"--bundle",selection[0].bundleID,"--app-version="+selection[0].version]
         }else{
@@ -1777,7 +1840,7 @@ private struct ManagerEvent: Decodable {
                 // Structured preflight failures have not touched this app.
                 // Keep its row visible; the helper verifies the device again
                 // on the next click. Never retry automatically on sign-in.
-                if folder && !automatic && !repair {self.renewalRepairTarget=(selection,target)}
+                if folder && !automatic && !repair && !linked {self.renewalRepairTarget=(selection,target)}
             }else if phoneRoute != nil {
                 self.updateFilteredApps()
             }else{self.invalidateDevice()}
@@ -2513,6 +2576,8 @@ private struct ManagerEvent: Decodable {
         case "quick-install":return "Quick Install failed"
         case "update-apps":return "Update stopped · refresh App Manager"
         case "review-update":return "Interrupted update could not be verified"
+        case "link-ipa":return "Could not link existing IPA"
+        case "renew-linked":return "Linked IPA renewal stopped"
         case "renew","renew-all":return "IPA renewal stopped"
         case "refresh-iphone":return "LiveContainer refresh not verified"
         case "library":return "IPA library unavailable"
@@ -2781,6 +2846,17 @@ private struct ManagerEvent: Decodable {
         updateFilteredApps(preserveSelection:false)
         table.selectRowIndexes(IndexSet(integer:1),byExtendingSelection:false);syncControls()
         checks.append(("manager-phone-refresh-manual-only",renewButton.title=="Refresh…" && renewButton.isEnabled && !autoButton.isEnabled && selectedArchive.stringValue.contains("SideStore") && renewableApps.count==1))
+        apps[1]=ManagerApp(bundleID:"test.b",name:"External",version:"1",profileExpiry:Date().timeIntervalSince1970+86400,canLinkIPA:true)
+        updateFilteredApps(preserveSelection:false)
+        table.selectRowIndexes(IndexSet(integer:1),byExtendingSelection:false);syncControls()
+        if let target=device {
+            let menu=bundleMenu(ManagerRenewalTarget(deviceID:target.id,bundleID:apps[1].bundleID,version:apps[1].version))
+            checks.append(("manager-link-existing-action",renewButton.title=="Link IPA…" && renewButton.isEnabled && !autoButton.isEnabled && !duplicateButton.isEnabled && menu.items.contains{$0.title=="Link Existing IPA…"}))
+        }else{checks.append(("manager-link-existing-action",false))}
+        apps[1].externalLinked=true;apps[1].linkedRenewal=true
+        updateFilteredApps(preserveSelection:false)
+        table.selectRowIndexes(IndexSet(integer:1),byExtendingSelection:false);syncControls()
+        checks.append(("manager-linked-manual-only",renewButton.title=="Renew…" && renewButton.isEnabled && !autoButton.isEnabled && renewableApps.count==1))
         apps[1]=originalProfileApp;updateFilteredApps(preserveSelection:false)
         table.selectRowIndexes(IndexSet(integer:1),byExtendingSelection:false);syncControls()
         search.stringValue="test.b";updateFilteredApps()

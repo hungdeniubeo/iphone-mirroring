@@ -708,6 +708,18 @@ test("manager-renew/eligibility") {
     try expect(!pending.canManualRenew,"interrupted update must block recovery")
     try expect(!store.canRenew && !store.showsRenew,"no action on unrelated store app")
 }
+test("manager-renew/external-link-manual-only") {
+    let now=Date().timeIntervalSince1970
+    var app=ManagerApp(bundleID:"com.example.demo.TESTTEAM01",name:"External",version:"1.2",profileExpiry:now+3600,canLinkIPA:true)
+    try expect(app.needsLink && app.canActOnRenew && !app.canManualRenew && app.manualButtonTitle=="Link IPA…","show link action, not renewal")
+    app.externalLinked=true;app.linkedRenewal=true
+    try expect(app.canRenewLinked && app.canManualRenew && !app.canRenew && !AutoRenewPolicy.due(app),"linked upgrade is never batch or auto")
+    try expect(app.manualButtonTitle=="Renew…" && app.renewalLabel.contains("Linked IPA"),"manual check and confirm")
+    app.updatePending=true
+    try expect(!app.canActOnRenew,"pending app cannot relink or renew")
+    app.updatePending=false;app.linkedRenewal=false
+    try expect(app.needsLink && !app.canManualRenew,"relink stale version")
+}
 test("manager-renew/success-notice") {
     let single=RenewalNotice.success(appNames:["YouTube"],automatic:false,completed:true)
     try expect(single?.title=="IPA renewal successful" && single?.body.contains("YouTube")==true,"single successful renewal identifies the app")

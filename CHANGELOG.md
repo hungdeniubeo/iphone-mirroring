@@ -1,3 +1,9 @@
+# 2.2.19
+
+- Link a matching existing IPA to a development-signed app installed by another tool. The link is local and does not install or change the iPhone.
+- Offer an explicitly confirmed manual renewal for linked external apps without installed extensions. Verify the original Apple Team, exact identifier, version/build, installed entitlements, private key and a newer profile before requesting an iOS upgrade without uninstalling.
+- Show Link IPA and clearer signing-key guidance in App Manager. Unverified links are excluded from Renew All, Auto Renew and managed-app actions until the upgrade is verified.
+
 # 2.2.18
 
 - Inspect app extensions and choose exactly which to keep before signing. Removal applies only to the temporary signing copy, before requesting Apple development profiles.
