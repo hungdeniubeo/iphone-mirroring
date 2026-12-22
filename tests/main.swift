@@ -720,6 +720,23 @@ test("manager-renew/external-link-manual-only") {
     app.updatePending=false;app.linkedRenewal=false
     try expect(app.needsLink && !app.canManualRenew,"relink stale version")
 }
+test("smart-sign/decoded-routes-and-exact-target") {
+    let data=Data("""
+    {"deviceID":"phone","bundleID":"com.example.demo","version":"1.2","build":"23","summary":"Ready","options":[
+      {"kind":"profile","label":"Renew without IPA","detail":"Keep the installed version","bundleID":"com.example.demo.TESTTEAM01","version":"1.2","build":"23","team":"TESTTEAM01"},
+      {"kind":"blocked","label":"Missing key","detail":"Use original Team"},
+      {"kind":"new","label":"New copy","detail":"Fresh identifier"}
+    ]}
+    """.utf8)
+    let report=try JSONDecoder().decode(SmartSignReport.self,from:data)
+    try expect(report.matches(device:"phone",source:"com.example.demo",version:"1.2",build:"23"),"exact device and IPA")
+    try expect(!report.matches(device:"other",source:"com.example.demo",version:"1.2",build:"23"),"reject changed device")
+    try expect(!report.matches(device:"phone",source:"com.example.demo",version:"1.2",build:"24"),"reject changed source build")
+    try expect(report.options.map(\.actionable)==[true,false,true],"block unsafe routes")
+    let app=ManagerApp(bundleID:"com.example.demo.TESTTEAM01",name:"Demo",version:"1.2")
+    let other=ManagerApp(bundleID:"com.other.demo",name:"Demo",version:"1.2")
+    try expect(report.options[0].matches(app) && !report.options[0].matches(other),"not a display-name match")
+}
 test("manager-renew/success-notice") {
     let single=RenewalNotice.success(appNames:["YouTube"],automatic:false,completed:true)
     try expect(single?.title=="IPA renewal successful" && single?.body.contains("YouTube")==true,"single successful renewal identifies the app")

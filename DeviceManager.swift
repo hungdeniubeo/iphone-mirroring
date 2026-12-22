@@ -538,7 +538,23 @@ struct ManagerFailureHelp {
     }
 }
 
+struct SmartSignOption:Decodable {
+    enum Kind:String,Decodable {case profile,cached,update,linked,link,phone,new,blocked}
+    let kind:Kind
+    let label:String,detail:String
+    let bundleID:String?,version:String?,build:String?,team:String?
+    var actionable:Bool {kind != .blocked}
+    func matches(_ app:ManagerApp)->Bool {bundleID==app.bundleID && version==app.version}
+}
+struct SmartSignReport:Decodable {
+    let deviceID:String,bundleID:String,version:String,build:String,summary:String
+    let options:[SmartSignOption]
+    func matches(device:String,source:String,version:String,build:String?)->Bool {
+        deviceID==device && bundleID==source && self.version==version && self.build==build
+    }
+}
 private struct ManagerEvent: Decodable {
+    let smartSign:SmartSignReport?
     let event:String
     let text:String?, percent:Double?, device:ManagerDevice?, apps:[ManagerApp]?, ipa:ManagerIPA?, teams:[ManagerTeam]?
     let files:[ManagerRemoteFile]?,more:Bool?,battery:Int?,charging:Bool?
@@ -1036,7 +1052,8 @@ private struct ManagerEvent: Decodable {
         let values=[displayNameField,bundleField,versionField,buildField].map{$0.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)}
         return InstallerEdits(name:values[0],bundle:copyOption?.state == .on ? "":values[1],version:values[2],build:values[3])
     }
-    private var extensionsButton:NSButton!
+    private var extensionsButton:NSButton!,smartSignButton:NSButton!
+    private var smartSignReport:SmartSignReport?
     private var extensionSelection=IPAExtensionSelection()
     private var renameIPAButton:NSButton!,installerRefresh:NSButton!,installerDone:NSButton!,copyBundleButton:NSButton!,deviceToolsButton:NSButton!
     private var copyOption:NSButton!,rememberOption:NSButton!,autoOption:NSButton!,reducedOption:NSButton!
@@ -1187,7 +1204,10 @@ private struct ManagerEvent: Decodable {
     private func makeInstallerPanel(){
         installerPanel.title="iPhoneMirror — IPA Installer";installerPanel.isReleasedWhenClosed=false
         let root=NSView(frame:NSRect(x:0,y:0,width:600,height:594));installerPanel.contentView=root
-        let title=NSTextField(labelWithString:"IPA Installer");label(title,NSRect(x:18,y:550,width:564,height:30),26,weight:.semibold);root.addSubview(title)
+        let title=NSTextField(labelWithString:"IPA Installer");label(title,NSRect(x:18,y:550,width:350,height:30),26,weight:.semibold);root.addSubview(title)
+        smartSignButton=button("Smart Sign…",NSRect(x:402,y:550,width:180,height:30),#selector(smartSignAction(_:)),icon:"wand.and.stars")
+        smartSignButton.toolTip="Check the IPA, local signing keys and installed apps before choosing a signing route."
+        smartSignButton.setAccessibilityLabel("Smart Sign and Renewal");root.addSubview(smartSignButton)
         _ = caption("USB sideloading · Apple Development signing",NSRect(x:18,y:530,width:564,height:16),in:root)
         drop.frame=NSRect(x:18,y:420,width:564,height:102)
         drop.addSubview(symbol("shippingbox",NSRect(x:14,y:57,width:32,height:32),size:27))
@@ -1461,6 +1481,7 @@ private struct ManagerEvent: Decodable {
         copyBundleButton.isEnabled = !busy && selected != nil
         deviceToolsButton.isEnabled = !busy && device != nil
         quickButton.isEnabled=canChangeIPA
+        smartSignButton.isEnabled=canChangeIPA && !preparedForManualInstall
         quickButton.title=preparedForManualInstall ? "Install Signed":(update ? "Sign & Update…":"Sign & Install")
         quickButton.toolTip=preparedForManualInstall ? "Install the signed copy you just saved":(update ? "Choose existing app copies to update; no new Bundle ID":"Automatically provision, sign and install the selected IPA on this iPhone")
         filter.isEnabled = !busy && appsVisible;libraryButton.isEnabled = !busy && appsVisible
@@ -1692,17 +1713,24 @@ private struct ManagerEvent: Decodable {
               let app=resolvedBundle(key),let target=device,app.canLinkExisting else{return}
         linkExistingIPA(app,target:target)
     }
-    private func linkExistingIPA(_ app:ManagerApp,target:ManagerDevice){
+    private func linkExistingIPA(_ app:ManagerApp,target:ManagerDevice,selectedURL:URL?=nil,requiresOmission:Bool=false){
         guard !busy,device?.id==target.id,app.canLinkExisting else{return}
         let key=ManagerRenewalTarget(deviceID:target.id,bundleID:app.bundleID,version:app.version)
-        let picker=NSOpenPanel();picker.allowedFileTypes=["ipa"];picker.canChooseFiles=true;picker.canChooseDirectories=false;picker.allowsMultipleSelection=false;picker.prompt="Link IPA"
-        guard picker.runModal() == .OK,let url=picker.url,resolvedBundle(key)?.canLinkExisting==true else{return}
+        let url:URL
+        if let selectedURL=selectedURL {url=selectedURL}
+        else {
+            let picker=NSOpenPanel();picker.allowedFileTypes=["ipa"];picker.canChooseFiles=true;picker.canChooseDirectories=false;picker.allowsMultipleSelection=false;picker.prompt="Link IPA"
+            guard picker.runModal() == .OK,let chosen=picker.url else{return};url=chosen
+        }
+        guard resolvedBundle(key)?.canLinkExisting==true else{return}
         let alert=NSAlert();alert.messageText="Link Existing IPA"
         alert.informativeText="\(app.name) · \(app.version)\n\(app.bundleID)\n\nChoose the exact IPA used for this installed version and build. This saves a private copy on your Mac. Linking does not install, renew, recover a private key or change the iPhone. A later manual Renew checks the original Apple Team."
         let omit=NSButton(checkboxWithTitle:"Omit source extensions only if none are installed",target:nil,action:nil)
         omit.frame=NSRect(x:0,y:0,width:390,height:24);alert.accessoryView=omit
+        if requiresOmission {alert.informativeText += "\n\nThis IPA contains extensions. The verified external-app route requires you to explicitly omit them to re-sign a copy without changing the installed app's entitlements."}
         alert.addButton(withTitle:"Link IPA");alert.addButton(withTitle:"Cancel")
         guard alert.runModal() == .alertFirstButtonReturn,resolvedBundle(key)?.canLinkExisting==true else{return}
+        if requiresOmission && omit.state != .on {status.stringValue="No IPA linked · extension omission not approved";return}
         var arguments=["--device",target.id,"--bundle",app.bundleID,"--app-version="+app.version,"--path",url.path]
         if omit.state == .on {arguments.append("--omit-linked-extensions")}
         run("link-ipa",arguments:arguments){[weak self] ok in
@@ -1775,7 +1803,7 @@ private struct ManagerEvent: Decodable {
         return result
     }
     private enum PhoneRefreshRoute:String {case sideStore="sidestore",shortcut}
-    private func startRenewal(_ selection:[ManagerApp],target:ManagerDevice,automatic:Bool=false,repair:Bool=false,automaticHours:Int=24,phoneRoute:PhoneRefreshRoute?=nil,linked:Bool=false){
+    private func startRenewal(_ selection:[ManagerApp],target:ManagerDevice,automatic:Bool=false,repair:Bool=false,automaticHours:Int=24,phoneRoute:PhoneRefreshRoute?=nil,linked:Bool=false,profileOnlyBuild:String?=nil){
         guard !busy,device?.id==target.id,!selection.isEmpty,selection.count<=32,
               Set(selection.map(\.bundleID)).count==selection.count,
               selection.allSatisfy({chosen in
@@ -1784,6 +1812,7 @@ private struct ManagerEvent: Decodable {
                       return !automatic && !repair && selection.count==1 && current.canRefreshOnPhone && current.knownExpiry==chosen.knownExpiry
                   }
                   if linked {return !automatic && !repair && selection.count==1 && current.canRenewLinked}
+                  if profileOnlyBuild != nil {return !automatic && !repair && selection.count==1 && current.profileRenewable==true && current.canRenew}
                   return current.canRenew || (!automatic && selection.count==1 && current.canRecoverRenewal)
               }),!automatic || !repair else{return}
         // Normal Renew starts immediately. Folder repair is only offered
@@ -1805,6 +1834,7 @@ private struct ManagerEvent: Decodable {
             arguments += selection.flatMap{[action=="renew" ? "--bundle":"--renew-bundle",$0.bundleID]}
             if automatic {arguments += ["--auto-renew","--auto-renew-hours",String(automaticHours)]}
             if repair {arguments.append("--repair-profile-folder")}
+            if let build=profileOnlyBuild {arguments += ["--profile-only","--app-version="+selection[0].version,"--source-build="+build]}
         }
         run(action,arguments:arguments){[weak self] ok in
             guard let self=self else{return}
@@ -1840,7 +1870,7 @@ private struct ManagerEvent: Decodable {
                 // Structured preflight failures have not touched this app.
                 // Keep its row visible; the helper verifies the device again
                 // on the next click. Never retry automatically on sign-in.
-                if folder && !automatic && !repair && !linked {self.renewalRepairTarget=(selection,target)}
+                if folder && !automatic && !repair && !linked && profileOnlyBuild==nil {self.renewalRepairTarget=(selection,target)}
             }else if phoneRoute != nil {
                 self.updateFilteredApps()
             }else{self.invalidateDevice()}
@@ -2156,6 +2186,9 @@ private struct ManagerEvent: Decodable {
             if ok, self.device != nil {
                 self.status.stringValue=note.map{$0+" · \(self.apps.count) user apps"} ?? "\(self.apps.count) user apps"
                 if success {self.status.textColor = .systemGreen}
+                if note==nil && self.installerMode && !self.preparedForManualInstall && self.ipaURL != nil {
+                    self.scanSmartSign(showReview:false)
+                }
             }
             else{self.invalidateDevice();self.deviceLabel.stringValue="No ready USB device";self.detailLabel.stringValue="Connect one trusted iPhone.";self.detailLabel.toolTip="Connect exactly one unlocked, trusted iPhone."}
         }
@@ -2236,6 +2269,7 @@ private struct ManagerEvent: Decodable {
     private func inspect(_ url:URL,quick:Bool=false){
         guard !busy,url.isFileURL,url.pathExtension.lowercased()=="ipa" else{return}
         preparedForManualInstall=false
+        smartSignReport=nil
         extensionSelection=IPAExtensionSelection()
         for field in [displayNameField,bundleField,versionField,buildField]{field.stringValue=""}
         copyOption.state = .off;autoOption.state = .off;reducedOption.state = .off;ipa=nil;ipaURL=nil;ipaLabel.stringValue=url.lastPathComponent;ipaLabel.toolTip=url.lastPathComponent;ipaDetail.stringValue="Reading IPA metadata…";ipaDetail.toolTip=nil
@@ -2250,10 +2284,8 @@ private struct ManagerEvent: Decodable {
                 self.bundleField.toolTip="Original: "+metadata.bundleID+"\nClear to use an automatic signing ID, or enter an exact destination ID."
                 self.status.stringValue="IPA selected · signature not verified"
                 self.status.toolTip="Quick Install signs a temporary copy. Use Advanced to install an already-signed IPA or choose a profile manually."
-                if quick {
-                    if self.canChangeIPA {self.quickAction(nil)}
-                    else {self.status.stringValue="Refresh iPhone, then Install"}
-                }
+                if self.canChangeIPA {self.scanSmartSign(showReview:quick)}
+                else if quick {self.status.stringValue="Refresh iPhone, then Smart Sign"}
             }else{self.ipa=nil;self.ipaDetail.stringValue="Choose a valid IPA archive."}
         }
     }
@@ -2319,8 +2351,8 @@ private struct ManagerEvent: Decodable {
             completion(self.teams[picker.indexOfSelectedItem])
         }
     }
-    private func chooseManagedUpdate(target:ManagerDevice,package:ManagerIPA,url:URL){
-        let candidates=updateCandidates
+    private func chooseManagedUpdate(target:ManagerDevice,package:ManagerIPA,url:URL,onlyBundle:String?=nil){
+        let candidates=updateCandidates.filter{onlyBundle==nil || $0.bundleID==onlyBundle}
         guard !candidates.isEmpty else{return}
         let build=package.buildVersion ?? ""
         let alert=NSAlert();alert.messageText="Update existing apps"
@@ -2334,7 +2366,7 @@ private struct ManagerEvent: Decodable {
             let eligible=ManagedIPAUpdate.target(app,original:package.bundleID,version:package.version,build:build) != nil
             let button=NSButton(checkboxWithTitle:"\(app.name) · v\(app.version) · Build \(app.updateBuild ?? "—")",target:nil,action:nil)
             button.frame=NSRect(x:8,y:y+22,width:width-35,height:21);button.font = .systemFont(ofSize:12,weight:.medium)
-            button.isEnabled=eligible;button.state = .off;button.toolTip=app.bundleID
+            button.isEnabled=eligible;button.state = eligible && onlyBundle != nil ? .on:.off;button.toolTip=app.bundleID
             button.setAccessibilityLabel("Update \(app.name) · \(app.bundleID)")
             content.addSubview(button)
             let detail=NSTextField(labelWithString:"…\(app.bundleID.suffix(12)) · "+ManagedIPAUpdate.reason(app,version:package.version,build:build))
@@ -2380,6 +2412,81 @@ private struct ManagerEvent: Decodable {
             guard let self=self else{return}
             if ok {self.refresh(note:"Updated \(selected.count) apps · verified version/build")}
             else {self.invalidateDevice()}
+        }
+    }
+    @objc private func smartSignAction(_ sender:Any?){scanSmartSign(showReview:true)}
+    private func scanSmartSign(showReview:Bool){
+        guard canChangeIPA,!preparedForManualInstall,let target=device,let package=ipa,let url=ipaURL else{return}
+        smartSignReport=nil
+        activity.stringValue="Smart Sign · checking IPA, device and local signing keys…"
+        run("smart-sign",arguments:["--path",url.path,"--device",target.id]){[weak self] ok in
+            guard let self=self,ok,let report=self.smartSignReport,self.device?.id==target.id,self.ipaURL==url,
+                  report.matches(device:target.id,source:package.bundleID,version:package.version,build:package.buildVersion) else{return}
+            let recommendation=report.options.first?.label ?? "No recommendation"
+            self.activity.stringValue=report.summary;self.activity.toolTip=report.summary
+            self.status.stringValue="Smart Sign: "+recommendation;self.status.toolTip="Open Smart Sign to review all routes. "+report.summary
+            if showReview {self.reviewSmartSign(report,target:target,package:package,url:url)}
+        }
+    }
+    private func reviewSmartSign(_ report:SmartSignReport,target:ManagerDevice,package:ManagerIPA,url:URL){
+        guard !report.options.isEmpty else{return}
+        let alert=NSAlert();alert.messageText="Smart Sign & Renewal"
+        alert.informativeText="\(package.name) · \(package.version) (\(report.build))\n"+report.summary+"\n\nRead-only check. Choose a route after reviewing the details. No App IDs, profiles or apps were changed. Apple quota, newer-profile issuance, archive integrity and signing access are still checked when you continue."
+        let box=NSView(frame:NSRect(x:0,y:0,width:510,height:270))
+        let picker=NSPopUpButton(frame:NSRect(x:0,y:238,width:510,height:28),pullsDown:false)
+        for (index,option) in report.options.enumerated() {
+            picker.addItem(withTitle:(index==0 ? "Recommended: ":"")+option.label+(option.bundleID.map{" · …"+String($0.suffix(14))} ?? ""))
+            picker.item(at:index)?.toolTip=option.bundleID ?? option.detail
+        }
+        box.addSubview(picker)
+        let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:510,height:229));scroll.borderType = .bezelBorder;scroll.hasVerticalScroller=true
+        let detail=NSTextView(frame:NSRect(x:0,y:0,width:490,height:229))
+        detail.isEditable=false;detail.isSelectable=true;detail.font = .systemFont(ofSize:12)
+        detail.textContainerInset=NSSize(width:8,height:8)
+        detail.autoresizingMask=[.width];detail.isVerticallyResizable=true
+        detail.textContainer?.widthTracksTextView=true
+        detail.string=report.options.enumerated().map{index,option in
+            let mark=index==0 ? "RECOMMENDED · ":""
+            let metadata=[option.bundleID,option.version.map{"v"+$0},option.build.map{"Build "+$0},option.team.map{"Team "+$0}].compactMap{$0}.joined(separator:" · ")
+            return mark+option.label+"\n"+(metadata.isEmpty ? "":metadata+"\n")+option.detail
+        }.joined(separator:"\n\n")
+        scroll.documentView=detail;box.addSubview(scroll);alert.accessoryView=box
+        alert.addButton(withTitle:"Continue…");alert.addButton(withTitle:"Close")
+        guard alert.runModal() == .alertFirstButtonReturn,report.options.indices.contains(picker.indexOfSelectedItem),
+              !busy,device?.id==target.id,ipaURL==url,ipa?.bundleID==package.bundleID,ipa?.version==package.version,ipa?.buildVersion==package.buildVersion else{return}
+        let option=report.options[picker.indexOfSelectedItem]
+        if option.kind == .blocked {
+            let advice=NSAlert();advice.messageText=option.label;advice.informativeText=option.detail;advice.addButton(withTitle:"OK");advice.runModal();return
+        }
+        if option.kind == .new {
+            // A new-copy recommendation must never accidentally overwrite
+            // an installed app or reuse a user-entered Bundle ID.
+            copyOption.state = .on;bundleField.stringValue="";syncControls()
+            quickAction(nil);return
+        }
+        guard let app=apps.first(where:option.matches) else{status.stringValue="Installed app changed · refresh and scan again";return}
+        switch option.kind {
+        case .update:
+            copyOption.state = .off;syncControls()
+            chooseManagedUpdate(target:target,package:package,url:url,onlyBundle:app.bundleID)
+        case .link:
+            linkExistingIPA(app,target:target,selectedURL:url,requiresOmission:!(package.extensions ?? []).isEmpty)
+        case .linked:
+            guard app.canRenewLinked else{status.stringValue="Linked renewal changed · scan again";return}
+            renewManually(app,target:target)
+        case .phone:
+            guard app.canRefreshOnPhone else{status.stringValue="Phone refresh changed · scan again";return}
+            renewManually(app,target:target)
+        case .profile,.cached:
+            let confirm=NSAlert();confirm.messageText=option.label+"?"
+            confirm.informativeText=option.detail+"\n\n"+app.bundleID+"\nBack up important data. No uninstall or automatic retry."
+            confirm.addButton(withTitle:"Renew");confirm.addButton(withTitle:"Cancel")
+            guard confirm.runModal() == .alertFirstButtonReturn else{return}
+            if option.kind == .profile {
+                guard let build=option.build,build != "Unknown" else{return}
+                startRenewal([app],target:target,profileOnlyBuild:build)
+            }else{startRenewal([app],target:target)}
+        case .new,.blocked:break
         }
     }
     @objc private func quickAction(_ sender:Any?){
@@ -2541,6 +2648,11 @@ private struct ManagerEvent: Decodable {
             }else{storageLabel.stringValue="Unavailable";storageLabel.toolTip=nil}
             modeLabel.stringValue=target.developerMode.map{$0 ? "Enabled":"Disabled"} ?? "Unavailable"
             updateFilteredApps(preserveSelection:false)
+        case "smart-sign":
+            guard let report=event.smartSign,let rows=event.apps,device?.id==report.deviceID else{return}
+            let icons=Dictionary(uniqueKeysWithValues:apps.compactMap{app in app.iconPNG.map{(app.bundleID,$0)}})
+            apps=rows.map{row in var app=row;app.iconPNG=icons[row.bundleID];return app}
+            smartSignReport=report;receivedResult=true;updateFilteredApps(preserveSelection:true)
         case "doctor":
             doctorReport=event.text ?? "No diagnostic result";receivedResult=true
         case "crash":
@@ -2573,6 +2685,7 @@ private struct ManagerEvent: Decodable {
     }
     private func failureTitle(_ action:String)->String {
         switch action {
+        case "smart-sign":return "Smart Sign check stopped"
         case "quick-install":return "Quick Install failed"
         case "update-apps":return "Update stopped · refresh App Manager"
         case "review-update":return "Interrupted update could not be verified"
@@ -2705,9 +2818,9 @@ private struct ManagerEvent: Decodable {
             let exitCode=code,launchError=launchFailure
             DispatchQueue.main.async {[weak self] in
                 guard let self=self else{return}
-                let needsResult=["inspect","snapshot","sign","teams","signing-doctor","file-list","battery","crash-list","crash-view"].contains(action)
+                let needsResult=["inspect","snapshot","sign","teams","smart-sign","signing-doctor","file-list","battery","crash-list","crash-view"].contains(action)
                 let ok=exitCode==0 && self.receivedDone && self.lastError==nil && (!needsResult || self.receivedResult)
-                if !["snapshot","battery","inspect","teams"].contains(action) {
+                if !["snapshot","battery","inspect","teams","smart-sign"].contains(action) {
                     let seconds=ProcessInfo.processInfo.systemUptime-started
                     let result=ok ? "OK" : "Failed ("+(self.lastErrorCode ?? "unclassified")+")"
                     self.operationHistory.append(String(format:"%@ · %.1fs · %@",action,seconds,result))
@@ -2728,6 +2841,7 @@ private struct ManagerEvent: Decodable {
     #if MIRROR_UI_TESTS
     func smokeChecks()->[(String,Bool)] {
         var checks=[("manager-no-device-no-install",!quickButton.isEnabled),
+         ("smart-sign-offline-disabled",!smartSignButton.isEnabled),
          ("manager-no-device-no-sign",!canChangeIPA),
          ("manager-setup-available",setupButton.isEnabled),
          ("manager-advanced-available",advancedButton.isEnabled),
@@ -2772,11 +2886,11 @@ private struct ManagerEvent: Decodable {
             checks.append(("manager-\(appearance.rawValue)-metric-content-fit",metricCards.allSatisfy{$0.contentFits && !$0.frame.intersects(search.frame) && !$0.frame.intersects(filter.frame)}))
             let managerActions=[refreshButton!,copyBundleButton!,deviceToolsButton!,backupButton!,crashButton!,performanceButton!,renewButton!,renewAllButton!,duplicateButton!,libraryButton!,historyButton!,removeButton!,doneButton!]
             checks.append(("manager-\(appearance.rawValue)-centered-actions",managerActions.allSatisfy{$0.alignment == .center && $0.imageHugsTitle}))
-            let installerActions=[installerRefresh!,accountButton!,setupButton!,advancedButton!,quickButton!,installerDone!,chooseButton!,renameIPAButton!,extensionsButton!]
+            let installerActions=[installerRefresh!,accountButton!,setupButton!,advancedButton!,quickButton!,installerDone!,chooseButton!,renameIPAButton!,extensionsButton!,smartSignButton!]
             checks.append(("installer-\(appearance.rawValue)-centered-actions",installerActions.allSatisfy{$0.alignment == .center && $0.imageHugsTitle}))
             guard let installRoot=installerPanel.contentView else{return checks+[("installer-layout",false)]}
             installRoot.appearance=NSAppearance(named:appearance);installRoot.layoutSubtreeIfNeeded()
-            let installerViews:[NSView]=[resetBundleButton!,drop,chooseButton!,quickButton!,setupButton!,advancedButton!,renameIPAButton!,extensionsButton!,installerRefresh!,installerDone!,accountButton!,displayNameField,bundleField,versionField,buildField,copyOption!,rememberOption!,reducedOption!,autoOption!,installerStatus,installerProgress,installerErrorButton!]
+            let installerViews:[NSView]=[resetBundleButton!,drop,chooseButton!,quickButton!,setupButton!,advancedButton!,renameIPAButton!,extensionsButton!,installerRefresh!,installerDone!,accountButton!,displayNameField,bundleField,versionField,buildField,copyOption!,rememberOption!,reducedOption!,autoOption!,installerStatus,installerProgress,installerErrorButton!,smartSignButton!]
             checks.append(("installer-\(appearance.rawValue)-controls-fit",installerViews.allSatisfy{installRoot.bounds.contains($0.convert($0.bounds,to:installRoot))}))
             let buttons=[chooseButton!,renameIPAButton!,extensionsButton!]
             checks.append(("manager-\(appearance.rawValue)-quick-buttons-fit",buttons.allSatisfy{drop.bounds.contains($0.convert($0.bounds,to:drop))}))
@@ -2886,6 +3000,7 @@ private struct ManagerEvent: Decodable {
         ipa=ManagerIPA(name:"Demo",bundleID:"test.demo",version:"1",size:1024,profile:false,resources:false)
         ipaURL=URL(fileURLWithPath:"/tmp/fixture.ipa");syncControls()
         checks.append(("manager-quick-ready-with-ipa",quickButton.isEnabled && canChangeIPA))
+        checks.append(("smart-sign-ready-with-ipa",smartSignButton.isEnabled))
         checks.append(("installer-no-extensions-disabled",!extensionsButton.isEnabled))
         ipa?.extensions=[IPAExtension(bundleID:"test.demo.share",name:"Share",point:"com.apple.share-services"),IPAExtension(bundleID:"test.demo.widget",name:"Widget",point:"com.apple.widgetkit-extension")]
         syncControls()

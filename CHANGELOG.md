@@ -1,3 +1,9 @@
+# 2.2.20
+
+- Smart Sign & Renewal automatically analyzes a selected IPA, local Apple Development identities, and matching installed apps on the trusted USB iPhone. Review recommended renewal, managed update, linked IPA, SideStore handoff, or explicitly separate installation routes.
+- Inspect main executable encryption metadata, extension count, installed version/build, original Team, and compatible profile evidence. Block unsupported or ambiguous routes and explain missing keys or quota constraints; scanning never provisions, signs, installs or deletes.
+- A confirmed profile-only Smart Sign renewal never falls back to reinstalling an IPA. Existing signing and installation preflights remain authoritative.
+
 # 2.2.19
 
 - Link a matching existing IPA to a development-signed app installed by another tool. The link is local and does not install or change the iPhone.

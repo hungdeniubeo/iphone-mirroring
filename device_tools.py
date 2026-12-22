@@ -564,57 +564,60 @@ FAT_MAGICS = {b'\xca\xfe\xba\xbe': ('>', 20), b'\xca\xfe\xba\xbf': ('>', 32),
 
 
 def check_macho(path):
-    size = path.stat().st_size
     with path.open('rb') as f:
-        magic = f.read(4)
-        if magic in FAT_MAGICS:
-            endian, width = FAT_MAGICS[magic]
-            count_data = f.read(4)
-            if len(count_data) != 4:
-                raise DeviceError('Malformed universal Mach-O.')
-            count = struct.unpack(endian + 'I', count_data)[0]
-            if not 1 <= count <= 32 or 8 + width * count > size:
-                raise DeviceError('Malformed universal Mach-O.')
-            slices = []
-            for _ in range(count):
-                entry = f.read(width)
-                offset, length = struct.unpack_from(endian + ('QQ' if width == 32 else 'II'), entry, 8)
-                if offset < 8 + width * count or length < 28 or offset + length > size:
-                    raise DeviceError('Malformed universal Mach-O slice.')
-                slices.append((offset, length))
-        elif magic in THIN_MAGICS:
-            slices = [(0, size)]
-        else:
-            raise DeviceError('Expected a Mach-O executable in the app bundle.')
-        for offset, length in slices:
-            f.seek(offset)
-            header = f.read(32)
-            kind = THIN_MAGICS.get(header[:4])
-            if kind is None:
-                raise DeviceError('Malformed Mach-O slice.')
-            endian, header_size = kind
-            if len(header) < header_size or length < header_size:
-                raise DeviceError('Truncated Mach-O header.')
-            count, commands_size = struct.unpack_from(endian + 'II', header, 16)
-            if count > 65536 or commands_size > min(length - header_size, 16 * 1024**2) or count * 8 > commands_size:
-                raise DeviceError('Malformed Mach-O load commands.')
-            f.seek(offset + header_size)
-            commands = f.read(commands_size)
-            cursor = 0
-            for _ in range(count):
-                if cursor + 8 > len(commands):
-                    raise DeviceError('Truncated Mach-O load command.')
-                command, length_cmd = struct.unpack_from(endian + 'II', commands, cursor)
-                if length_cmd < 8 or cursor + length_cmd > len(commands):
-                    raise DeviceError('Malformed Mach-O load command.')
-                if command in (0x21, 0x2c):
-                    if length_cmd < 20:
-                        raise DeviceError('Malformed Mach-O encryption metadata.')
-                    if struct.unpack_from(endian + 'I', commands, cursor + 16)[0]:
-                        raise DeviceError('This IPA contains an encrypted executable. Use an authorized unencrypted development/export build; App Manager does not remove DRM.')
-                cursor += length_cmd
-            if cursor != commands_size:
-                raise DeviceError('Malformed Mach-O load command size.')
+        check_macho_stream(f,path.stat().st_size)
+
+
+def check_macho_stream(f,size):
+    magic = f.read(4)
+    if magic in FAT_MAGICS:
+        endian, width = FAT_MAGICS[magic]
+        count_data = f.read(4)
+        if len(count_data) != 4:
+            raise DeviceError('Malformed universal Mach-O.')
+        count = struct.unpack(endian + 'I', count_data)[0]
+        if not 1 <= count <= 32 or 8 + width * count > size:
+            raise DeviceError('Malformed universal Mach-O.')
+        slices = []
+        for _ in range(count):
+            entry = f.read(width)
+            offset, length = struct.unpack_from(endian + ('QQ' if width == 32 else 'II'), entry, 8)
+            if offset < 8 + width * count or length < 28 or offset + length > size:
+                raise DeviceError('Malformed universal Mach-O slice.')
+            slices.append((offset, length))
+    elif magic in THIN_MAGICS:
+        slices = [(0, size)]
+    else:
+        raise DeviceError('Expected a Mach-O executable in the app bundle.')
+    for offset, length in slices:
+        f.seek(offset)
+        header = f.read(32)
+        kind = THIN_MAGICS.get(header[:4])
+        if kind is None:
+            raise DeviceError('Malformed Mach-O slice.')
+        endian, header_size = kind
+        if len(header) < header_size or length < header_size:
+            raise DeviceError('Truncated Mach-O header.')
+        count, commands_size = struct.unpack_from(endian + 'II', header, 16)
+        if count > 65536 or commands_size > min(length - header_size, 16 * 1024**2) or count * 8 > commands_size:
+            raise DeviceError('Malformed Mach-O load commands.')
+        f.seek(offset + header_size)
+        commands = f.read(commands_size)
+        cursor = 0
+        for _ in range(count):
+            if cursor + 8 > len(commands):
+                raise DeviceError('Truncated Mach-O load command.')
+            command, length_cmd = struct.unpack_from(endian + 'II', commands, cursor)
+            if length_cmd < 8 or cursor + length_cmd > len(commands):
+                raise DeviceError('Malformed Mach-O load command.')
+            if command in (0x21, 0x2c):
+                if length_cmd < 20:
+                    raise DeviceError('Malformed Mach-O encryption metadata.')
+                if struct.unpack_from(endian + 'I', commands, cursor + 16)[0]:
+                    raise DeviceError('This IPA contains an encrypted executable. Use an authorized unencrypted development/export build; App Manager does not remove DRM.')
+            cursor += length_cmd
+        if cursor != commands_size:
+            raise DeviceError('Malformed Mach-O load command size.')
 
 
 async def extract_for_signing(path, work, bundle):
@@ -2629,6 +2632,8 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
         try:
             manual_single=args.action=='renew' and not getattr(args,'auto_renew',False)
             row,metadata,profiles=await read_renewal_target(serial,bundle,list_devices,connect,proxy_type,allow_unknown=manual_single)
+            if getattr(args,'profile_only',False) and (row['version']!=args.app_version or text_value(metadata.get('CFBundleVersion'),'Unknown')!=args.source_build or args.source_build=='Unknown' or 'profileExpiry' not in row):
+                raise DeviceError('Installed version/build or profile changed. Nothing was renewed.')
             if 'profileExpiry' not in row:
                 if not manual_single:
                     raise DeviceError('Unknown expiry requires individual manual Renew. Nothing was installed.')
@@ -2654,6 +2659,8 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
             except (DeviceError,OSError,ValueError,TimeoutError) as exc:
                 # Only pre-install failure may use the original archive.
                 # No fallback after any profile mutation, failed ACK or readback.
+                if getattr(args,'profile_only',False):
+                    raise DeviceError('Profile-only renewal could not finish. No IPA was installed. '+str(exc)) from exc
                 saved=library_entry(serial,bundle)
                 if not saved:
                     raise DeviceError('Profile renewal could not finish. No app was reinstalled.\n\n'+str(exc)+'\n\nA newer Apple profile is required even when an IPA is available. No original IPA is required for direct profile renewal.') from exc
@@ -3756,6 +3763,163 @@ async def live_logs(lockdown, query):
     emit('progress',text=f'Log capture finished · {count} lines')
 
 
+def smart_candidate(source,bundle,serial):
+    """Candidate discovery is not proof of signing ownership."""
+    saved=library_entry(serial,bundle,include_pending=True)
+    if saved and saved[0]['original']==source:return True
+    if bundle==source:return True
+    suffix=bundle.removeprefix(source+'.')
+    if bundle.startswith(source+'.') and TEAM_ID.fullmatch(suffix):return True
+    quick=re.fullmatch(r'com\.iphonemirror\.personal\.([a-z0-9]{10})\.a[0-9a-f]{32}',bundle)
+    return bool(quick and quick_bundle_id(source,quick.group(1).upper())==bundle)
+
+
+def smart_sign_report(source,serial,raw,profiles,identities,teams,developer_mode=None,source_error=None):
+    """Read-only recommendations. Actual actions must repeat their own preflight."""
+    options=[]
+    extension_count=len(source.get('extensions',[]))
+    available_teams={t['id'] for t in teams}
+    rows=normalize_apps(raw)
+    known_signed=sum(bool(matching_device_profiles(row['bundleID'],raw[row['bundleID']],profiles)) for row in rows)
+    def add(kind,label,detail,row=None,team=None):
+        item=dict(kind=kind,label=label,detail=detail)
+        if row:
+            item.update(bundleID=row['bundleID'],version=row['version'],
+                        build=text_value(raw[row['bundleID']].get('CFBundleVersion'),'Unknown'))
+        if team:item['team']=team
+        if source_error and kind in ('update','link','new'):
+            item.update(kind='blocked',label='IPA needs attention · '+label,detail=source_error+' '+detail)
+        if developer_mode is False and kind in ('profile','cached','update','linked','link','new'):
+            item.update(kind='blocked',label='Enable Developer Mode · '+label,
+                        detail='Enable Developer Mode on iPhone before signing or renewing. '+detail)
+        options.append(item)
+    for row in rows:
+        bundle=row['bundleID']; meta=raw[bundle]
+        if not smart_candidate(source['bundleID'],bundle,serial):continue
+        name=row['name'];build=text_value(meta.get('CFBundleVersion'),'Unknown')
+        exact=source['version']==row['version'] and source['buildVersion']==build and build!='Unknown'
+        pending=has_pending_update(serial,bundle)
+        saved=library_entry(serial,bundle)
+        old=latest_matching_profile(matching_device_profiles(bundle,meta,profiles),bundle,serial,meta)
+        direct_error=''
+        try:
+            _,team,key=direct_profile_choice(bundle,meta,profiles,serial,identities)
+            if build=='Unknown' or row['version']=='Unknown':
+                raise DeviceError('Installed version/build unavailable. Refresh before renewing.')
+            add('profile','Renew without IPA · '+name,
+                'Original signing key and compatible profile found. Refresh the installed version only; no IPA or reinstall. Apple must issue a newer profile.',row,team)
+        except DeviceError as exc:direct_error=str(exc)
+        if pending:
+            add('blocked','Review interrupted update · '+name,
+                'A previous update is not verified. Review it in App Manager before any IPA operation.',row)
+            continue
+        if saved:
+            record,archive=saved
+            try:
+                if record['original']!=source['bundleID'] or record['version']!=row['version'] or record_build(record,archive)!=build:
+                    raise DeviceError('Saved IPA identity, version or build differs from the installed app.')
+                if record['team'] not in available_teams:
+                    raise DeviceError('No usable development key for the original Apple Team.')
+                select_signing_identity(identities,{record['identity']})
+                check_update_target(dict(bundle=bundle,version=row['version'],build=build),record,raw,profiles,serial)
+                if update_is_newer(source['version'],source['buildVersion'],row['version'],build):
+                    add('update','Re-sign & update · '+name,
+                        'Newer IPA. Keep the original Bundle ID, saved signing identity and installed display name. Archive integrity and capabilities are checked again before signing.',row,record['team'])
+                if direct_error:
+                    add('cached','Renew saved IPA · '+name,
+                        'Original managed IPA and signing identity found. Renew the installed version using the saved archive, not the selected file. Archive integrity is checked before signing.',row,record['team'])
+            except (DeviceError,OSError,ValueError,TypeError) as exc:
+                add('blocked','Managed signing needs attention · '+name,str(exc),row,record.get('team'))
+            continue
+        if old and direct_error and phone_refresh_supported(bundle,old,serial) and profile_date(old)>datetime.now(timezone.utc):
+            add('phone','Refresh on iPhone · '+name,
+                'For LiveContainer + SideStore, use SideStore or your configured shortcut with the VPN connected. No IPA or Mac key required.',row)
+        if not direct_error:continue
+        try:
+            if os.path.lexists(library_folder(serial,bundle)/'entry.json'):
+                raise DeviceError('Existing managed record needs repair; do not overwrite it.')
+            _,_,old,identifier,team,old_identity,build=external_target(bundle,raw,profiles,serial)
+            if not external_source_matches(source['bundleID'],bundle,team):
+                raise DeviceError('Source Bundle ID does not match the installed app and verified Apple Team.')
+            if not exact:
+                raise DeviceError('For an external app, select the exact installed version/build. External newer-version updates are not supported.')
+            linked_entitlements(bundle,meta,old,profiles,serial,source['bundleID'])
+            if team not in available_teams:
+                raise DeviceError('Original Apple Team '+team+' has no usable local development private key. Sign into that Team in Xcode or import its own certificate/private key (.p12). IPA alone cannot supply a key.')
+            linked=linked_ipa_entry(serial,bundle)
+            if linked:
+                try:
+                    cached_source=inspect_ipa(linked[1])
+                    omitted=set(linked[0].get('removedExtensions') or [])
+                    if cached_source['buildVersion']!=build or cached_source['version']!=row['version'] or cached_source['bundleID']!=linked[0]['original'] or any(ext['bundleID'] not in omitted for ext in cached_source.get('extensions',[])):
+                        linked=None
+                except (DeviceError,OSError,ValueError,TypeError):linked=None
+            if linked and linked[0]['version']==row['version'] and linked[0].get('linkedBuild')==build and linked[0]['original']==source['bundleID'] and (linked[0]['identifier'],linked[0]['team'],linked[0]['identity'])==(identifier,team,old_identity):
+                add('linked','Re-sign linked IPA · '+name,
+                    'A matching linked archive and valid key from the original Team exist. The saved link, not this selected file, is used; exact entitlements and a newer profile are required.',row,team)
+            else:
+                detail='Exact installed version/build and a usable key from the original Team found. Link this IPA locally, then manually Renew using that Team and matching entitlements.'
+                if extension_count:detail+=' Source extensions must be explicitly omitted because no installed extensions were verified.'
+                add('link','Link IPA & re-sign · '+name,detail,row,team)
+        except (DeviceError,OSError,ValueError,TypeError) as exc:
+            add('blocked','Existing app needs attention · '+name,str(exc)+' Mac profile check: '+direct_error,row)
+    matched=any(o.get('bundleID') for o in options)
+    if available_teams:
+        add('new','Sign & install new copy',
+            'Create a separate unique Bundle ID with fresh app data. This does not renew, replace or delete an existing app. A free account needs an available app slot and App IDs; each kept extension may require another ID. '
+            + (f'{known_signed} development-profile apps detected; the free-device limit may already be reached.' if known_signed>=3 else 'Apple confirms available capacity only during provisioning/installation.'))
+    else:
+        add('blocked','Set up Apple Development signing',
+            'No usable Apple Development private key was found. Sign in through Xcode and create or import a key. Existing app renewal requires its original Team.')
+    priority={'update':0,'profile':1,'cached':2,'linked':3,'link':4,'phone':5,'blocked':6,'new':7}
+    # When there is no identified installed match, a new installation is the
+    # recommendation; otherwise never default to a separate copy over a blocker.
+    options.sort(key=lambda o:priority[o['kind']])
+    if not matched:options.sort(key=lambda o:o['kind']!='new')
+    summary=f"{len(available_teams)} local signing Team(s) · {extension_count} IPA extension(s) · "+('installed candidate found' if matched else 'no installed candidate')
+    summary+=f' · {known_signed} development app(s)'
+    if source_error:summary+=' · main executable check failed'
+    return dict(deviceID=serial,bundleID=source['bundleID'],version=source['version'],build=source['buildVersion'],
+                summary=summary,options=options)
+
+
+def smart_ipa_executable_error(path):
+    # Inspect the main Mach-O directly in the archive. No extraction, signing
+    # or executable launch. Full embedded-code audit remains at actual signing.
+    try:
+        with zipfile.ZipFile(path) as archive:
+            plist=next(i for i in archive.infolist() if len(i.filename.split('/'))==3 and i.filename.startswith('Payload/') and i.filename.endswith('.app/Info.plist'))
+            info=plistlib.loads(archive.read(plist))
+            executable=archive.getinfo(plist.filename.rsplit('/',1)[0]+'/'+info['CFBundleExecutable'])
+            with archive.open(executable) as f:check_macho_stream(f,executable.file_size)
+    except (DeviceError,OSError,ValueError,KeyError,StopIteration,RuntimeError,zipfile.BadZipFile) as exc:
+        return str(exc) if isinstance(exc,DeviceError) else 'The main executable could not be checked. Choose a valid IPA.'
+    return None
+
+
+async def read_smart_sign(args,serial,connect,proxy_type):
+    source=inspect_ipa(args.path)
+    source_error=smart_ipa_executable_error(args.path)
+    identities=await local_renewal_identities()
+    teams=await signing_teams()
+    async with await asyncio.wait_for(connect(serial=serial,connection_type='USB',pair_timeout=20,autopair=False),30) as lockdown:
+        if lockdown.udid!=serial:raise DeviceError('Device identity changed. Refresh App Manager.')
+        mode=await asyncio.wait_for(lockdown.get_developer_mode_status(),5) if lockdown.has_developer_mode else None
+        async with proxy_type(lockdown=lockdown) as proxy:
+            raw=await asyncio.wait_for(proxy.get_apps(application_type='User'),15)
+            candidates=[r['bundleID'] for r in normalize_apps(raw) if smart_candidate(source['bundleID'],r['bundleID'],serial)]
+            if len(candidates)>32:raise DeviceError('More than 32 matching copies. Use App Manager to select a specific app.')
+            # Bulk lookup in snapshot normally provides the fields. Request
+            # additional metadata only on relevant installations when needed.
+            for bundle in candidates:
+                if not raw[bundle].get('Entitlements') or not raw[bundle].get('SignerIdentity'):
+                    raw=await recovery_lookup(proxy,bundle,raw)
+        profiles=await read_device_profiles(lockdown)
+    report=smart_sign_report(source,serial,raw,profiles,identities,teams,mode,source_error)
+    rows=annotate_library(annotate_profile_expiry(normalize_apps(raw),raw,profiles,serial,identities),serial,raw)
+    emit('smart-sign',smartSign=report,apps=rows)
+
+
 async def run_action(args):
     if args.action == 'inspect':
         emit('ipa', ipa=inspect_ipa(args.path))
@@ -3773,6 +3937,10 @@ async def run_action(args):
     if args.action in ('install', 'uninstall', 'sign', 'quick-install', 'renew', 'renew-all', 'link-ipa', 'renew-linked', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'rename-app', 'update-apps', 'review-update', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export') and not args.device:
         raise DeviceError('Refresh device information before changing installed apps.')
     serial = choose_usb(await asyncio.wait_for(list_devices(), 5), args.device)
+    if args.action=='smart-sign':
+        if not args.device:raise DeviceError('Refresh the trusted iPhone first.')
+        await read_smart_sign(args,serial,create_using_usbmux,InstallationProxyService)
+        return
     if args.action=='signing-doctor':
         lines=['USB: selected iPhone detected']
         try:
@@ -3984,7 +4152,7 @@ def describe_error(exc, action):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'signing-doctor', 'quick-install', 'authorize-signing', 'renew', 'renew-all', 'link-ipa', 'renew-linked', 'refresh-iphone', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'rename-app', 'update-apps', 'review-update', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export'])
+    parser.add_argument('action', choices=['check', 'snapshot', 'inspect', 'install', 'uninstall', 'sign', 'teams', 'smart-sign', 'signing-doctor', 'quick-install', 'authorize-signing', 'renew', 'renew-all', 'link-ipa', 'renew-linked', 'refresh-iphone', 'file-list', 'file-download', 'file-upload', 'logs', 'battery', 'duplicate', 'rename-app', 'update-apps', 'review-update', 'backup', 'restore', 'crash-list', 'crash-view', 'crash-export'])
     parser.add_argument('--phone-route',choices=('shortcut','sidestore'))
     parser.add_argument('--path')
     parser.add_argument('--device')
@@ -4005,6 +4173,7 @@ def main(argv=None):
     parser.add_argument('--build-override')
     parser.add_argument('--auto-renew', action='store_true')
     parser.add_argument('--auto-renew-hours', type=int, choices=AUTO_RENEW_HOURS, default=24)
+    parser.add_argument('--profile-only',action='store_true',help='Refresh only the exact installed profile; never reinstall.')
     parser.add_argument('--repair-profile-folder',action='store_true')
     parser.add_argument('--app-version')
     parser.add_argument('--source-build')
@@ -4041,7 +4210,7 @@ def main(argv=None):
                                             AfcService.stat, AfcService.rm_single)):
                 raise DeviceError('Missing device-manager library entrypoints.')
         else:
-            if args.action in ('inspect', 'install', 'sign', 'quick-install','update-apps','link-ipa') and not args.path:
+            if args.action in ('inspect', 'install', 'sign', 'quick-install','update-apps','link-ipa','smart-sign') and not args.path:
                 raise DeviceError('Choose an IPA file.')
             if args.action in ('install', 'uninstall', 'sign', 'quick-install', 'renew','link-ipa','renew-linked','duplicate','rename-app','update-apps','review-update','backup','restore') and not args.bundle:
                 raise DeviceError('Missing application identifier.')
@@ -4065,6 +4234,8 @@ def main(argv=None):
                 if not isinstance(selection,list):
                     raise DeviceError('Invalid extension selection.')
                 args.remove_extensions=validated_removed_extensions(selection)
+            if args.profile_only and (args.action!='renew' or not args.approve_provisioning or not args.app_version or not args.source_build or args.auto_renew):
+                raise DeviceError('Profile-only renewal requires a confirmed installed version/build.')
             if args.repair_profile_folder and (args.action not in ('renew','renew-all') or args.auto_renew or not args.approve_provisioning):
                 raise DeviceError('Moving misplaced IPA files requires an explicitly approved manual renewal.')
             if args.action == 'rename-app' and (not args.display_name or not args.app_version or not args.approve_provisioning):
