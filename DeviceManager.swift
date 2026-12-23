@@ -1386,8 +1386,19 @@ private struct ManagerEvent: Decodable {
         }
     }
     private func signInAccount(){
+        guard !busy else{return}
+        let alert=NSAlert();alert.messageText="Choose authentication provider"
+        alert.informativeText="Local uses this Mac. Remote Anisette v3 uses a third-party server for device provisioning and authentication metadata; it may create a virtual device association in your Apple Account. Your password, verification code and developer session are sent only to Apple. Remote services are not operated or guaranteed by Unimirror. The selected provider is saved with this Team for future renewals."
+        let choices=["Local Anisette · This Mac","Remote v3 · iLoader (ani.iloader.app)","Remote v3 · SideStore (new.ani.sidestore.io)"]
+        let providers=["local","remote-iloader","remote-sidestore"]
+        let menu=accountMenu(choices,selected:0)
+        alert.accessoryView=menu
+        alert.addButton(withTitle:"Continue")
+        alert.addButton(withTitle:"Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn,providers.indices.contains(menu.indexOfSelectedItem) else{return}
+        let provider=providers[menu.indexOfSelectedItem]
         accountCanceled=false
-        run("account-login",arguments:[]){[weak self] ok in
+        run("account-login",arguments:["--auth-provider",provider]){[weak self] ok in
             guard let self=self,ok else{return}
             if self.accountCanceled {self.status.stringValue="Sign-in canceled";return}
             guard self.teams.count==1,let row=self.teams.first else{return}
@@ -1432,7 +1443,7 @@ private struct ManagerEvent: Decodable {
         switch event.code {
         case "credentials":
             alert.messageText="Sign in to Apple Developer"
-            alert.informativeText="Unimirror uses the third-party sideload library and unofficial Apple services. Your password and verification code are used for sign-in only. The session for the Team you choose is saved in macOS Keychain."
+            alert.informativeText="Unimirror uses unofficial Apple services. Your password and verification code are used only to authenticate with Apple. The session and selected Anisette provider for the Team you choose are saved in macOS Keychain."
             let box=NSView(frame:NSRect(x:0,y:0,width:410,height:76))
             let email=NSTextField(frame:NSRect(x:0,y:42,width:410,height:28))
             let password=NSSecureTextField(frame:NSRect(x:0,y:4,width:410,height:28))

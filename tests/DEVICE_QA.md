@@ -304,3 +304,8 @@ A release is not considered hardware-validated until these results are recorded.
 
 - On a full macOS build confirm the system TLS trust import check. With a separate development account, test sign-in before 2FA, trusted-device approval, then Team selection. Use Copy Error for failures; stage and recognized code should show, with no credentials, tokens or raw response body.
 - Test offline, a rate limit if encountered, and cancel before/at verification. Do not force repeated failed attempts. Verify no certificate revocation, app removal, fallback provider or automatic retry.
+
+### 2.2.25 Anisette provider selection
+
+- Test fresh sign-in for Local and each optional Remote v3 provider on a disposable Apple development account. Verify provider choice and remote disclosure precede credential entry. Verify 2FA, Team selection, saved session, signed disposable app, and explicit refresh with the same provider after relaunch.
+- Test cancellation before selecting remote, remote server failure, Apple 503, unavailable session, and provider state invalidation. Verify no automatic server switch, certificate revocation, app deletion or registration on renewal. Test two Teams using different providers, then sign out of one Team and confirm the other remains. Do not log credentials, provisioning blobs or developer tokens.

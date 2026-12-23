@@ -1,3 +1,9 @@
+# 2.2.25
+
+- Explicit Local Anisette or remote v3 (iLoader/SideStore) selection before Apple login. Use provider-issued client info and an isolated provisioning handshake; no password, 2FA code or developer session token is sent to the remote operator.
+- Keep remote provider state and Apple session in one per-Team Keychain item and use the same provider for new profiles or renewal. Preserve legacy local sessions. No automatic provider switch, certificate revocation or re-provisioning after failure.
+- Direct account authentication remains experimental; remote provider/API compatibility and actual sign-in require macOS live testing.
+
 # 2.2.24
 
 - Configure macOS system TLS trust before Apple Account SDK imports in the dedicated sign-in helper. Keep certificate verification enabled and require Requests 2.32.5 or later.

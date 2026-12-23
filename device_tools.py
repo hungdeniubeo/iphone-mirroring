@@ -1164,13 +1164,231 @@ def account_selection(stage,options):
     return int(response[0])
 
 
+# Remote Anisette v3 protocol reference: isideload (MIT, nab138),
+# aa13fece9b77eee5f16c682a1e36d3306a9befc9. See THIRD_PARTY.md.
+# Only the named operator's v3 endpoints receive provisioning material.
+# Apple account credentials, SRP proof, 2FA and developer tokens never go there.
+REMOTE_ANISETTE_SERVERS = {
+    'remote-iloader': 'https://ani.iloader.app',
+    'remote-sidestore': 'https://new.ani.sidestore.io',
+}
+REMOTE_ANISETTE_LIMIT=1024*1024
+
+
+class RemoteAnisetteError(AccountOperationFailed):
+    pass
+
+
+def remote_header_value(value, limit=4096):
+    if not isinstance(value,str) or not 0<len(value)<=limit or any(not 32<=ord(c)<=126 for c in value):
+        raise RemoteAnisetteError('Remote Anisette returned an invalid header.')
+    return value
+
+
+def remote_blob(value, exact=None):
+    try:
+        if not isinstance(value,str) or len(value)>REMOTE_ANISETTE_LIMIT:raise ValueError()
+        decoded=base64.b64decode(value,validate=True)
+        if not decoded or (exact is not None and len(decoded)!=exact):raise ValueError()
+        return decoded
+    except (TypeError,ValueError):
+        raise RemoteAnisetteError('Remote Anisette returned invalid provisioning data.') from None
+
+
+def remote_state_checked(state):
+    if not isinstance(state,dict) or state.get('provider') not in REMOTE_ANISETTE_SERVERS:
+        raise RemoteAnisetteError('Saved Anisette provider is unavailable. Sign in again explicitly.')
+    if set(state)!={'provider','identifier','adi_pb'}:
+        raise RemoteAnisetteError('Saved Anisette state is invalid. Sign in again explicitly.')
+    remote_blob(state['identifier'],16)
+    remote_blob(state['adi_pb'])
+    return dict(state)
+
+
+class RemoteAccountSession:
+    """Existing AppleSession fields plus the bound remote provider state."""
+    def __init__(self,session,state):
+        self._session=session
+        self.remote_state=remote_state_checked(state)
+
+    def __getattr__(self,name):
+        return getattr(self._session,name)
+
+
+class RemoteAnisetteV3:
+    """V3 provider, with distinct HTTPS clients for Apple and the operator.
+
+    Does not transmit account identity, passwords, codes or session tokens to
+    the operator. No redirected requests, automatic fallback or re-provisioning.
+    Client identity metadata comes from the selected provider's /v3/client_info;
+    no hardcoded alternate client identity is substituted to evade rejection.
+    """
+
+    def __init__(self,provider,state=None,http_factory=None,ws_connect=None):
+        if provider not in REMOTE_ANISETTE_SERVERS:
+            raise RemoteAnisetteError('Unknown Anisette provider.')
+        if state is not None and remote_state_checked(state)['provider']!=provider:
+            raise RemoteAnisetteError('Saved Anisette provider does not match.')
+        self.provider=provider
+        self.origin=REMOTE_ANISETTE_SERVERS[provider]
+        self.identifier=state['identifier'] if state else base64.b64encode(os.urandom(16)).decode('ascii')
+        self.adi_pb=state['adi_pb'] if state else None
+        raw=remote_blob(self.identifier,16)
+        self.device_id=str(uuid.UUID(bytes=raw)).upper()
+        self.local_user_id=hashlib.sha256(raw).hexdigest()
+        self.client_info=None
+        self.user_agent=None
+        if http_factory is None:
+            import requests
+            http_factory=requests.Session
+        self.remote=http_factory()
+        self.apple=http_factory()
+        for client in (self.remote,self.apple):
+            client.trust_env=False
+            client.verify=True
+        self.ws_connect=ws_connect
+
+    def _request(self,client,method,url,*,headers=None,body=None,plist=False):
+        # Only methods and URLs constructed by this provider reach this point.
+        try:
+            with client.request(method,url,headers=headers or {},data=body,timeout=(10,30),
+                                allow_redirects=False,stream=True) as response:
+                if response.status_code!=200:
+                    channel='Remote Anisette' if client is self.remote else 'Apple Anisette provisioning'
+                    raise RemoteAnisetteError(channel+' returned HTTP '+str(int(response.status_code))+'. No retry was requested.')
+                data=bytearray()
+                for chunk in response.iter_content(chunk_size=16384):
+                    data.extend(chunk)
+                    if len(data)>REMOTE_ANISETTE_LIMIT:
+                        raise RemoteAnisetteError('Anisette response exceeds size limit.')
+                value=plistlib.loads(data) if plist else json.loads(data)
+                if not isinstance(value,dict):raise ValueError()
+                return value
+        except RemoteAnisetteError:raise
+        except Exception:
+            raise RemoteAnisetteError('Anisette request failed. Check the selected provider, network and TLS trust.') from None
+
+    def _load_info(self):
+        if self.client_info is not None:return
+        info=self._request(self.remote,'GET',self.origin+'/v3/client_info')
+        self.client_info=remote_header_value(info.get('client_info'),1024)
+        self.user_agent=remote_header_value(info.get('user_agent'),512)
+
+    def _apple_headers(self):
+        return {'Content-Type':'text/x-xml-plist','Accept':'text/x-xml-plist',
+                'X-MMe-Client-Info':self.client_info,'User-Agent':self.user_agent,
+                'X-Apple-I-MD-LU':self.local_user_id,'X-Mme-Device-Id':self.device_id,
+                'Connection':'close'}
+
+    @staticmethod
+    def _apple_url(url):
+        from urllib.parse import urlsplit
+        try:
+            parsed=urlsplit(url)
+            if (parsed.scheme!='https' or parsed.hostname!='gsa.apple.com' or parsed.port not in (None,443)
+                or parsed.username or parsed.password or parsed.fragment or not parsed.path.startswith('/')):
+                raise ValueError()
+            return url
+        except (AttributeError,ValueError,TypeError):
+            raise RemoteAnisetteError('Apple provisioning URL was not an authorized HTTPS endpoint.') from None
+
+    def _apple_provision(self,url,request):
+        value=self._request(self.apple,'POST',self._apple_url(url),headers=self._apple_headers(),
+                            body=plistlib.dumps({'Header':{},'Request':request}),plist=True)
+        response=value.get('Response')
+        if not isinstance(response,dict) or ('Status' in response and (
+            not isinstance(response['Status'],dict) or response['Status'].get('ec',0)!=0)):
+            raise RemoteAnisetteError('Apple declined Anisette provisioning.')
+        return response
+
+    def prepare(self):
+        self._load_info()
+        if self.adi_pb is not None:return
+        bag=self._request(self.apple,'GET','https://gsa.apple.com/grandslam/GsService2/lookup',
+                          headers=self._apple_headers(),plist=True).get('urls')
+        if not isinstance(bag,dict):raise RemoteAnisetteError('Apple provisioning URL list unavailable.')
+        start=self._apple_url(bag.get('midStartProvisioning'))
+        finish=self._apple_url(bag.get('midFinishProvisioning'))
+        if self.ws_connect is None:
+            import ssl
+            from websockets.sync.client import connect
+            self.ws_connect=lambda url:connect(url,ssl=ssl.create_default_context(),proxy=None,
+                open_timeout=15,close_timeout=5,max_size=REMOTE_ANISETTE_LIMIT,compression=None)
+        # Protocol order is strict. The websocket never receives Apple account
+        # login credentials and cannot direct arbitrary Apple/network requests.
+        expected=['GiveIdentifier','GiveStartProvisioningData','GiveEndProvisioningData','ProvisioningSuccess']
+        try:
+            with self.ws_connect('wss://'+self.origin.removeprefix('https://')+'/v3/provisioning_session') as ws:
+                for step in expected:
+                    msg=json.loads(ws.recv(timeout=30))
+                    if not isinstance(msg,dict) or msg.get('result')!=step:
+                        raise RemoteAnisetteError('Remote Anisette provisioning did not complete. No automatic retry.')
+                    if step=='GiveIdentifier':
+                        reply={'identifier':self.identifier}
+                    elif step=='GiveStartProvisioningData':
+                        response=self._apple_provision(start,{})
+                        reply={'spim':remote_header_value(response.get('spim'),65536)}
+                    elif step=='GiveEndProvisioningData':
+                        cpim=remote_header_value(msg.get('cpim'),65536)
+                        response=self._apple_provision(finish,{'cpim':cpim})
+                        reply={key:remote_header_value(response.get(key),65536) for key in ('ptm','tk')}
+                    else:
+                        remote_blob(msg.get('adi_pb'))
+                        self.adi_pb=msg['adi_pb']
+                        break
+                    ws.send(json.dumps(reply))
+        except RemoteAnisetteError:raise
+        except Exception:
+            raise RemoteAnisetteError('Remote Anisette provisioning connection failed. No sign-in was retried.') from None
+
+    def get_anisette(self):
+        self.prepare()
+        result=self._request(self.remote,'POST',self.origin+'/v3/get_headers',
+                             headers={'Content-Type':'application/json'},
+                             body=json.dumps({'identifier':self.identifier,'adi_pb':self.adi_pb}))
+        if result.get('result')!='Headers':
+            raise RemoteAnisetteError('Remote Anisette state was rejected. Sign in again explicitly with the selected provider.')
+        routing=result.get('X-Apple-I-MD-RINFO')
+        if not isinstance(routing,(int,str)) or not re.fullmatch(r'[0-9]{1,10}',str(routing)):
+            raise RemoteAnisetteError('Remote Anisette routing information was invalid.')
+        from sideload.models import AnisetteData
+        return AnisetteData(machine_id=remote_header_value(result.get('X-Apple-I-MD-M')),
+            one_time_password=remote_header_value(result.get('X-Apple-I-MD')),
+            local_user_id=self.local_user_id,routing_info=int(routing),
+            device_unique_id=self.device_id,device_serial='',device_description=self.client_info,
+            locale='en_US',timezone='UTC',client_time=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
+
+    def export_state(self):
+        return remote_state_checked({'provider':self.provider,'identifier':self.identifier,'adi_pb':self.adi_pb})
+
+
 def account_store():
     # A dedicated service and Team-based item names isolate these sessions
     # from other clients. The helper is a single-operation process.
     from sideload import keychain
     keychain.SERVICE_SESSION=ACCOUNT_SERVICE
     keychain._SESSION_LABEL='Unimirror Apple Developer session'
-    return keychain.KeychainStore()
+    class UnimirrorAccountStore(keychain.KeychainStore):
+        @staticmethod
+        def _session_from_blob(team,data):
+            session=keychain.KeychainStore._session_from_blob(team,data)
+            if 'unimirror_anisette' in data:
+                return RemoteAccountSession(session,data['unimirror_anisette'])
+            return session
+
+        def save_remote_session(self,team,session,state):
+            # Extend the existing item atomically. Secrets go through stdin,
+            # never argv, and no separate provider item can get out of sync.
+            payload={'dsid':session.dsid,'gs_token':session.gs_token,
+                     'token_expiry':session.token_expiry.isoformat(),
+                     'account':{k:getattr(session.account,k) for k in ('first_name','last_name','email','dsid')},
+                     'unimirror_anisette':remote_state_checked(state)}
+            blob='b64:'+base64.b64encode(json.dumps(payload).encode()).decode()
+            result=self._run_interactive(['add-generic-password','-a',team,'-s',ACCOUNT_SERVICE,
+                '-l','Unimirror Apple Developer session','-w',blob,'-U'])
+            if result.returncode!=0:
+                raise AccountOperationFailed('Keychain could not save the selected Team session.')
+    return UnimirrorAccountStore()
 
 
 def configure_account_login_trust():
@@ -1181,11 +1399,15 @@ def configure_account_login_trust():
     configure_system_trust()
 
 
-def account_client(session=None):
+def account_client(session=None,provider=None):
     from sideload.apple.anisette import AnisetteProvider
     from sideload.apple.auth import GrandSlamClient
     from sideload.apple.developer import DeveloperServiceClient
-    provider=AnisetteProvider()
+    if provider is None:
+        if isinstance(session,RemoteAccountSession):
+            provider=RemoteAnisetteV3(session.remote_state['provider'],session.remote_state)
+        else:
+            provider=AnisetteProvider()
     if session is None:
         class StagedLogin(GrandSlamClient):
             # This adapter is tested against the pinned SDK's round boundaries.
@@ -1193,8 +1415,31 @@ def account_client(session=None):
             stage='Preparing authentication'
 
             def _login_round(self, *args, **kwargs):
-                self.stage='Preparing local Apple authentication'
+                self.stage='Preparing Apple authentication'
                 return super()._login_round(*args, **kwargs)
+
+            def _client_parameters(self):
+                data,cpd=super()._client_parameters()
+                if isinstance(provider,RemoteAnisetteV3):
+                    cpd.pop('X-Apple-I-SRL-NO',None)
+                return data,cpd
+
+            def _gsa_headers(self,data):
+                headers=super()._gsa_headers(data)
+                if isinstance(provider,RemoteAnisetteV3):
+                    headers['User-Agent']=provider.user_agent
+                    headers['X-MMe-Client-Info']=provider.client_info
+                return headers
+
+            def _two_factor_headers(self,*args,**kwargs):
+                headers=super()._two_factor_headers(*args,**kwargs)
+                if isinstance(provider,RemoteAnisetteV3):
+                    # Keep the provider's identity consistent across 2FA.
+                    for key in ('X-Apple-Client-App-Name','X-Apple-I-Client-Bundle-Id','X-Apple-AK-Context-Type'):
+                        headers.pop(key,None)
+                    headers['X-MMe-Client-Info']=provider.client_info
+                    headers['User-Agent']=provider.user_agent
+                return headers
 
             def _post_plist(self, body, headers):
                 self.stage={'init':'Password challenge (init)',
@@ -1217,7 +1462,7 @@ def account_client(session=None):
             def authenticate(self,*args,**kwargs):
                 try:
                     return super().authenticate(*args,**kwargs)
-                except AccountCanceled:
+                except (AccountCanceled,AccountOperationFailed):
                     raise
                 except Exception as exc:
                     raise account_error(exc,login=True,stage=self.stage) from None
@@ -1226,6 +1471,13 @@ def account_client(session=None):
         client.http.trust_env=False
         client.http.verify=True
         return client
+    if isinstance(provider,RemoteAnisetteV3):
+        class RemoteDeveloper(DeveloperServiceClient):
+            def _anisette_headers(self):
+                headers=super()._anisette_headers()
+                headers.pop('X-Apple-I-SRL-NO',None)
+                return headers
+        return RemoteDeveloper(session,provider)
     return DeveloperServiceClient(session,provider)
 
 
@@ -1351,7 +1603,15 @@ async def account_action(args):
             store.delete_session(args.team)
             return
         stage='Preparing Apple Account client'
-        auth=account_client()
+        mode=getattr(args,'auth_provider','local')
+        if mode not in ('local',*REMOTE_ANISETTE_SERVERS):
+            raise AccountOperationFailed('Invalid authentication provider.')
+        provider=None
+        if mode!='local':
+            emit('progress',text='Preparing selected Remote Anisette v3 provider…')
+            provider=RemoteAnisetteV3(mode)
+            provider.prepare()
+        auth=account_client(provider=provider) if provider is not None else account_client()
         entry=account_prompt('credentials')
         if len(entry)!=2 or not entry[0].strip() or not entry[1]:raise AccountCanceled()
         stage='Apple sign-in'
@@ -1362,7 +1622,7 @@ async def account_action(args):
             entry.clear()
         if not active_session(session):raise AccountSessionRequired('Apple did not return an active session.')
         stage='Loading Apple Developer Teams'
-        client=account_client(session)
+        client=account_client(session,provider=provider) if provider is not None else account_client(session)
         teams=[t for t in client.fetch_teams() if TEAM_ID.fullmatch(t.identifier)]
         if not teams:raise AccountOperationFailed('No developer Team available. Check your Apple Developer agreements.')
         labels=[f'{text_value(t.name)} · {t.identifier}'+(' · Personal' if t.is_free else '') for t in teams]
@@ -1381,10 +1641,16 @@ async def account_action(args):
                          if r['id']==team.identifier and r['identity']==fingerprint),None)
             if not chosen:raise AccountOperationFailed('Certificate issued but not available for signing. Check Keychain before requesting another.')
         stage='Saving Apple session in Keychain'
-        store.save_session(team.identifier,session)
+        if provider is not None:
+            state=provider.export_state()
+            store.save_remote_session(team.identifier,session,state)
+        else:
+            store.save_session(team.identifier,session)
         saved=store.load_session(team.identifier)
         if not active_session(saved) or saved.dsid!=session.dsid or saved.gs_token!=session.gs_token:
             raise AccountOperationFailed('Keychain did not confirm the saved Team session. Check access before retrying.')
+        if provider is not None and (not isinstance(saved,RemoteAccountSession) or saved.remote_state!=state):
+            raise AccountOperationFailed('Keychain did not confirm the selected Anisette provider.')
         emit('teams',teams=[chosen])
     except AccountCanceled:
         emit('account-canceled')
@@ -4790,6 +5056,7 @@ def main(argv=None):
     parser.add_argument('--developer', action='store_true')
     parser.add_argument('--streaming', action='store_true')
     parser.add_argument('--apple-account',action='store_true')
+    parser.add_argument('--auth-provider', choices=('local',*REMOTE_ANISETTE_SERVERS), default='local')
     parser.add_argument('--parent', type=int, default=0)
     args = parser.parse_args(argv)
     try:

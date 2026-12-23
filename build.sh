@@ -50,7 +50,7 @@ else
   site="$runtime/lib/python3.13/site-packages"
   mkdir -p "$site"
   # Wheels and pure Python source stay available to inspect.getsource() in bridge.py.
-  "$uv_path" pip install --python "$py" --target "$site" 'pymobiledevice3==11.64.0' 'requests>=2.32.5,<3' 'pyobjc-core>=11,<13' 'truststore>=0.10,<1'
+  "$uv_path" pip install --python "$py" --target "$site" 'pymobiledevice3==11.64.0' 'requests>=2.32.5,<3' 'pyobjc-core>=11,<13' 'truststore>=0.10,<1' 'websockets==15.0.1'
   # Pin the account client. Only its authentication, provisioning and certificate
   # helpers are used. The optional binary-editing dependency is not installed.
   "$uv_path" pip install --python "$py" --target "$site" --no-deps \
@@ -63,6 +63,8 @@ else
 configure_system_trust()
 import ssl, truststore
 assert ssl.SSLContext is truststore.SSLContext
+from websockets.sync.client import connect
+assert callable(connect)
 from sideload.apple.auth import GrandSlamClient
 from sideload.apple.developer import DeveloperServiceClient
 from sideload.apple.anisette import AnisetteProvider
