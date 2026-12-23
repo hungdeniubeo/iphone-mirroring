@@ -498,6 +498,25 @@ struct SigningChoice {
         return name+" · "+id
     }
 }
+// Non-secret login preferences. The actual session and provider binding live
+// in Keychain, and the password/OTP never enter UserDefaults.
+struct AccountSignInPreferences {
+    let defaults:UserDefaults
+    init(defaults:UserDefaults){self.defaults=defaults}
+    private let remoteKey="Unimirror.authAllowRemote.v1"
+    private let emailKey="Unimirror.rememberedAccountEmail.v1"
+    var allowRemote:Bool {defaults.bool(forKey:remoteKey)}
+    var rememberedEmail:String {defaults.string(forKey:emailKey) ?? ""}
+    func setRemote(_ allowed:Bool){defaults.set(allowed,forKey:remoteKey)}
+    func rememberEmail(_ email:String?){
+        if let email=email,!email.isEmpty {defaults.set(email,forKey:emailKey)}
+        else {defaults.removeObject(forKey:emailKey)}
+    }
+    static func requestMode(_ mode:String,allowRemote:Bool)->String {
+        if ["local","remote-iloader","remote-sidestore"].contains(mode){return mode}
+        return allowRemote ? "auto-remote":"auto-local"
+    }
+}
 private struct ManagerProcess:Decodable {let pid:Int,name:String,cpu:Double?,memory:Int64?}
 private struct ManagerPerformance:Decodable {let deviceID:String,processes:[ManagerProcess]}
 private struct ManagerRemoteFile:Decodable {let name:String,directory:Bool,size:Int64}
@@ -1165,6 +1184,8 @@ private struct ManagerEvent: Decodable {
     private var teams=[ManagerTeam]()
     private let signingChoice=SigningChoice(defaults:.standard)
     private var accountCanceled=false
+    private let accountPreferences=AccountSignInPreferences(defaults:.standard)
+    private var pendingRememberedEmail:String?
     private var canChangeIPA:Bool {!busy && device != nil && ipa != nil && ipaURL != nil}
     private var lastFailure:(action:String,message:String,code:String?)?
     private var doctorReport="",operationHistory=[String]()
@@ -1387,21 +1408,21 @@ private struct ManagerEvent: Decodable {
     }
     private func signInAccount(){
         guard !busy else{return}
-        let alert=NSAlert();alert.messageText="Choose authentication provider"
-        alert.informativeText="Local uses this Mac. Remote Anisette v3 uses a third-party server for device provisioning and authentication metadata; it may create a virtual device association in your Apple Account. Your password, verification code and developer session are sent only to Apple. Remote services are not operated or guaranteed by Unimirror. The selected provider is saved with this Team for future renewals."
-        let choices=["Local Anisette · This Mac","Remote v3 · iLoader (ani.iloader.app)","Remote v3 · SideStore (new.ani.sidestore.io)"]
-        let providers=["local","remote-iloader","remote-sidestore"]
-        let menu=accountMenu(choices,selected:0)
-        alert.accessoryView=menu
-        alert.addButton(withTitle:"Continue")
-        alert.addButton(withTitle:"Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn,providers.indices.contains(menu.indexOfSelectedItem) else{return}
-        let provider=providers[menu.indexOfSelectedItem]
         accountCanceled=false
-        run("account-login",arguments:["--auth-provider",provider]){[weak self] ok in
-            guard let self=self,ok else{return}
+        pendingRememberedEmail=nil
+        // The private helper matches the email against these known Team IDs.
+        // No email, password or token is put on the command line.
+        var ids=signingChoice.linked
+        if let team=signingChoice.team {ids.removeAll{$0==team};ids.insert(team,at:0)}
+        var args=["--auth-provider","auto"]
+        for id in ids.prefix(32) {args += ["--account-team",id]}
+        run("account-login",arguments:args){[weak self] ok in
+            guard let self=self else{return}
+            defer {self.pendingRememberedEmail=nil}
+            guard ok else{return}
             if self.accountCanceled {self.status.stringValue="Sign-in canceled";return}
             guard self.teams.count==1,let row=self.teams.first else{return}
+            self.accountPreferences.rememberEmail(self.pendingRememberedEmail)
             self.signingChoice.select(row,connected:true)
             self.smartSignReport=nil
             self.status.stringValue="Signed in · Team "+row.id
@@ -1423,6 +1444,7 @@ private struct ManagerEvent: Decodable {
         run("account-logout",arguments:["--team",id]){[weak self] ok in
             guard let self=self,ok else{return}
             self.signingChoice.forget(id);self.smartSignReport=nil
+            if self.signingChoice.linked.isEmpty {self.accountPreferences.rememberEmail(nil)}
             self.status.stringValue="Signed out · Team "+id
             self.syncControls()
         }
@@ -1441,6 +1463,66 @@ private struct ManagerEvent: Decodable {
         let alert=NSAlert()
         let options=event.options ?? []
         switch event.code {
+        case "signin":
+            alert.messageText="Sign in to Apple Account"
+            alert.informativeText="Use your Apple Account to sign apps. Your password and verification code go only to Apple; the verified session is saved in Keychain."
+            let width:CGFloat=430
+            let box=NSView(frame:NSRect(x:0,y:0,width:width,height:204))
+            let emailLabel=NSTextField(labelWithString:"Apple Account")
+            emailLabel.frame=NSRect(x:0,y:183,width:width,height:18);emailLabel.font = .systemFont(ofSize:12,weight:.medium)
+            let email=NSTextField(frame:NSRect(x:0,y:150,width:width,height:28))
+            email.placeholderString="Email address";email.setAccessibilityLabel("Apple Account email")
+            email.stringValue=accountPreferences.rememberedEmail
+            let passwordLabel=NSTextField(labelWithString:"Password")
+            passwordLabel.frame=NSRect(x:0,y:125,width:width,height:18);passwordLabel.font = .systemFont(ofSize:12,weight:.medium)
+            let password=NSSecureTextField(frame:NSRect(x:0,y:92,width:width,height:28))
+            password.placeholderString="Enter password";password.setAccessibilityLabel("Password")
+            let remember=NSButton(checkboxWithTitle:"Remember email on this Mac",target:nil,action:nil)
+            remember.frame=NSRect(x:0,y:66,width:width,height:20)
+            remember.state=accountPreferences.rememberedEmail.isEmpty ? .off:.on
+            let remote=NSButton(checkboxWithTitle:"Allow automatic Remote Anisette",target:nil,action:nil)
+            remote.frame=NSRect(x:0,y:42,width:width,height:20)
+            remote.state=accountPreferences.allowRemote ? .on:.off
+            remote.toolTip="Allows iLoader and SideStore v3 for authentication metadata. No password or verification code is shared with them."
+            let note=NSTextField(wrappingLabelWithString:"Remote uses iLoader or SideStore for provisioning metadata and may add a virtual Apple device association. Providers are independent third parties.")
+            note.frame=NSRect(x:0,y:2,width:width,height:36)
+            note.font = .systemFont(ofSize:10);note.textColor = .secondaryLabelColor
+            email.nextKeyView=password;password.nextKeyView=remember
+            let fields:[NSView]=[emailLabel,email,passwordLabel,password,remember,remote,note]
+            for view in fields {box.addSubview(view)}
+            alert.accessoryView=box;alert.window.initialFirstResponder=email.stringValue.isEmpty ? email:password
+            alert.addButton(withTitle:"Sign In")
+            alert.addButton(withTitle:"Cancel").keyEquivalent="\u{1b}"
+            alert.addButton(withTitle:"Advanced…")
+            var mode="automatic"
+            defer {password.stringValue="";email.stringValue=""}
+            while true {
+                let response=alert.runModal()
+                if response == .alertThirdButtonReturn {
+                    let advanced=NSAlert();advanced.messageText="Authentication settings"
+                    advanced.informativeText="Automatic chooses an available provider before account verification. Remote Anisette is optional and uses independent servers for provisioning metadata. It can create a virtual device association. Unimirror never retries a rejected Apple login using another provider."
+                    let modes=["automatic","local","remote-iloader","remote-sidestore"]
+                    let picker=accountMenu(["Automatic (recommended)","Local Anisette · This Mac","Remote v3 · iLoader (ani.iloader.app)","Remote v3 · SideStore (new.ani.sidestore.io)"],selected:modes.firstIndex(of:mode))
+                    advanced.accessoryView=picker
+                    advanced.addButton(withTitle:"Use Selected")
+                    advanced.addButton(withTitle:"Cancel").keyEquivalent="\u{1b}"
+                    if advanced.runModal() == .alertFirstButtonReturn,modes.indices.contains(picker.indexOfSelectedItem) {
+                        mode=modes[picker.indexOfSelectedItem]
+                        remote.isEnabled=mode=="automatic"
+                        alert.informativeText=mode=="automatic" ? "Automatic authentication. Your password and verification code go only to Apple; the verified session is saved in Keychain.":"Selected: "+(picker.titleOfSelectedItem ?? mode)+". Your password and verification code go only to Apple."
+                    }
+                    continue
+                }
+                guard response == .alertFirstButtonReturn else{return nil}
+                let address=email.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+                if address.isEmpty || password.stringValue.isEmpty {
+                    alert.messageText="Enter your Apple Account and password";continue
+                }
+                accountPreferences.setRemote(remote.state == .on)
+                pendingRememberedEmail=remember.state == .on ? address:nil
+                if remember.state == .off {accountPreferences.rememberEmail(nil)}
+                return [address,password.stringValue,AccountSignInPreferences.requestMode(mode,allowRemote:remote.state == .on)]
+            }
         case "credentials":
             alert.messageText="Sign in to Apple Developer"
             alert.informativeText="Unimirror uses unofficial Apple services. Your password and verification code are used only to authenticate with Apple. The session and selected Anisette provider for the Team you choose are saved in macOS Keychain."
@@ -1462,7 +1544,9 @@ private struct ManagerEvent: Decodable {
         case "verification":
             alert.messageText="Two-factor authentication"
             alert.informativeText="Enter the six-digit verification code from your trusted Apple device."
-            let field=NSSecureTextField(frame:NSRect(x:0,y:0,width:340,height:30))
+            let field=NSSecureTextField(frame:NSRect(x:0,y:0,width:340,height:42))
+            field.font = .monospacedDigitSystemFont(ofSize:22,weight:.medium)
+            field.alignment = .center
             field.placeholderString="6-digit code";field.setAccessibilityLabel("Verification code")
             alert.accessoryView=field;alert.window.initialFirstResponder=field
             alert.addButton(withTitle:"Verify");alert.addButton(withTitle:"Cancel")

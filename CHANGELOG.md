@@ -1,3 +1,9 @@
+# 2.2.26
+
+- Single Sign In form with optional remembered email, automatic authentication choice, explicit Remote Anisette permission, and manual provider selection in Advanced. Show the trusted-device verification code dialog when Apple requests 2FA.
+- Automatic selection prefers the previously successful provider for the same Apple Account/Team. With remote permission, check iLoader/SideStore metadata availability before choosing a provider; otherwise local only. No provider switching or password replay after provisioning or authentication begins.
+- Skip the Team picker when Apple returns exactly one authorized Team, while preserving explicit key/certificate consent and all renewal identity checks. Live macOS authentication remains to be verified.
+
 # 2.2.25
 
 - Explicit Local Anisette or remote v3 (iLoader/SideStore) selection before Apple login. Use provider-issued client info and an isolated provisioning handshake; no password, 2FA code or developer session token is sent to the remote operator.

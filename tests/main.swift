@@ -720,6 +720,22 @@ test("manager-renew/external-link-manual-only") {
     app.updatePending=false;app.linkedRenewal=false
     try expect(app.needsLink && !app.canManualRenew,"relink stale version")
 }
+test("apple-accounts/automatic-consent-and-remember-email") {
+    let suite="Unimirror-Login-Prefs-Test-"+UUID().uuidString
+    guard let defaults=UserDefaults(suiteName:suite) else{throw TestFailure(description:"test defaults unavailable")}
+    defer{defaults.removePersistentDomain(forName:suite)}
+    let prefs=AccountSignInPreferences(defaults:defaults)
+    try expect(!prefs.allowRemote && prefs.rememberedEmail.isEmpty,"default does not opt into third-party providers")
+    try expect(AccountSignInPreferences.requestMode("automatic",allowRemote:false)=="auto-local","local-only default")
+    prefs.setRemote(true)
+    try expect(prefs.allowRemote && AccountSignInPreferences.requestMode("automatic",allowRemote:prefs.allowRemote)=="auto-remote","explicit permission enables automatic remote")
+    try expect(AccountSignInPreferences.requestMode("local",allowRemote:true)=="local","manual override")
+    try expect(AccountSignInPreferences.requestMode("remote-iloader",allowRemote:false)=="remote-iloader","explicit single-provider choice")
+    prefs.rememberEmail("example@test.invalid")
+    try expect(prefs.rememberedEmail=="example@test.invalid","optional email remembered")
+    prefs.rememberEmail(nil);prefs.setRemote(false)
+    try expect(prefs.rememberedEmail.isEmpty && !prefs.allowRemote,"consent and remembered email can be removed")
+}
 test("apple-accounts/exact-selection-and-sign-out") {
     let suite="Unimirror-Account-Test-"+UUID().uuidString
     guard let prefs=UserDefaults(suiteName:suite) else{throw TestFailure(description:"test defaults unavailable")}

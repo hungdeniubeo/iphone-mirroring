@@ -1592,6 +1592,106 @@ def active_session(session):
     return session is not None and session.token_expiry>datetime.now(timezone.utc)
 
 
+LOGIN_PROVIDERS={'local':'Local Anisette','remote-iloader':'iLoader Anisette v3',
+                 'remote-sidestore':'SideStore Anisette v3'}
+LOGIN_CHOICES=('auto-local','auto-remote',*LOGIN_PROVIDERS)
+
+
+def matching_account_session(store, email, team_ids):
+    """Only prefer a saved provider when its account matches this login.
+
+    Team ids are local hint(s), never authentication credentials. Expired
+    session tokens are not used for login; their provider binding can be.
+    """
+    if not isinstance(team_ids,(list,tuple)):
+        return None
+    seen=set()
+    for team in team_ids[:32]:
+        if not isinstance(team,str) or not TEAM_ID.fullmatch(team) or team in seen:
+            continue
+        seen.add(team)
+        session=store.load_session(team)
+        if session is None:
+            continue
+        saved_email=getattr(getattr(session,'account',None),'email',None)
+        if isinstance(saved_email,str) and saved_email.strip().casefold()==email.strip().casefold():
+            return session
+    return None
+
+
+def login_provider_order(choice,saved):
+    """No third-party use without the user's explicit remote permission."""
+    if choice not in LOGIN_CHOICES:
+        raise AccountOperationFailed('Invalid authentication preference.')
+    remembered=(saved.remote_state['provider'] if isinstance(saved,RemoteAccountSession)
+                else 'local' if saved is not None else None)
+    if choice=='auto-local':
+        return ['local']
+    if choice=='auto-remote':
+        # When explicitly allowed, use a verified account's prior provider
+        # first. For new accounts prefer the v3 providers, then local macOS.
+        order=list(REMOTE_ANISETTE_SERVERS)+['local']
+        if remembered in order:
+            order.remove(remembered)
+            order.insert(0,remembered)
+        return order
+    return [choice]
+
+
+def local_login_preflight():
+    from sideload.apple.anisette import AnisetteProvider
+    # Verify that macOS can produce a local header set. The SDK obtains a
+    # fresh OTP for the actual Apple authentication request.
+    AnisetteProvider().get_anisette()
+
+
+def choose_login_provider(choice,saved):
+    """Select one provider before any Apple account authentication request.
+
+    Auto may skip unavailable *metadata* providers before provisioning or
+    password proof. Never switch provider or replay credentials after
+    Apple authentication begins, even on HTTP 503.
+    """
+    order=login_provider_order(choice,saved)
+    automatic=choice.startswith('auto-')
+    failed=[]
+    for mode in order:
+        emit('progress',text='Checking '+LOGIN_PROVIDERS[mode]+'…')
+        if mode=='local':
+            if automatic:
+                try:
+                    local_login_preflight()
+                except Exception:
+                    failed.append(LOGIN_PROVIDERS[mode])
+                    continue
+            return mode,None
+        state=(saved.remote_state if isinstance(saved,RemoteAccountSession)
+               and saved.remote_state['provider']==mode else None)
+        provider=RemoteAnisetteV3(mode,state)
+        if automatic:
+            try:
+                # /client_info is a metadata-only request. Do not start
+                # device provisioning or log in until the provider is chosen.
+                provider._load_info()
+            except RemoteAnisetteError:
+                failed.append(LOGIN_PROVIDERS[mode])
+                for client in (provider.remote,provider.apple):
+                    with contextlib.suppress(Exception):client.close()
+                continue
+        emit('progress',text='Preparing '+LOGIN_PROVIDERS[mode]+'…')
+        # Provision exactly one provider. Once this begins, do not retry
+        # through another device/provider on any Apple or remote error.
+        try:
+            provider.prepare()
+        except RemoteAnisetteError as exc:
+            raise AccountOperationFailed(LOGIN_PROVIDERS[mode]+': '+str(exc)) from None
+        return mode,provider
+    raise AccountOperationFailed('No permitted Anisette provider is ready. Checked: '+
+                                 ', '.join(failed)+'. Review Advanced authentication settings.')
+
+
+
+
 async def account_action(args):
     stage='Preparing macOS trust and Keychain'
     try:
@@ -1603,30 +1703,52 @@ async def account_action(args):
             store.delete_session(args.team)
             return
         stage='Preparing Apple Account client'
-        mode=getattr(args,'auth_provider','local')
-        if mode not in ('local',*REMOTE_ANISETTE_SERVERS):
-            raise AccountOperationFailed('Invalid authentication provider.')
+        requested=getattr(args,'auth_provider','local')
         provider=None
-        if mode!='local':
-            emit('progress',text='Preparing selected Remote Anisette v3 provider…')
-            provider=RemoteAnisetteV3(mode)
-            provider.prepare()
-        auth=account_client(provider=provider) if provider is not None else account_client()
-        entry=account_prompt('credentials')
-        if len(entry)!=2 or not entry[0].strip() or not entry[1]:raise AccountCanceled()
-        stage='Apple sign-in'
-        emit('progress',text='Signing in with Apple…')
-        try:
-            session=auth.authenticate(entry[0].strip(),entry[1],account_code)
-        finally:
-            entry.clear()
+        if requested=='auto':
+            # A single native sign-in form supplies the explicit preference
+            # along with credentials, all through the private stdin pipe.
+            entry=account_prompt('signin')
+            try:
+                if len(entry)!=3 or not entry[0].strip() or not entry[1] or entry[2] not in LOGIN_CHOICES:
+                    raise AccountCanceled()
+                saved=(matching_account_session(store,entry[0],getattr(args,'account_team',[]))
+                       if entry[2] not in ('auto-local','local') else None)
+                mode,provider=choose_login_provider(entry[2],saved)
+                auth=account_client(provider=provider) if provider is not None else account_client()
+                stage='Apple sign-in'
+                emit('progress',text='Signing in with Apple · '+LOGIN_PROVIDERS[mode]+'…')
+                try:
+                    session=auth.authenticate(entry[0].strip(),entry[1],account_code)
+                except AccountOperationFailed as exc:
+                    raise AccountOperationFailed('Provider: '+LOGIN_PROVIDERS[mode]+'\n\n'+str(exc)+
+                        '\n\nNo alternate provider was tried. Review Advanced authentication settings before a new sign-in.') from None
+            finally:
+                entry.clear()
+        else:
+            # Keep the explicit CLI contract used by prior integrations.
+            mode=requested
+            if mode not in LOGIN_PROVIDERS:raise AccountOperationFailed('Invalid authentication provider.')
+            if mode!='local':
+                emit('progress',text='Preparing selected Remote Anisette v3 provider…')
+                provider=RemoteAnisetteV3(mode)
+                provider.prepare()
+            auth=account_client(provider=provider) if provider is not None else account_client()
+            entry=account_prompt('credentials')
+            try:
+                if len(entry)!=2 or not entry[0].strip() or not entry[1]:raise AccountCanceled()
+                stage='Apple sign-in'
+                emit('progress',text='Signing in with Apple…')
+                session=auth.authenticate(entry[0].strip(),entry[1],account_code)
+            finally:
+                entry.clear()
         if not active_session(session):raise AccountSessionRequired('Apple did not return an active session.')
         stage='Loading Apple Developer Teams'
         client=account_client(session,provider=provider) if provider is not None else account_client(session)
         teams=[t for t in client.fetch_teams() if TEAM_ID.fullmatch(t.identifier)]
         if not teams:raise AccountOperationFailed('No developer Team available. Check your Apple Developer agreements.')
         labels=[f'{text_value(t.name)} · {t.identifier}'+(' · Personal' if t.is_free else '') for t in teams]
-        team=teams[account_selection('team',labels)]
+        team=teams[0] if requested=='auto' and len(teams)==1 else teams[account_selection('team',labels)]
         stage='Checking local signing keys'
         local=[r for r in await signing_teams(all_identities=True) if r['id']==team.identifier]
         if local:
@@ -5056,7 +5178,8 @@ def main(argv=None):
     parser.add_argument('--developer', action='store_true')
     parser.add_argument('--streaming', action='store_true')
     parser.add_argument('--apple-account',action='store_true')
-    parser.add_argument('--auth-provider', choices=('local',*REMOTE_ANISETTE_SERVERS), default='local')
+    parser.add_argument('--auth-provider', choices=('auto','local',*REMOTE_ANISETTE_SERVERS), default='local')
+    parser.add_argument('--account-team',action='append',default=[],help='Local Team ids for matching the prior provider on sign-in.')
     parser.add_argument('--parent', type=int, default=0)
     args = parser.parse_args(argv)
     try:

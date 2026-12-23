@@ -309,3 +309,9 @@ A release is not considered hardware-validated until these results are recorded.
 
 - Test fresh sign-in for Local and each optional Remote v3 provider on a disposable Apple development account. Verify provider choice and remote disclosure precede credential entry. Verify 2FA, Team selection, saved session, signed disposable app, and explicit refresh with the same provider after relaunch.
 - Test cancellation before selecting remote, remote server failure, Apple 503, unavailable session, and provider state invalidation. Verify no automatic server switch, certificate revocation, app deletion or registration on renewal. Test two Teams using different providers, then sign out of one Team and confirm the other remains. Do not log credentials, provisioning blobs or developer tokens.
+
+### 2.2.26 Sign-in flow
+
+- Full macOS build: open Sign In and confirm the single email/password form, optional remembered email and remote permission; Advanced allows manual selection, cancel preserves credentials in the current form only, and choosing remote discloses the operator.
+- Test first-use local-only mode, remote opt-in, fresh login, saved provider preference for the same email (and another email with a different Team), unavailable remote metadata, unsupported Apple challenge, and 2FA cancel. Ensure no retry or provider switch after provisioning/auth begins.
+- Verify a single-Team login skips the Team picker, multiple Teams still request selection, and a missing certificate always requires explicit confirmation. Check remembered email is saved only after success and users can remove it. No passwords, codes, tokens or raw response bodies in prefs/logs. Test renew on the original Team after re-launch.
