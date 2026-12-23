@@ -1173,30 +1173,124 @@ def account_store():
     return keychain.KeychainStore()
 
 
+def configure_account_login_trust():
+    """The login helper is a dedicated process. Configure trust before SDK
+    imports (including requests), as the pinned sideload CLI does. Do not
+    change SSL behavior in USB/lockdown operations or disable verification."""
+    from sideload.trust import configure_system_trust
+    configure_system_trust()
+
+
 def account_client(session=None):
     from sideload.apple.anisette import AnisetteProvider
     from sideload.apple.auth import GrandSlamClient
     from sideload.apple.developer import DeveloperServiceClient
     provider=AnisetteProvider()
     if session is None:
-        client=GrandSlamClient(provider)
+        class StagedLogin(GrandSlamClient):
+            # This adapter is tested against the pinned SDK's round boundaries.
+            # No raw requests, headers, server response or credentials are logged.
+            stage='Preparing authentication'
+
+            def _login_round(self, *args, **kwargs):
+                self.stage='Preparing local Apple authentication'
+                return super()._login_round(*args, **kwargs)
+
+            def _post_plist(self, body, headers):
+                self.stage={'init':'Password challenge (init)',
+                            'complete':'Password proof (complete)',
+                            'apptokens':'Developer session token'}.get(body.get('o'),'Apple authentication')
+                return super()._post_plist(body,headers)
+
+            def _request_two_factor_push(self, *args, **kwargs):
+                self.stage='Two-factor code delivery'
+                return super()._request_two_factor_push(*args,**kwargs)
+
+            def _validate_security_code(self, *args, **kwargs):
+                self.stage='Two-factor code verification'
+                return super()._validate_security_code(*args,**kwargs)
+
+            def _request_app_session(self, *args, **kwargs):
+                self.stage='Developer session token'
+                return super()._request_app_session(*args,**kwargs)
+
+            def authenticate(self,*args,**kwargs):
+                try:
+                    return super().authenticate(*args,**kwargs)
+                except AccountCanceled:
+                    raise
+                except Exception as exc:
+                    raise account_error(exc,login=True,stage=self.stage) from None
+
+        client=StagedLogin(provider)
         client.http.trust_env=False
+        client.http.verify=True
         return client
     return DeveloperServiceClient(session,provider)
 
 
-def account_error(exc,login=False):
-    # SDK exceptions can include server responses or identifiers. Never echo
-    # them to operation history, clipboard, error panels or subprocess output.
+def login_failure_reason(exc):
+    """Extract only known categories and bounded decimal status codes.
+
+    SDK exceptions may contain Apple response bodies or arbitrary exception
+    text. Never return that text, even for an unrecognized server response.
+    """
+    chain=[]
+    cause=exc
+    while cause is not None and len(chain)<8:
+        chain.append(type(cause).__name__)
+        cause=cause.__cause__
+    if any(k in chain for k in ('SSLError','SSLCertVerificationError','CertificateError')):
+        return ('TLS certificate verification failed. Check macOS date/time and system trust, '
+                'and whether a network filter intercepts Apple HTTPS. Certificate checks remain enabled.')
+    if any(k in chain for k in ('Timeout','ConnectTimeout','ReadTimeout','TimeoutError')):
+        return 'The Apple request timed out. Check the connection and try again later.'
+    if any(k in chain for k in ('ConnectionError','ProxyError','NameResolutionError','NewConnectionError')):
+        return 'Could not connect to Apple. Check internet connectivity, DNS and any network filters.'
+    if type(exc).__name__!='AuthError':
+        return None
+    raw=str(exc)
+    if raw.startswith('Apple rejected the Apple ID or password.'):
+        return ('Apple rejected the password proof (Apple error -22406). '
+                'Web sign-in may still succeed. Check the account address and use its normal password.')
+    if raw.startswith("Apple rejected this Mac's anisette data (MID is invalid)."):
+        return ('Apple rejected this Mac’s local authentication data (Apple error -80009). '
+                'Check Apple Account in macOS System Settings and automatic date/time.')
+    if raw.startswith('Apple is rate limiting the '):
+        return 'Apple is rate limiting sign-in (HTTP 429). Wait 30–60 minutes before trying once.'
+    match=re.match(r'^Grand Slam authentication failed with Apple error (-?[0-9]{1,10})(?=[ .(]|$)',raw)
+    if match:
+        return ('Apple rejected this authentication request (Apple error '+match.group(1)+'). '
+                'Check Apple security prompts; this code alone does not prove the password is incorrect.')
+    match=re.match(r"^Apple's (?:Grand Slam service answered|Grand Slam service failed with|trusted device code push failed with|security code validation failed with) HTTP ([1-5][0-9]{2})(?=[.: ]|$)",raw)
+    if match:
+        code=match.group(1)
+        return ('Apple authentication returned HTTP '+code+'. '+
+                ('Apple service is unavailable. Try again later.' if code.startswith('5') else
+                 'Check Apple security prompts and your connection. No automatic retry.'))
+    if raw.startswith('Apple requires an authentication step sideload does not support:'):
+        return ('Apple requested a challenge this client cannot handle. '
+                'Complete any security or account prompts on your trusted device or Apple’s website.')
+    if raw.startswith(('The Grand Slam server proof did not match','The Grand Slam negotiation hash did not match',
+                       'The Grand Slam server returned an invalid SRP challenge')):
+        return 'Apple’s cryptographic authentication response could not be verified. Sign-in stopped safely.'
+    if raw.startswith(('The Grand Slam response has no Response dictionary','The Grand Slam ',"Apple's Grand Slam ")):
+        return 'Apple returned an unexpected authentication response. This client may require a compatibility update.'
+    if raw.startswith("Could not reach Apple's Grand Slam service:"):
+        return 'Could not reach the Apple authentication service. Check your connection.'
+    return 'Apple did not complete authentication. The provider returned an unclassified response.'
+
+
+def account_error(exc,login=False,stage=None):
+    # Never echo raw SDK exceptions, server responses or identifiers.
     kind=type(exc).__name__
     if kind=='AppIDQuotaExceededError':return AppIDLimitReached('Apple declined a new App ID because the account reached its limit.')
     if kind=='BundleIdentifierUnavailableError':return BundleIDUnavailable('Apple declined this Bundle ID for the selected Team.')
     if kind in ('AuthError','SessionExpiredError') and not login:
         return AccountSessionRequired('Sign in again to the original Team in Apple Accounts.')
     messages={
-        'AnisetteError':'Local Apple authentication services are unavailable on this Mac.',
+        'AnisetteError':'Local Apple authentication services are unavailable on this Mac. Check Apple Account in System Settings and automatic date/time.',
         'TwoFactorError':'Apple could not verify the code. Check your trusted device and try again.',
-        'AuthError':'Apple did not complete sign-in. Check the account and any Apple security prompts.',
         'SessionExpiredError':'The Apple session expired. Please sign in again.',
         'InvalidCertificateRequestError':'Apple declined the certificate request. No existing certificate was revoked.',
         'AccountLimitError':'Apple declined the request because the account reached a limit.',
@@ -1204,7 +1298,10 @@ def account_error(exc,login=False):
         'ModuleNotFoundError':'This build lacks the Apple Account client. Use a full Unimirror build.',
         'DeveloperAPIError':'Apple Developer services rejected the request. Check Team access, agreements and limits.',
     }
-    return AccountOperationFailed(messages.get(kind,'Apple Account operation failed. Check your connection and Keychain, then check the account again.'))
+    reason=(login_failure_reason(exc) if login else None) or messages.get(kind,'Apple Account operation failed. Check your connection and Keychain, then check the account again.')
+    if login and stage:
+        reason='Stage: '+stage+'\n\n'+reason
+    return AccountOperationFailed(reason)
 
 
 def account_code():
@@ -1244,26 +1341,33 @@ def active_session(session):
 
 
 async def account_action(args):
+    stage='Preparing macOS trust and Keychain'
     try:
+        if args.action=='account-login':
+            configure_account_login_trust()
         store=account_store()
         if args.action=='account-logout':
             if not TEAM_ID.fullmatch(args.team or ''):raise AccountCanceled()
             store.delete_session(args.team)
             return
+        stage='Preparing Apple Account client'
         auth=account_client()
         entry=account_prompt('credentials')
         if len(entry)!=2 or not entry[0].strip() or not entry[1]:raise AccountCanceled()
+        stage='Apple sign-in'
         emit('progress',text='Signing in with Apple…')
         try:
             session=auth.authenticate(entry[0].strip(),entry[1],account_code)
         finally:
             entry.clear()
         if not active_session(session):raise AccountSessionRequired('Apple did not return an active session.')
+        stage='Loading Apple Developer Teams'
         client=account_client(session)
         teams=[t for t in client.fetch_teams() if TEAM_ID.fullmatch(t.identifier)]
         if not teams:raise AccountOperationFailed('No developer Team available. Check your Apple Developer agreements.')
         labels=[f'{text_value(t.name)} · {t.identifier}'+(' · Personal' if t.is_free else '') for t in teams]
         team=teams[account_selection('team',labels)]
+        stage='Checking local signing keys'
         local=[r for r in await signing_teams(all_identities=True) if r['id']==team.identifier]
         if local:
             labels=[r['name']+' · '+r['identity'][-8:] for r in local]
@@ -1271,10 +1375,12 @@ async def account_action(args):
         else:
             account_selection('create',[team.identifier])
             emit('progress',text='Requesting an Apple Development certificate…')
+            stage='Creating development certificate'
             fingerprint=create_account_identity(client,team,store)
             chosen=next((r for r in await signing_teams(fingerprint)
                          if r['id']==team.identifier and r['identity']==fingerprint),None)
             if not chosen:raise AccountOperationFailed('Certificate issued but not available for signing. Check Keychain before requesting another.')
+        stage='Saving Apple session in Keychain'
         store.save_session(team.identifier,session)
         saved=store.load_session(team.identifier)
         if not active_session(saved) or saved.dsid!=session.dsid or saved.gs_token!=session.gs_token:
@@ -1285,7 +1391,7 @@ async def account_action(args):
     except (AccountOperationFailed,AccountSessionRequired):
         raise
     except Exception as exc:
-        raise account_error(exc,login=True) from None
+        raise account_error(exc,login=True,stage=stage) from None
 
 
 def direct_profile_data(bundle,team_id,serial,renewing):

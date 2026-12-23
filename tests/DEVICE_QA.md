@@ -299,3 +299,8 @@ A release is not considered hardware-validated until these results are recorded.
 - Sign in with a trusted-device code. Pick a Team. Verify no certificate is created without confirmation. Check the session in Keychain and switch between two signing keys. Relaunch and confirm selection. Test Key must ask separately for a new key.
 - With a disposable app, test a new install and a renewal. Confirm no Xcode launch, no certificate revocation and no replacement App ID on renewal. Confirm profile contents and expiry on the iPhone. Try a second Team and verify renewal retains the original Team.
 - Sign out of one Team. Confirm the other session, keys and installed apps remain. Test expiry, offline errors, wrong Team and unchanged profile. Verify automatic renewal pauses and no automatic retry occurs after sign-in.
+
+### 2.2.24 Apple authentication repair
+
+- On a full macOS build confirm the system TLS trust import check. With a separate development account, test sign-in before 2FA, trusted-device approval, then Team selection. Use Copy Error for failures; stage and recognized code should show, with no credentials, tokens or raw response body.
+- Test offline, a rate limit if encountered, and cancel before/at verification. Do not force repeated failed attempts. Verify no certificate revocation, app removal, fallback provider or automatic retry.

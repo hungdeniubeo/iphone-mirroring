@@ -50,7 +50,7 @@ else
   site="$runtime/lib/python3.13/site-packages"
   mkdir -p "$site"
   # Wheels and pure Python source stay available to inspect.getsource() in bridge.py.
-  "$uv_path" pip install --python "$py" --target "$site" 'pymobiledevice3==11.64.0' 'requests>=2.32,<3' 'pyobjc-core>=11,<13' 'truststore>=0.10,<1'
+  "$uv_path" pip install --python "$py" --target "$site" 'pymobiledevice3==11.64.0' 'requests>=2.32.5,<3' 'pyobjc-core>=11,<13' 'truststore>=0.10,<1'
   # Pin the account client. Only its authentication, provisioning and certificate
   # helpers are used. The optional binary-editing dependency is not installed.
   "$uv_path" pip install --python "$py" --target "$site" --no-deps \
@@ -59,14 +59,18 @@ else
   export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
   env -u PYTHONHOME -u PYTHONPATH "$bundled" -I -B "$res/bridge.py" --check
   env -u PYTHONHOME -u PYTHONPATH "$bundled" -I -B "$res/device_tools.py" check
-  "$bundled" -I -B -c 'from sideload.apple.auth import GrandSlamClient
+  "$bundled" -I -B -c 'from sideload.trust import configure_system_trust
+configure_system_trust()
+import ssl, truststore
+assert ssl.SSLContext is truststore.SSLContext
+from sideload.apple.auth import GrandSlamClient
 from sideload.apple.developer import DeveloperServiceClient
 from sideload.apple.anisette import AnisetteProvider
 from sideload.keychain import KeychainStore
 from sideload.signing import csr, profile
 from sideload.cli import _package_p12
 assert callable(GrandSlamClient.authenticate) and callable(DeveloperServiceClient.fetch_provisioning_profile)
-print("Apple Accounts client import PASS")'
+print("Apple Accounts client and macOS TLS trust import PASS")'
   "$bundled" -I -B -c 'import importlib.metadata as m; print("\n".join(sorted("{}=={}".format(d.metadata["Name"], d.version) for d in m.distributions() if d.metadata["Name"])))' > "$res/requirements-resolved.txt"
   # Sign native extensions/executables first, then the outer app. No administrator permission.
   "$py" scripts/sign_runtime.py "$runtime" "${CODESIGN_IDENTITY:--}"

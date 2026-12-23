@@ -25,6 +25,7 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
         self.api.fetch_app_ids.return_value=[Row(bundle_identifier=TARGET)]
         self.api.fetch_provisioning_profile.return_value=Row(team_identifier=TEAM,data=b'profile')
         self.args=Row(action='account-login')
+        self.trust=self.enterContext(patch.object(dt,'configure_account_login_trust'))
         self.enterContext(patch.object(dt,'account_store',return_value=self.store))
         self.enterContext(patch.object(dt,'account_client',return_value=self.api))
         self.emit=self.enterContext(patch.object(dt,'emit'))
@@ -43,6 +44,7 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
         self.api.authenticate.side_effect=login
         await dt.run_action(self.args)
         self.store.save_session.assert_called_once_with(TEAM,self.session)
+        self.trust.assert_called_once_with()
         self.generate.assert_not_called()
         self.emit.assert_called_with('teams',teams=[TEAM_ROW])
         for secret in ('dummy-pass','123456','example@test.invalid'):
@@ -109,6 +111,7 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_logout_only_deletes_selected_session(self):
         await dt.run_action(Row(action='account-logout',team=TEAM))
+        self.trust.assert_not_called()
         self.store.delete_session.assert_called_once_with(TEAM)
         self.store.delete_identity.assert_not_called()
         self.api.revoke_certificate.assert_not_called()
@@ -165,3 +168,79 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
                 await dt.direct_profile(root,TARGET,TEAM,SERIAL,'A'*40,None,None)
             with self.assertRaises(dt.ProfileNotExtended):
                 await dt.direct_profile(root,TARGET,TEAM,SERIAL,IDENTITY,datetime.now().timestamp()+864000,None)
+
+
+class LoginDiagnosticsTests(unittest.TestCase):
+    class AuthError(Exception):
+        pass
+
+    def test_login_uses_native_trust_initialization(self):
+        trust=Mock()
+        with patch.dict(dt.sys.modules,{'sideload.trust':Row(configure_system_trust=trust)}):
+            dt.configure_account_login_trust()
+        trust.assert_called_once_with()
+
+    def test_auth_codes_without_server_message(self):
+        cases=[
+            ("Apple rejected the Apple ID or password. (private-response-token)",'-22406'),
+            ("Apple rejected this Mac's anisette data (MID is invalid). (private-response-token)",'-80009'),
+            ("Grand Slam authentication failed with Apple error -23782 (private-response-token) in response.",'-23782'),
+            ("Apple's Grand Slam service answered HTTP 503.","HTTP 503"),
+            ("Apple is rate limiting the init request.","HTTP 429"),
+            ("Apple's trusted device code push failed with HTTP 403: private-response-token","HTTP 403"),
+            ("Apple requires an authentication step sideload does not support: private-response-token","challenge"),
+            ("The Grand Slam server proof did not match; the handshake failed.","could not be verified"),
+            ("Apple's Grand Slam response is not a valid plist (private-response-token).","unexpected authentication response"),
+            ("private-response-token","unclassified response"),
+        ]
+        for raw,expected in cases:
+            with self.subTest(raw=raw):
+                message=str(dt.account_error(self.AuthError(raw),login=True,stage='Password proof (complete)'))
+                self.assertIn(expected,message)
+                self.assertIn('Stage: Password proof (complete)',message)
+                self.assertNotIn('private-response-token',message)
+
+    def test_wrapped_tls_error_is_distinguished(self):
+        error=self.AuthError('Could not reach Apple: private-response-token')
+        error.__cause__=type('SSLError',(Exception,),{})('private-response-token')
+        message=str(dt.account_error(error,login=True,stage='Password challenge (init)'))
+        self.assertIn('TLS certificate verification failed',message)
+        self.assertNotIn('private-response-token',message)
+
+    def test_staged_adapter_retains_verification_and_maps_failure(self):
+        auth_error=self.AuthError
+        class FakeClient:
+            def __init__(self,provider):
+                self.http=Row(trust_env=True,verify=False)
+            def authenticate(self,*args):
+                return self._login_round()
+            def _login_round(self):
+                self._post_plist({'o':'init'}, {})
+                return self._post_plist({'o':'complete'}, {})
+            def _post_plist(self,body,headers):
+                if body['o']=='complete':
+                    raise auth_error("Apple's Grand Slam service answered HTTP 503.")
+        modules={'sideload.apple.anisette':Row(AnisetteProvider=Mock()),
+                 'sideload.apple.auth':Row(GrandSlamClient=FakeClient),
+                 'sideload.apple.developer':Row(DeveloperServiceClient=Mock())}
+        with patch.dict(dt.sys.modules,modules):
+            client=dt.account_client()
+            self.assertTrue(client.http.verify)
+            self.assertFalse(client.http.trust_env)
+            with self.assertRaises(dt.AccountOperationFailed) as caught:
+                client.authenticate('email','secret',Mock())
+            self.assertIn('Stage: Password proof (complete)',str(caught.exception))
+            self.assertIn('HTTP 503',str(caught.exception))
+
+    def test_prepare_trust_failure_stops_before_credentials(self):
+        async def check():
+            with patch.object(dt,'configure_account_login_trust',side_effect=RuntimeError('private-response-token')), \
+                 patch.object(dt,'account_store') as store,patch.object(dt,'account_prompt') as prompt:
+                with self.assertRaises(dt.AccountOperationFailed) as caught:
+                    await dt.account_action(Row(action='account-login'))
+                self.assertIn('Preparing macOS trust and Keychain',str(caught.exception))
+                self.assertNotIn('private-response-token',str(caught.exception))
+                store.assert_not_called()
+                prompt.assert_not_called()
+        import asyncio
+        asyncio.run(check())

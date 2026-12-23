@@ -1,3 +1,9 @@
+# 2.2.24
+
+- Configure macOS system TLS trust before Apple Account SDK imports in the dedicated sign-in helper. Keep certificate verification enabled and require Requests 2.32.5 or later.
+- Show safe authentication-stage diagnostics for Apple status codes, HTTP errors, TLS, local Apple services and unsupported challenges without exposing credentials or server response bodies. No automatic retry or certificate revocation.
+- Direct sign-in remains experimental; live Apple verification must be tested on macOS.
+
 # 2.2.23
 
 - In-app Apple Accounts preview with trusted-device verification, Team selection, per-Team Keychain sessions, explicit certificate creation, sign-out and local key testing.
