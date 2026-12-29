@@ -97,6 +97,17 @@ class ManagerSmartRenewalTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result['app']['profileRenewable'])
         self.assertFalse(dt.library_root().exists())
 
+    async def test_cached_profile_without_key_or_team_is_first_choice(self):
+        self.ids='';self.teams=[]
+        new=dict(self.old,UUID='10000000-0000-0000-0000-000000000000',ExpirationDate=datetime.now(timezone.utc)+timedelta(days=6))
+        with patch.object(dt,'prepare_profile_refresh',AsyncMock(return_value=(b'profile',new))) as prepare, \
+             patch.object(dt,'signing_teams',AsyncMock(side_effect=AssertionError('no key required'))):
+            plan=await self.scan('profile')
+        self.assertTrue(plan['app']['profileRenewable'])
+        self.assertIsNone(prepare.await_args.args[2])
+        self.assertIn('not needed',plan['keyStatus'])
+        self.sign.assert_not_awaited();self.install.assert_not_awaited()
+
     async def test_missing_team_does_not_ask_for_file(self):
         for teams in ([],[dict(id='OTHERTEAM1',identity='F'*40)]):
             self.teams=teams

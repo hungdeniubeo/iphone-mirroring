@@ -2,6 +2,9 @@ import argparse
 import contextlib
 import copy
 import io
+import plistlib
+import tempfile
+from pathlib import Path
 import sys
 import types
 import unittest
@@ -133,6 +136,47 @@ class ProfileRenewalTests(unittest.TestCase):
         expired=profile(NOW-timedelta(days=1))
         dt.validate_profile_replacement(expired,replacement(),BUNDLE,SERIAL)
 
+
+class KeylessProfileRefreshTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
+        self.home=Path(tmp.name)
+        self.downloads=self.home/'Downloads';self.downloads.mkdir()
+        self.old=profile();self.new=replacement()
+        self.meta=dict(RAW[BUNDLE],Entitlements=dict(self.old['Entitlements']))
+        self.source=self.downloads/'refresh.mobileprovision'
+        self.source.write_bytes(b'new-Apple-profile-CMS')
+        async def apple(tool,*args,**kwargs):
+            self.assertEqual(tool,dt.SECURITY)
+            self.assertEqual(args[:2],('cms','-D'))
+            self.assertEqual(Path(args[-1]).read_bytes(),b'new-Apple-profile-CMS')
+            return plistlib.dumps(self.new)
+        self.enterContext(patch.object(Path,'home',return_value=self.home))
+        self.enterContext(patch.object(dt,'apple_tool',AsyncMock(side_effect=apple)))
+        self.enterContext(patch.object(dt,'get_quick_profile',AsyncMock(side_effect=AssertionError('no Xcode provisioning'))))
+        self.enterContext(patch.object(dt,'emit'))
+
+    async def test_downloaded_profile_works_without_identity_or_ipa(self):
+        data,new=await dt.prepare_profile_refresh(self.old,TEAM,None,BUNDLE,SERIAL,metadata=self.meta)
+        self.assertEqual(data,b'new-Apple-profile-CMS')
+        self.assertEqual(new['UUID'],self.new['UUID'])
+        self.assertEqual(new['Entitlements'],self.old['Entitlements'])
+        dt.get_quick_profile.assert_not_awaited()
+
+    async def test_changed_issuer_device_grants_or_expiry_not_accepted(self):
+        for changed in [dict(DeveloperCertificates=[b'unrelated certificate']),
+                        dict(ProvisionedDevices=['OTHER']),
+                        dict(Entitlements=dict(self.old['Entitlements'],**{'keychain-access-groups':['OTHER.*']})),
+                        dict(ExpirationDate=self.old['ExpirationDate'])]:
+            self.new=replacement();self.new.update(changed)
+            with self.subTest(changed=changed),self.assertRaisesRegex(dt.DeviceError,'No newer compatible Apple profile'):
+                await dt.prepare_profile_refresh(self.old,TEAM,None,BUNDLE,SERIAL,metadata=self.meta)
+        dt.get_quick_profile.assert_not_awaited()
+
+    async def test_keyless_cache_requires_explicit_compatibility(self):
+        with self.assertRaisesRegex(dt.DeviceError,'requires verified'):
+            await dt.matching_cached_profile(BUNDLE,TEAM,SERIAL,[self.downloads],require_identity=False)
+
 class ProfileMutationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.old=profile();self.new=replacement()
@@ -153,6 +197,23 @@ class ProfileMutationTests(unittest.IsolatedAsyncioTestCase):
         dt.install_profile_refresh.assert_awaited_once()
         # Optional history lookup does not require an IPA or change the direct path.
         dt.library_entry.assert_called_once_with(SERIAL,BUNDLE)
+        dt.quick_install.assert_not_awaited()
+
+    async def test_missing_key_uses_profile_only_cache_not_ipa(self):
+        dt.local_renewal_identities.return_value=''
+        self.args.profile_only=True;self.args.app_version='1';self.args.source_build='23'
+        dt.read_renewal_target.return_value=(self.row,dict(RAW[BUNDLE],CFBundleVersion='23'),[self.old])
+        await self.run_renew()
+        self.assertIsNone(dt.prepare_profile_refresh.await_args.args[2])
+        dt.install_profile_refresh.assert_awaited_once()
+        dt.quick_install.assert_not_awaited()
+
+    async def test_keyless_missing_profile_does_not_install_ipa(self):
+        dt.local_renewal_identities.return_value=''
+        self.args.profile_only=False
+        dt.prepare_profile_refresh.side_effect=dt.DeviceError('No newer compatible Apple profile')
+        with self.assertRaisesRegex(dt.DeviceError,'No IPA was installed'):await self.run_renew()
+        dt.install_profile_refresh.assert_not_awaited()
         dt.quick_install.assert_not_awaited()
 
     async def test_no_fallback_after_write_or_ack_error(self):
@@ -267,7 +328,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         async def misagent(lockdown):yield types.SimpleNamespace(install=install,remove=remove)
         module=types.SimpleNamespace(MisagentService=misagent)
         listing=AsyncMock(return_value=[types.SimpleNamespace(serial=SERIAL,is_usb=True)])
-        with patch.dict(sys.modules,{'pymobiledevice3.services.misagent':module}),patch.object(dt,'read_device_profiles',AsyncMock(side_effect=[[old],[old,new]])),patch.object(dt,'local_renewal_identities',AsyncMock(return_value=IDENTITIES)),patch.object(dt,'emit'):
+        with patch.dict(sys.modules,{'pymobiledevice3.services.misagent':module}),patch.object(dt,'read_device_profiles',AsyncMock(side_effect=[[old],[old,new]])),patch.object(dt,'local_renewal_identities',AsyncMock(side_effect=AssertionError('profile-only write must not read private keys'))),patch.object(dt,'emit'):
             await dt.install_profile_refresh(SERIAL,BUNDLE,'1',old,b'new-profile',new,listing,connect,proxy)
         self.assertEqual(install.await_args.args[0].getvalue(),b'new-profile')
         remove.assert_not_awaited()

@@ -954,15 +954,20 @@ async def cached_archive_profile(work,bundle,compatible,home=None):
     return path
 
 
-async def matching_cached_profile(bundle, team, serial, directories=None, preferred=None, newer_than=None, compatible=None):
-    # Only profiles authorizing this exact generated ID, this device and a
-    # locally usable certificate qualify. Prefer exact and newest profiles.
-    identities = (await apple_tool(SECURITY, 'find-identity', '-v', '-p', 'codesigning')).decode('utf-8', errors='replace')
+async def matching_cached_profile(bundle, team, serial, directories=None, preferred=None, newer_than=None, compatible=None, *, require_identity=True):
+    # A fresh IPA signature always needs a local private key. A profile-only
+    # refresh does not: its compatibility predicate must verify the existing
+    # authorization (including the original possible signing certificates).
+    if not require_identity and (compatible is None or newer_than is None):
+        raise DeviceError('A keyless profile search requires verified existing authorization and expiry.')
+    identities = (await apple_tool(SECURITY, 'find-identity', '-v', '-p', 'codesigning')).decode('utf-8', errors='replace') if require_identity else ''
     eligible = []
+    deadline=asyncio.get_running_loop().time()+20 if not require_identity else float('inf')
     for directory in profile_directories() if directories is None else directories:
-        if not directory.is_dir():
+        if directory.is_symlink() or not directory.is_dir():
             continue
         for path in sorted(directory.glob('*.mobileprovision'))[:512]:
+            if asyncio.get_running_loop().time()>=deadline:break
             try:
                 if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= MAX_PROFILE:
                     continue
@@ -970,10 +975,10 @@ async def matching_cached_profile(bundle, team, serial, directories=None, prefer
                 _, selected_team, grants, certs = signing_profile(profile, bundle, serial)
                 if selected_team != team or (compatible is not None and not compatible(profile)):
                     continue
-                select_signing_identity(identities, certs)
+                if require_identity:select_signing_identity(identities, certs)
                 expiry = profile['ExpirationDate']
                 expiry = expiry.replace(tzinfo=timezone.utc) if expiry.tzinfo is None else expiry.astimezone(timezone.utc)
-                if newer_than is not None and (expiry.timestamp() <= newer_than or preferred not in certs):
+                if newer_than is not None and (expiry.timestamp() <= newer_than or (require_identity and preferred not in certs)):
                     continue
                 eligible.append((not grants['application-identifier'].endswith('*'), preferred in certs, expiry, str(path), path))
             except (DeviceError, ValueError, OSError, TypeError, KeyError, TimeoutError, plistlib.InvalidFileException):
@@ -1789,7 +1794,7 @@ def latest_matching_profile(matches,bundle,serial=None,metadata=None):
         return None
 
 
-def direct_profile_choice(bundle,metadata,profiles,serial,identities):
+def profile_refresh_target(bundle,metadata,profiles,serial):
     matches=matching_device_profiles(bundle,metadata,profiles)
     old=latest_matching_profile(matches,bundle,serial,metadata)
     if old is None:
@@ -1813,6 +1818,11 @@ def direct_profile_choice(bundle,metadata,profiles,serial,identities):
     # validate_profile_replacement requires the exact existing profile grants
     # and required signing certificates, for this device, before any write.
     # Do not use the fresh-IPA entitlement builder to gate a profile refresh.
+    return old,team
+
+
+def direct_profile_choice(bundle,metadata,profiles,serial,identities):
+    old,team=profile_refresh_target(bundle,metadata,profiles,serial)
     identity=select_signing_identity(identities,required_signer_certificates(old,metadata))
     return old,team,identity
 
@@ -2294,8 +2304,21 @@ async def prepare_profile_refresh(old,team,identity,bundle,serial,repair=False,m
             return False
     with tempfile.TemporaryDirectory(prefix='iphonemirror-profile-') as directory:
         work=Path(directory)
-        path=Path(await get_quick_profile(work,bundle,team,serial,preferred=identity,
-                                          newer_than=profile_date(old).timestamp(),compatible=compatible,repair=repair,renewal_base=old))
+        if identity is None:
+            # Only install a genuine, newer compatible Apple-issued profile.
+            # No local certificate/private key is needed to install an already
+            # issued profile; never create, revoke or substitute signing keys.
+            path=await matching_cached_profile(bundle,team,serial,
+                directories=[*profile_directories(),Path.home()/'Downloads'],
+                newer_than=profile_date(old).timestamp(),compatible=compatible,require_identity=False)
+            if path is None:
+                path=await cached_archive_profile(work,bundle,compatible)
+            if path is None:
+                raise DeviceError('No newer compatible Apple profile found locally. Restore the original development certificate and private key (.p12) for Team '+team+', or obtain a newer profile from the original signing tool and place the .mobileprovision in Downloads. Do not revoke certificates, uninstall the app, or change its Bundle ID. No app or profile was changed.')
+            path=Path(path)
+        else:
+            path=Path(await get_quick_profile(work,bundle,team,serial,preferred=identity,
+                                              newer_than=profile_date(old).timestamp(),compatible=compatible,repair=repair,renewal_base=old))
         if not path.is_file() or not 0<path.stat().st_size<=MAX_PROFILE:
             raise DeviceError('Xcode did not return a usable profile.')
         with path.open('rb') as stream:
@@ -2387,7 +2410,9 @@ async def install_profile_refresh(serial,bundle,version,old,data,new,list_device
         profiles=await read_device_profiles(lockdown)
         if row is None or row['version']!=version or (expected_build and text_value(raw[bundle].get('CFBundleVersion'),'Unknown')!=expected_build):
             raise DeviceError('Installed app version or build changed. Nothing was renewed.')
-        current,_,_=direct_profile_choice(bundle,raw[bundle],profiles,serial,await local_renewal_identities())
+        # Installation of a previously issued CMS profile never signs code.
+        # Recheck live authorization rather than requiring a local private key.
+        current,_=profile_refresh_target(bundle,raw[bundle],profiles,serial)
         if not same_profile_family(old,current,bundle,serial) or profile_date(current)!=profile_date(old) or old.get('UUID')!=current.get('UUID'):
             raise DeviceError('Installed profile changed during provisioning. Refresh before renewing.')
         # Re-evaluate the device's current signer evidence before any write.
@@ -2670,10 +2695,17 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
                 raise DeviceError('Profile is no longer due for automatic renewal. Nothing was installed.')
             emit('progress',text=f'Renewing {completed+1}/{len(targets)}: {row["name"]}…')
             attempted_profile=False
+            keyless_profile=False
             renewed_expiry=None
             try:
-                old,team,identity=direct_profile_choice(bundle,metadata,profiles,serial,await local_renewal_identities())
-                attempted_profile=True
+                old,team=profile_refresh_target(bundle,metadata,profiles,serial)
+                try:
+                    identity=select_signing_identity(await local_renewal_identities(),required_signer_certificates(old,metadata))
+                except DeviceError:
+                    identity=None
+                # A failed keyless local search has not attempted Xcode provisioning.
+                attempted_profile=identity is not None
+                keyless_profile=identity is None
                 data,new=await prepare_profile_refresh(old,team,identity,bundle,serial,
                     repair=getattr(args,'repair_profile_folder',False) and not getattr(args,'auto_renew',False),metadata=metadata)
             except PROVISIONING_BLOCKERS+(ProfileFolderRepairRequired,ProfileNotExtended):
@@ -2683,7 +2715,7 @@ async def renew_apps(args, serial, list_devices, connect, proxy_type, progress):
             except (DeviceError,OSError,ValueError,TimeoutError) as exc:
                 # Only pre-install failure may use the original archive.
                 # No fallback after any profile mutation, failed ACK or readback.
-                if getattr(args,'profile_only',False):
+                if keyless_profile or getattr(args,'profile_only',False):
                     raise DeviceError('Profile-only renewal could not finish. No IPA was installed. '+str(exc)) from exc
                 saved=library_entry(serial,bundle)
                 if not saved:
@@ -4078,7 +4110,7 @@ def renewal_source(path,bundle,version,build,team):
     return source['bundleID'],omitted
 
 
-def smart_renewal_plan(serial,row,meta,profiles,identities,teams,mode=None,chosen=None):
+def smart_renewal_plan(serial,row,meta,profiles,identities,teams,mode=None,chosen=None,*,cached_profile=False):
     """Assess one live installation. Only the last route can request an IPA."""
     bundle=row['bundleID'];version=row['version']
     build=text_value(meta.get('CFBundleVersion'),'Unknown')
@@ -4100,6 +4132,10 @@ def smart_renewal_plan(serial,row,meta,profiles,identities,teams,mode=None,chose
         return result('blocked','Review the interrupted update in App Manager first. Both originals are retained.')
     if version=='Unknown' or build=='Unknown':
         return result('blocked','The installed version or build is unavailable. Unlock the iPhone and reload the list.')
+    if cached_profile:
+        _,team=profile_refresh_target(bundle,meta,profiles,serial)
+        key_status='Keychain · original signing key not needed for this cached profile'
+        return result('profile','A newer local Apple profile authorizes the existing app, original signing certificates and unchanged capabilities. Renew only the profile; no IPA, re-signing or reinstall. The profile will be verified again on the iPhone.')
     if row.get('profileRenewable'):
         _,team,_=direct_profile_choice(bundle,meta,profiles,serial,identities)
         key_status='Keychain · compatible signing identity found'
@@ -4117,7 +4153,7 @@ def smart_renewal_plan(serial,row,meta,profiles,identities,teams,mode=None,chose
         if not signer:
             key_status='Keychain · original managed signing key missing'
             search=renewal_search(bundle,version,build,team,include_ipa=False)
-            return result('blocked','Keep the installed app. The IPA Library has a record for this app. Restore its original Apple Development certificate and private key, then check again.')
+            return result('blocked','Keep the installed app. The IPA Library has a record for this app. Restore its original Apple Development certificate and private key, or put a newer compatible .mobileprovision from the original signing tool in Downloads, then check again.')
         key_status='Keychain · saved signing identity found'
         try:
             if record['version']!=version or record_build(record,archive)!=build or file_digest(archive)!=record['sha256']:
@@ -4144,7 +4180,7 @@ def smart_renewal_plan(serial,row,meta,profiles,identities,teams,mode=None,chose
                     'Keychain · no valid signing key for this Team')
         if not same_team:
             search=renewal_search(bundle,version,build,team)
-            return result('blocked','Keep the installed app. Restore or create a valid Apple Development identity for the original Team '+team+' in Keychain and check again. A matching IPA alone cannot authorize renewal.')
+            return result('blocked','Keep the installed app. No newer compatible local profile was found. Restore the original Apple Development certificate/private key (.p12) for Team '+team+' in Keychain, or obtain a newer compatible .mobileprovision from the original signing tool, put it in Downloads, and check again. A new key or a matching IPA alone cannot renew the installed signature. Do not uninstall or revoke the existing certificate.')
         linked_entitlements(bundle,meta,old,profiles,serial)
     except DeviceError as exc:
         if team and not original_available:
@@ -4200,14 +4236,33 @@ async def read_smart_renewal(args,serial,connect,proxy_type):
         raise DeviceError('Selected app or version changed. Reload App Manager.')
     if args.source_build and text_value(raw[bundle].get('CFBundleVersion'),'Unknown')!=args.source_build:
         raise DeviceError('The installed build changed. Check the app again.')
-    identities=await local_renewal_identities(strict=True)
-    row=annotate_library(annotate_profile_expiry(rows,raw,profiles,serial,identities),serial,raw)[0]
+    keychain_error=None
+    try:
+        identities=await local_renewal_identities(strict=True)
+    except DeviceError as exc:
+        identities='';keychain_error=exc
+    row=annotate_profile_expiry(rows,raw,profiles,serial,identities)[0]
+    cached_profile=False
+    if (mode is not False and not row.get('profileRenewable') and row.get('profileExpiry') is not None
+            and not has_pending_update(serial,bundle) and row['version']!='Unknown'
+            and text_value(raw[bundle].get('CFBundleVersion'),'Unknown')!='Unknown'):
+        try:
+            old,team=profile_refresh_target(bundle,raw[bundle],profiles,serial)
+            await prepare_profile_refresh(old,team,None,bundle,serial,metadata=raw[bundle])
+        except (DeviceError,OSError,ValueError,TypeError,TimeoutError,plistlib.InvalidFileException):
+            pass
+        else:
+            cached_profile=True
+            row.update(profileRenewable=True,renewable=True,renewalMethod='profile',
+                       renewalReason='Newer compatible local Apple profile · no private key or IPA reinstall needed.')
+    if keychain_error is not None and not cached_profile:raise keychain_error
+    row=annotate_library([row],serial,raw)[0]
     teams=[]
     if (mode is not False and not row.get('profileRenewable') and row.get('renewalMethod')!='iphone'
             and not row.get('updatePending') and not raw[bundle].get('IsAppStoreVendable') and not raw[bundle].get('iTunesMetadata')):
         saved=library_entry(serial,bundle)
         teams=await signing_teams(saved[0]['identity'] if saved else None)
-    plan=await asyncio.to_thread(smart_renewal_plan,serial,row,raw[bundle],profiles,identities,teams,mode,args.path)
+    plan=await asyncio.to_thread(smart_renewal_plan,serial,row,raw[bundle],profiles,identities,teams,mode,args.path,cached_profile=cached_profile)
     emit('smart-renew',smartRenewal=plan)
 
 

@@ -1,3 +1,8 @@
+# 2.2.28
+
+- Smart Renew can refresh a development app using a newer compatible Apple-issued profile even when the original signing private key is unavailable on the Mac. Check Xcode provisioning folders, Downloads and supported local IPA caches before requesting the key.
+- Verify the existing certificate authorization, app identifier, Team, device, unchanged capabilities and newer expiry; install only the profile and verify readback. A keyless attempt never falls back to an IPA installation. Without a compatible profile, restore the original signing identity; no app or certificate is removed.
+
 # 2.2.27
 
 - Fix Link IPA and Smart Renew for externally signed apps (including Sideloadly) whose installed profile authorizes multiple certificates and iOS does not identify the exact signer. The local link records all candidate fingerprints and never guesses which signed the installed binary.
