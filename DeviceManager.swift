@@ -553,10 +553,21 @@ struct SmartSignReport:Decodable {
         deviceID==device && bundleID==source && self.version==version && self.build==build
     }
 }
+struct SmartRenewalSearch:Decodable {
+    let backups:[String],ipas:[String],partial:Bool,lookedForBackups:Bool
+    static func canReveal(_ path:String,home:URL)->Bool {
+        let file=URL(fileURLWithPath:path)
+        guard path.hasPrefix("/"),["p12","ipa"].contains(file.pathExtension.lowercased()) else{return false}
+        let root=home.resolvingSymlinksInPath().standardizedFileURL.path+"/"
+        return file.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(root)
+    }
+}
 struct SmartRenewalReport:Decodable {
     enum Route:String,Decodable {case profile,cached,recover,linked,phone,found,choose,blocked}
     let deviceID:String,app:ManagerApp,build:String,route:Route,detail:String
     let team:String?,path:String?,digest:String?,omissions:[String]?
+    var search:SmartRenewalSearch?
+    var keyStatus:String?
     var actionTitle:String {
         switch route {
         case .profile:return "Renew Profile"
@@ -1195,7 +1206,7 @@ private struct ManagerEvent: Decodable {
         (renewButton as? ManagerActionButton)?.managerStyle = .primary
         (renewAllButton as? ManagerActionButton)?.managerStyle = .primary
         smartRenewButton=button("Smart Renew…",NSRect(x:382,y:122,width:144,height:30),#selector(smartRenewSelected(_:)),icon:"wand.and.stars")
-        smartRenewButton.toolTip="Check the selected app, original signing key and saved IPA before asking for a file."
+        smartRenewButton.toolTip="Check the selected app, compatible Apple Team key and saved IPA before asking for a file."
         smartRenewButton.setAccessibilityLabel("Smart Renew selected app")
         libraryButton=button("IPA Library…",NSRect(x:790,y:122,width:132,height:30),#selector(openLibrary(_:)),icon:"folder")
         duplicateButton=button("Duplicate…",NSRect(x:646,y:122,width:140,height:30),#selector(duplicateSelected(_:)),icon:"plus.square.on.square")
@@ -1678,7 +1689,7 @@ private struct ManagerEvent: Decodable {
         let result=device.flatMap{latestRenewals[renewalAppKey(app,deviceID:$0.id)]}
         let renewalStatus:String
         if app.needsLink {
-            renewalStatus="Link IPA · "+(app.renewalReason?.contains("private key")==true ? "Original signing key missing":"Check signing")
+            renewalStatus="Link IPA · "+(app.renewalReason?.contains("private key")==true ? "Check Apple Team key":"Check signing")
         }else if app.canRenewLinked && result==nil {
             renewalStatus="Linked IPA · manual renewal"
         }else if app.canRefreshOnPhone && result==nil {
@@ -1774,6 +1785,35 @@ private struct ManagerEvent: Decodable {
         guard picker.runModal() == .OK,let source=picker.url else{return}
         scanRenewal(key,source:source,build:build)
     }
+    @objc private func revealRenewalFile(_ sender:NSButton){
+        guard let picker=sender.superview?.subviews.compactMap({$0 as? NSPopUpButton}).first,
+              let path=picker.selectedItem?.representedObject as? String else{return}
+        let url=URL(fileURLWithPath:path)
+        guard SmartRenewalSearch.canReveal(path,home:FileManager.default.homeDirectoryForCurrentUser),
+              let values=try? url.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey]),
+              values.isRegularFile==true,values.isSymbolicLink != true else{NSSound.beep();return}
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    private func renewalFileRow(_ title:String,paths:[String],in box:NSView,y:CGFloat)->NSPopUpButton {
+        let row=NSView(frame:NSRect(x:0,y:y,width:472,height:56));box.addSubview(row)
+        let heading=NSTextField(labelWithString:title)
+        label(heading,NSRect(x:0,y:36,width:468,height:17),12,weight:.semibold);row.addSubview(heading)
+        let picker=NSPopUpButton(frame:NSRect(x:0,y:3,width:338,height:28),pullsDown:false)
+        picker.setAccessibilityLabel(title)
+        for (index,path) in paths.enumerated() {
+            let file=URL(fileURLWithPath:path)
+            let caption=String(index+1)+". "+file.lastPathComponent+" · "+file.deletingLastPathComponent().lastPathComponent
+            picker.addItem(withTitle:caption)
+            picker.item(at:index)?.representedObject=path
+            picker.item(at:index)?.toolTip=path
+        }
+        picker.selectItem(at:0);row.addSubview(picker)
+        let reveal=button("Show in Finder",NSRect(x:343,y:3,width:128,height:28),#selector(revealRenewalFile(_:)),icon:"folder")
+        reveal.setAccessibilityLabel("Reveal selected file in Finder");row.addSubview(reveal)
+        return picker
+    }
+
     private func reviewRenewal(_ report:SmartRenewalReport,key:ManagerRenewalTarget){
         guard let app=resolvedBundle(key),let target=device,report.valid(for:key) else{return}
         let alert=NSAlert()
@@ -1781,35 +1821,76 @@ private struct ManagerEvent: Decodable {
         var lines=[app.bundleID,"Version "+app.version+" · Build "+report.build]
         if let team=report.team {lines.append("Apple Team "+team)}
         if app.knownExpiry != nil {lines.append("Profile · "+app.expiryLabel())}
+        if let status=report.keyStatus {lines.append(status)}
         lines += ["",report.detail]
+        let backups=report.search?.backups ?? []
+        let matches=report.search?.ipas ?? []
+        let omissions=report.omissions ?? []
+        let showMatches = !matches.isEmpty && (report.route == .choose || report.route == .blocked || report.route == .found)
+        let selectMatch=showMatches && report.route == .choose
+        if !backups.isEmpty {
+            lines += ["","To try renewing without reinstalling, restore the original key first. Reveal a trusted .p12 in Finder, open it with Keychain Access, then click Check Again. A file name cannot verify a key."]
+        }else if report.search?.lookedForBackups==true {
+            lines += ["","No .p12 backup was found in the locations checked. If you have the original key on another Mac, restore it in Keychain Access and click Check Again."]
+        }
+        if report.search?.partial==true {lines.append("Search incomplete. Some locations or files were unavailable or the scan limit was reached.")}
         switch report.route {
         case .found:
-            lines += ["",report.path ?? "","Linking saves a private copy on this Mac. Review the renewal separately before installing."]
-            if let ids=report.omissions,!ids.isEmpty {
-                lines.append("Renewal requires omitting these source extensions from the signing copy. Their features will be unavailable.")
-                let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:410,height:80))
-                let text=NSTextView(frame:NSRect(x:0,y:0,width:390,height:80))
-                text.isEditable=false;text.isSelectable=true;text.isVerticallyResizable=true
-                text.textContainer?.widthTracksTextView=true;text.string=ids.joined(separator:"\n")
-                scroll.hasVerticalScroller=true;scroll.borderType = .bezelBorder;scroll.documentView=text
-                alert.accessoryView=scroll
-            }
+            lines += ["",report.path ?? "","Review the renewal separately before installing."]
+            if !omissions.isEmpty {lines.append("Omit these extensions from the signing copy to match the installed app. Their features will be unavailable.")}
         case .linked,.cached,.recover:
-            lines += ["","A newer Apple profile is required. iOS may close the app during the upgrade. Back up important data first."]
+            lines += ["","Keep the installed app and Bundle ID. A newer profile is required. Back up important data before the iOS upgrade. Data retention is not guaranteed."]
         default:break
         }
+        var ipaPicker:NSPopUpButton?
+        var height:CGFloat=0
+        if !backups.isEmpty {height+=58}
+        if showMatches {height+=58}
+        if !omissions.isEmpty {height+=82}
+        if height>0 {
+            let box=NSView(frame:NSRect(x:0,y:0,width:472,height:height))
+            var y=height
+            if !backups.isEmpty {
+                y-=58
+                _=renewalFileRow("Unverified .p12 backups (\(backups.count))",paths:backups,in:box,y:y)
+            }
+            if showMatches {
+                y-=58
+                ipaPicker=renewalFileRow("Matching IPA files (\(matches.count))",paths:matches,in:box,y:y)
+            }
+            if !omissions.isEmpty {
+                let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:472,height:80))
+                let text=NSTextView(frame:NSRect(x:0,y:0,width:450,height:80))
+                text.isEditable=false;text.isSelectable=true;text.isVerticallyResizable=true
+                text.textContainer?.widthTracksTextView=true;text.string=omissions.joined(separator:"\n")
+                scroll.hasVerticalScroller=true;scroll.borderType = .bezelBorder;scroll.documentView=text
+                box.addSubview(scroll)
+            }
+            alert.accessoryView=box
+        }
         alert.informativeText=lines.joined(separator:"\n")
-        alert.addButton(withTitle:report.actionTitle)
+        let title=selectMatch ? "Review Selected IPA…":report.actionTitle
+        alert.addButton(withTitle:title)
         if report.route != .blocked {alert.addButton(withTitle:"Cancel").keyEquivalent="\u{1b}"}
-        if report.route == .found {alert.addButton(withTitle:"Choose Another…")}
-        status.stringValue=report.route == .blocked ? "Smart Renew · needs attention":"Smart Renew · "+report.actionTitle
+        if report.route == .found || selectMatch {alert.addButton(withTitle:"Choose Another…")}
+        var checkAgain:NSApplication.ModalResponse?
+        if report.search != nil {
+            checkAgain=NSApplication.ModalResponse(rawValue:NSApplication.ModalResponse.alertFirstButtonReturn.rawValue+alert.buttons.count)
+            alert.addButton(withTitle:"Check Again")
+        }
+        status.stringValue=report.route == .blocked ? "Smart Renew · needs attention":"Smart Renew · "+title
         status.toolTip=report.detail
         let response=alert.runModal()
         guard resolvedBundle(key) != nil else{return}
-        if report.route == .found && response == .alertThirdButtonReturn {
+        if let checkAgain=checkAgain,response==checkAgain {scanRenewal(key,build:report.build);return}
+        if (report.route == .found || selectMatch) && response == .alertThirdButtonReturn {
             chooseRenewalSource(key,build:report.build);return
         }
         guard response == .alertFirstButtonReturn else{status.stringValue="Renewal canceled";return}
+        if selectMatch {
+            guard let path=ipaPicker?.selectedItem?.representedObject as? String,matches.contains(path) else{return}
+            scanRenewal(key,source:URL(fileURLWithPath:path),build:report.build);return
+        }
         switch report.route {
         case .blocked:return
         case .profile:startRenewal([app],target:target,profileOnlyBuild:report.build)
@@ -1864,7 +1945,7 @@ private struct ManagerEvent: Decodable {
         if app.needsLink {linkExistingIPA(app,target:target);return}
         if app.canRenewLinked {
             let alert=NSAlert();alert.messageText="Renew linked IPA?"
-            alert.informativeText="\(app.name) · \(app.bundleID)\n\nUniMirror will require a valid private key for the original Apple Team and a newer Apple profile. If the original key is missing, it may re-sign with another valid key from that same Team only after verifying the existing app identity and entitlements. External apps with installed extensions are not supported by this route.\n\nRequests an iOS upgrade, never uninstall. Data retention is controlled by iOS; back up important data first."
+            alert.informativeText="\(app.name) · \(app.bundleID)\n\nUniMirror will require a valid private key for the original Apple Team and a newer Apple profile. If the original key is missing or its exact certificate cannot be identified, it may re-sign with another valid key from that same Team only after verifying the existing app identity and entitlements. External apps with installed extensions are not supported by this route.\n\nRequests an iOS upgrade, never uninstall. Data retention is controlled by iOS; back up important data first."
             alert.addButton(withTitle:"Check & Renew");alert.addButton(withTitle:"Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else{return}
             startRenewal([app],target:target,linked:true)
@@ -2992,6 +3073,11 @@ private struct ManagerEvent: Decodable {
          ("manager-no-credentials",ipaDetail.stringValue.contains("free Xcode account")),
          ("installer-no-file-no-rename",!renameIPAButton.isEnabled),
          ("installer-separated",drop.window === installerPanel && appInfoCard.window === panel && installerPanel !== panel)]
+        let searchBox=NSView(frame:NSRect(x:0,y:0,width:472,height:58))
+        let paths=["/tmp/A/demo.ipa","/tmp/B/demo.ipa"]
+        let sourceMenu=renewalFileRow("Matching IPA files",paths:paths,in:searchBox,y:0)
+        sourceMenu.selectItem(at:1)
+        checks.append(("smart-renew-distinct-paths",sourceMenu.numberOfItems==2 && (sourceMenu.selectedItem?.representedObject as? String)==paths[1] && sourceMenu.selectedItem?.toolTip==paths[1]))
         let fixtureDate=Date(timeIntervalSince1970:1_800_000_000)
         let historyFixture=[
             RenewalHistoryEntry(id:UUID(),date:fixtureDate,name:"Same App Name",version:"1.0",automatic:true,previousExpiry:nil,newExpiry:nil,outcome:.failed,detail:"Refresh and inspect before retrying."),

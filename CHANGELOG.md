@@ -1,3 +1,13 @@
+# 2.2.27
+
+- Fix Link IPA and Smart Renew for externally signed apps (including Sideloadly) whose installed profile authorizes multiple certificates and iOS does not identify the exact signer. The local link records all candidate fingerprints and never guesses which signed the installed binary.
+- Manual renewal may use a valid Apple Development key from the same verified Team, provided the exact app identifier, version/build, installed entitlements and a newer compatible Apple-issued profile pass preflight. Request an iOS upgrade only, never uninstall; promote the local link only after verified readback. Keep profile-only, managed-app and batch/automatic signing safeguards unchanged.
+
+# 2.2.22
+
+- Smart Renew checks Keychain and searches the home folder for missing signing backups and matching IPA files when needed. It reports incomplete searches and distinguishes Keychain errors from missing keys.
+- Reveal unverified .p12 backups in Finder and check again after restoring a trusted identity. Review multiple matching IPAs from App Manager. Profile-only renewal remains the first choice.
+
 # 2.2.21
 
 - Select an installed app in App Manager and click Smart Renew. The check starts with the iPhone and Mac signing identities. No IPA selection is required to start.

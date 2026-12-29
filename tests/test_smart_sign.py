@@ -47,6 +47,10 @@ class SmartSignTests(unittest.TestCase):
         self.assertFalse((self.root/'library').exists())
     def test_same_team_other_key_can_link_but_not_profile_renew(self):
         self.assertEqual(self.kinds(identities='',teams=[dict(id=TEAM,identity=KEY)]),['link','new'])
+    def test_ambiguous_signer_with_same_team_key_can_link(self):
+        self.raw[TARGET]['SignerIdentity']='Apple Development: Example'
+        self.old['DeveloperCertificates'].append(b'another possible installed signer')
+        self.assertEqual(self.kinds(identities='',teams=[dict(id=TEAM,identity=KEY)]),['link','new'])
     def test_other_team_never_updates_existing_app(self):
         report=self.report(identities='',teams=[dict(id=OTHER,identity=KEY)])
         self.assertEqual([o['kind'] for o in report['options']],['blocked','new'])

@@ -19,6 +19,8 @@ TARGET=BUNDLE+'.'+TEAM
 APP_ID=TEAM+'.'+TARGET
 NEW_CERT=b'new test certificate'
 NEW_KEY=hashlib.sha1(NEW_CERT).hexdigest().upper()
+SECOND_CERT=b'another possible installed signer'
+SECOND_KEY=hashlib.sha1(SECOND_CERT).hexdigest().upper()
 
 
 class ExternalLinkTests(unittest.IsolatedAsyncioTestCase):
@@ -73,6 +75,55 @@ class ExternalLinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(row.get('renewable',False))
         self.assertFalse(row.get('librarySaved',False))
 
+    def ambiguous_signer(self):
+        self.old['DeveloperCertificates'].append(SECOND_CERT)
+        self.raw[TARGET]['SignerIdentity']='Apple Development: Example'
+
+    async def test_ambiguous_signer_link_saves_evidence_not_a_guessed_identity(self):
+        self.ambiguous_signer()
+        with patch.object(dt,'signing_teams',AsyncMock(side_effect=AssertionError('must not sign'))):
+            await self.link()
+        record,archive=dt.linked_ipa_entry(SERIAL,TARGET)
+        self.assertIsNone(record['identity'])
+        self.assertEqual(record['linkedSignerCandidates'],sorted([IDENTITY,SECOND_KEY]))
+        self.assertIsNone(dt.validate_library_record(record,archive.parent,TARGET))
+        self.assertIsNone(dt.library_entry(SERIAL,TARGET))
+        self.assertFalse(dt.annotate_library(dt.annotate_profile_expiry(dt.normalize_apps(self.raw),
+            self.raw,self.profiles,SERIAL,''),SERIAL,self.raw)[0].get('renewable',False))
+
+    async def test_ambiguous_signer_with_wrong_live_fingerprint_is_blocked(self):
+        self.ambiguous_signer()
+        self.raw[TARGET]['SignerIdentity']='F'*40
+        with self.assertRaisesRegex(dt.DeviceError,'development app'):
+            await self.link()
+        self.assertIsNone(dt.linked_ipa_entry(SERIAL,TARGET))
+
+    async def test_changed_signer_evidence_stops_before_signing(self):
+        self.ambiguous_signer()
+        await self.link()
+        self.old['DeveloperCertificates'].append(b'changed third signer')
+        with patch.object(dt,'sign_ipa',AsyncMock()) as signer, patch.object(dt,'verified_install',AsyncMock()) as installer:
+            with self.assertRaisesRegex(dt.DeviceError,'signing identity changed'):
+                await dt.renew_linked_ipa(self.args,SERIAL,self.devices,self.connect,self.proxy,None)
+        signer.assert_not_awaited()
+        installer.assert_not_awaited()
+
+    async def test_ambiguous_signer_without_same_team_key_is_blocked(self):
+        self.ambiguous_signer()
+        await self.link()
+        with patch.object(dt,'signing_teams',AsyncMock(return_value=[{'id':'OTHERTEAM1','identity':NEW_KEY}])), patch.object(dt,'verified_install',AsyncMock()) as installer, patch.object(dt,'sign_ipa',AsyncMock()) as signer:
+            with self.assertRaisesRegex(dt.DeviceError,'original Apple Team '+TEAM):
+                await dt.renew_linked_ipa(self.args,SERIAL,self.devices,self.connect,self.proxy,None)
+        signer.assert_not_awaited()
+        installer.assert_not_awaited()
+
+    async def test_ambiguous_signer_allows_same_team_upgrade_without_uninstall(self):
+        self.ambiguous_signer()
+        await self.assert_same_team_upgrade()
+        record,_=dt.library_entry(SERIAL,TARGET)
+        self.assertEqual(record['identity'],NEW_KEY)
+        self.assertNotIn('linkedSignerCandidates',record)
+
     async def test_wrong_build_does_not_create_link(self):
         self.raw[TARGET]['CFBundleVersion']='24'
         with self.assertRaisesRegex(dt.DeviceError,'version/build'):
@@ -108,6 +159,9 @@ class ExternalLinkTests(unittest.IsolatedAsyncioTestCase):
             await dt.renew_linked_ipa(self.args,SERIAL,self.devices,self.connect,self.proxy,None)
 
     async def test_new_same_team_key_only_after_verified_upgrade(self):
+        await self.assert_same_team_upgrade()
+
+    async def assert_same_team_upgrade(self):
         await self.link()
         new=dict(self.old,DeveloperCertificates=[NEW_CERT],ExpirationDate=datetime.now(timezone.utc)+timedelta(days=7))
         self.assertTrue(dt.linked_profile_compatible(new,self.old,TARGET,SERIAL,NEW_KEY))
